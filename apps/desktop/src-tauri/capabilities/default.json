@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Пустому окну не нужны IPC-разрешения; добавлять только под конкретную команду.",
+  "windows": ["main"],
+  "permissions": []
+}
