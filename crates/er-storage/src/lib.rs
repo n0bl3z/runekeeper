@@ -3,8 +3,10 @@ mod backup;
 mod db;
 mod path_blob;
 mod profiles;
+mod save_backups;
 mod workspace;
 
 pub use db::Storage;
 pub use profiles::{LoadPoints, ProfileModView, ProfileView, SnapshotView};
+pub use save_backups::{SaveBackupRecord, SaveOrigin};
 pub use workspace::{Locations, Workspace, ensure_space};

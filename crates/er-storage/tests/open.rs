@@ -68,6 +68,7 @@ async fn migrates_from_scratch_and_reopens_with_data() {
             "profile_snapshots",
             "profiles",
             "runtimes",
+            "save_backups",
             "snapshot_mods",
         ]
     );

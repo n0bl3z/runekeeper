@@ -668,11 +668,11 @@ fn maybe_path(row: &SqliteRow, column: &str) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
-fn path(row: &SqliteRow, column: &str) -> Result<PathBuf> {
+pub(crate) fn path(row: &SqliteRow, column: &str) -> Result<PathBuf> {
     maybe_path(row, column)?.ok_or_else(|| bad_data(column, "NULL"))
 }
 
-fn maybe_hash(row: &SqliteRow, column: &str) -> Result<Option<Sha256>> {
+pub(crate) fn maybe_hash(row: &SqliteRow, column: &str) -> Result<Option<Sha256>> {
     get::<Option<&[u8]>>(row, column)?
         .map(|bytes| bytes.try_into().map(Sha256))
         .transpose()
@@ -687,7 +687,7 @@ fn opt_path(path: &Option<PathBuf>) -> Option<Vec<u8>> {
     path.as_deref().map(path_blob::encode)
 }
 
-fn hash_blob(hash: &Option<Sha256>) -> Option<Vec<u8>> {
+pub(crate) fn hash_blob(hash: &Option<Sha256>) -> Option<Vec<u8>> {
     hash.map(|hash| hash.0.to_vec())
 }
 
@@ -700,7 +700,7 @@ pub(crate) fn not_found(id: Uuid) -> Error {
     )
 }
 
-fn bad_data(column: &str, detail: impl std::fmt::Display) -> Error {
+pub(crate) fn bad_data(column: &str, detail: impl std::fmt::Display) -> Error {
     Error::new(
         "DB_DATA_INVALID",
         "Недопустимое значение в базе",

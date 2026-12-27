@@ -1,6 +1,7 @@
 //! A03. Модель Linux Steam + Proton без обращения к игровым файлам и процессам.
 //! Виртуальные пути в протоколе всегда POSIX, в том числе при запуске тестов на Windows.
 mod input;
+pub mod saves;
 
 use std::collections::{BTreeMap, HashSet};
 
