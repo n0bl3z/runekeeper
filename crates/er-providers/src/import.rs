@@ -1,0 +1,361 @@
+//! Предпросмотр и импорт. Порядок: staging → библиотека → запись в БД.
+//!
+//! Папка `staging/import-<мод>_<версия>` существует от начала распаковки до записи в БД
+//! и служит журналом: по ней `recover` находит и убирает незавершённый импорт.
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, TryLockError},
+    io,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use er_core::{Compatibility, Error, Mod, ModFile, ModVersion, Provider, Result, Sha256, now};
+use er_storage::{Storage, Workspace, ensure_space};
+use serde::Serialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    archive::{Archive, ArchiveEntry, Limits, Progress, changed, write_error},
+    layout::{Layout, LayoutChoice, Roots},
+};
+
+const PREFIX: &str = "import-";
+const CONTENT: &str = "content";
+
+/// Данные для окна установки. На диск ничего не записано.
+#[derive(Debug, Serialize)]
+pub struct ImportPreview {
+    pub archive_hash: Sha256,
+    pub archive_size: u64,
+    /// Имя файла без расширения.
+    pub suggested_name: String,
+    pub entries: Vec<ArchiveEntry>,
+    /// Варианты папок. Пользователь может указать и любую другую папку архива.
+    pub package_roots: Vec<String>,
+    pub native_roots: Vec<String>,
+    /// `None` — уверенности нет, раскладку выбирает пользователь.
+    pub recommended: Option<Layout>,
+    /// Версии, уже установленные из этого архива.
+    pub installed: Vec<ModVersion>,
+}
+
+impl ImportPreview {
+    /// Файлы, роли и предупреждения для выбранных папок.
+    pub fn layout(&self, choice: &LayoutChoice) -> Result<Layout> {
+        Roots::find(&self.entries).layout(&self.entries, choice)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Target {
+    NewMod {
+        name: String,
+        author: Option<String>,
+        source_url: Option<String>,
+    },
+    /// Новая версия мода из библиотеки. Прежние версии не меняются.
+    ExistingMod(Uuid),
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportRequest {
+    pub archive: PathBuf,
+    /// Из предпросмотра: другой файл с тем же именем установлен не будет.
+    pub archive_hash: Sha256,
+    pub layout: LayoutChoice,
+    pub target: Target,
+    pub version_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", content = "version", rename_all = "snake_case")]
+pub enum Outcome {
+    Installed(ModVersion),
+    /// Этот архив с той же раскладкой уже в библиотеке. Ничего не изменено.
+    AlreadyInstalled(ModVersion),
+}
+
+/// Осматривает архив без распаковки.
+pub async fn preview(
+    db: &Storage,
+    path: &Path,
+    limits: Limits,
+    progress: impl FnMut(Progress) -> ControlFlow<()> + Send + 'static,
+) -> Result<ImportPreview> {
+    let (archive, _) = open(path.to_owned(), limits, progress).await?;
+    let roots = Roots::find(&archive.files);
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    Ok(ImportPreview {
+        archive_hash: archive.hash,
+        archive_size: archive.size,
+        suggested_name: name.into_owned(),
+        recommended: roots.recommended(&archive.files),
+        package_roots: roots.package.into_iter().collect(),
+        native_roots: roots.native.into_iter().collect(),
+        installed: db.versions_by_archive(archive.hash).await?,
+        entries: archive.files,
+    })
+}
+
+/// Устанавливает архив в библиотеку. Одновременно идёт только один импорт.
+/// Отменять через `progress`, а не сбросом future: иначе уборка отложится до `recover`.
+pub async fn import(
+    workspace: &Workspace,
+    db: &Storage,
+    request: ImportRequest,
+    limits: Limits,
+    progress: impl FnMut(Progress) -> ControlFlow<()> + Send + 'static,
+) -> Result<Outcome> {
+    let lock = Arc::new(lock(workspace)?);
+    recover_locked(workspace, db).await?;
+
+    let version_id = Uuid::new_v4();
+    let (new_mod, mod_id) = match request.target {
+        Target::NewMod {
+            name,
+            author,
+            source_url,
+        } => {
+            let item = Mod {
+                id: Uuid::new_v4(),
+                name,
+                author,
+                provider: Provider::Local,
+                provider_game: None,
+                provider_mod_id: None,
+                source_url,
+                created_at: now(),
+            };
+            item.validate()?;
+            let id = item.id;
+            (Some(item), id)
+        }
+        Target::ExistingMod(id) => (None, id),
+    };
+    let source = request.archive.file_name().unwrap_or_default();
+    let version = ModVersion {
+        id: version_id,
+        mod_id,
+        version_label: request.version_label,
+        provider_file_id: None,
+        archive_hash: Some(request.archive_hash),
+        manifest: json!({
+            "schema_version": 1,
+            "source_file": source.to_string_lossy(),
+            "layout": request.layout,
+        }),
+        installed_at: now(),
+        compatibility: Compatibility::Unknown,
+    };
+    version.validate()?;
+
+    let (mut archive, mut progress) = open(request.archive, limits, progress).await?;
+    if archive.hash != request.archive_hash {
+        return Err(changed());
+    }
+    let same = db.versions_by_archive(archive.hash).await?;
+    if let Some(found) = same
+        .into_iter()
+        .find(|v| v.manifest["layout"] == version.manifest["layout"])
+    {
+        return Ok(Outcome::AlreadyInstalled(found));
+    }
+    // БД проверит это ещё раз; здесь — чтобы не распаковывать гигабайты впустую.
+    if new_mod.is_none() {
+        check_existing(db, &version).await?;
+    }
+    let layout = Roots::find(&archive.files).layout(&archive.files, &request.layout)?;
+
+    let staging = workspace.staging_dir();
+    let job = staging.join(format!("{PREFIX}{mod_id}_{version_id}"));
+    let target = workspace.mod_version_dir(mod_id, version_id);
+    let work = {
+        let (job, lock) = (job.clone(), lock.clone());
+        blocking(move || {
+            let _lock = lock; // держим, даже если future сбросили
+            ensure_space(&staging, layout.total_size.saturating_add(limits.min_free))?;
+            let content = job.join(CONTENT);
+            fs::create_dir_all(&content).map_err(|e| write_error(&content, &e))?;
+            sync_dir(&staging)?;
+            let hashes = archive.extract(&layout.files, &content, &mut progress)?;
+            let files: Vec<_> = layout
+                .files
+                .into_iter()
+                .zip(hashes)
+                .map(|(file, content_hash)| ModFile {
+                    original_path: file.original_path,
+                    managed_path: file.managed_path,
+                    content_hash,
+                    size: file.size,
+                    role: file.role,
+                })
+                .collect();
+            sync_tree(&content, &files)?;
+            publish(&content, &target)?;
+            Ok(files)
+        })
+        .await
+    };
+    let result = match work {
+        Ok(files) => db.add_mod_version(new_mod.as_ref(), &version, &files).await,
+        Err(error) => Err(error),
+    };
+    // Успех или нет, решает запись в БД. Если уборка не удалась, её повторит `recover`.
+    let finished = finish(workspace, db, &job, mod_id, version_id).await;
+    match (result, finished) {
+        (Ok(()), _) | (Err(_), Ok(true)) => Ok(Outcome::Installed(version)),
+        (Err(error), _) => Err(error),
+    }
+}
+
+/// Убирает следы прерванных импортов. Вызывать при старте приложения.
+/// Возвращает число найденных импортов; `IMPORT_BUSY`, если импорт идёт сейчас.
+pub async fn recover(workspace: &Workspace, db: &Storage) -> Result<usize> {
+    let _lock = lock(workspace)?;
+    recover_locked(workspace, db).await
+}
+
+async fn recover_locked(workspace: &Workspace, db: &Storage) -> Result<usize> {
+    let staging = workspace.staging_dir();
+    let read = |e: io::Error| write_error(&staging, &e);
+    let mut count = 0;
+    for item in fs::read_dir(&staging).map_err(read)? {
+        let item = item.map_err(read)?;
+        let name = item.file_name();
+        let ids = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(PREFIX)?.split_once('_'))
+            .and_then(|(m, v)| Some((Uuid::parse_str(m).ok()?, Uuid::parse_str(v).ok()?)));
+        if let Some((mod_id, version_id)) = ids {
+            finish(workspace, db, &item.path(), mod_id, version_id).await?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Удаляет файлы версии, если её нет в БД, и затем журнал. Возвращает, есть ли версия в БД.
+async fn finish(
+    workspace: &Workspace,
+    db: &Storage,
+    job: &Path,
+    mod_id: Uuid,
+    version_id: Uuid,
+) -> Result<bool> {
+    let versions = db.mod_versions(mod_id).await?;
+    let recorded = versions.iter().any(|v| v.id == version_id);
+    if !recorded {
+        let target = workspace.mod_version_dir(mod_id, version_id);
+        remove_tree(&target)?;
+        // Удалится, только если пуста: у мода могут быть другие версии.
+        let _ = fs::remove_dir(target.parent().expect("mods/<mod_id>"));
+    }
+    remove_tree(job)?;
+    Ok(recorded)
+}
+
+async fn check_existing(db: &Storage, version: &ModVersion) -> Result<()> {
+    if !db.mods().await?.iter().any(|m| m.id == version.mod_id) {
+        return Err(Error::new(
+            "NOT_FOUND",
+            "Мод не найден в библиотеке",
+            version.mod_id,
+            "Обновите список и повторите",
+        ));
+    }
+    let versions = db.mod_versions(version.mod_id).await?;
+    if versions
+        .iter()
+        .any(|v| v.version_label == version.version_label)
+    {
+        return Err(Error::new(
+            "ALREADY_EXISTS",
+            "У мода уже есть версия с таким названием",
+            &version.version_label,
+            "Укажите другое название версии",
+        ));
+    }
+    Ok(())
+}
+
+/// Открывает архив в фоновом потоке и возвращает `progress` для следующего этапа.
+async fn open<P>(path: PathBuf, limits: Limits, mut progress: P) -> Result<(Archive, P)>
+where
+    P: FnMut(Progress) -> ControlFlow<()> + Send + 'static,
+{
+    blocking(move || {
+        let archive = Archive::open(&path, &limits, &mut progress)?;
+        Ok((archive, progress))
+    })
+    .await
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| {
+        Err(Error::new(
+            "IMPORT_FAILED",
+            "Импорт прерван внутренней ошибкой",
+            e,
+            "Повторите импорт и создайте отчёт о проблеме",
+        ))
+    })
+}
+
+fn lock(workspace: &Workspace) -> Result<File> {
+    let path = workspace.staging_dir().join("import.lock");
+    let file = File::create(&path).map_err(|e| write_error(&path, &e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::new(
+            "IMPORT_BUSY",
+            "Другой импорт ещё не закончен",
+            path.display(),
+            "Дождитесь его окончания или отмените его",
+        )),
+        Err(TryLockError::Error(e)) => Err(write_error(&path, &e)),
+    }
+}
+
+/// Переносит готовую папку в библиотеку одной операцией. `target` ещё не существует.
+fn publish(content: &Path, target: &Path) -> Result<()> {
+    let parent = target.parent().expect("mods/<mod_id>");
+    fs::create_dir_all(parent).map_err(|e| write_error(parent, &e))?;
+    fs::rename(content, target).map_err(|e| write_error(target, &e))?;
+    sync_dir(parent)?;
+    sync_dir(parent.parent().expect("mods"))
+}
+
+/// Сохраняет имена файлов на диск до записи в БД. Сами файлы уже сохранены при распаковке.
+fn sync_tree(content: &Path, files: &[ModFile]) -> Result<()> {
+    let mut dirs = BTreeSet::from([content.to_owned()]);
+    for file in files {
+        let path = content.join(&file.managed_path);
+        let inside = path.ancestors().skip(1).take_while(|dir| *dir != content);
+        dirs.extend(inside.map(Path::to_owned));
+    }
+    dirs.iter().try_for_each(|dir| sync_dir(dir))
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<()> {
+    let synced = File::open(dir).and_then(|dir| dir.sync_all());
+    synced.map_err(|e| write_error(dir, &e))
+}
+
+/// В Windows папку нельзя открыть как файл, NTFS журналирует имена сама.
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn remove_tree(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(write_error(path, &e)),
+        _ => Ok(()),
+    }
+}
