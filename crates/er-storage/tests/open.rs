@@ -58,6 +58,7 @@ async fn migrates_from_scratch_and_reopens_with_data() {
     assert_eq!(
         tables,
         [
+            "dependencies",
             "engine_versions",
             "installations",
             "mod_files",

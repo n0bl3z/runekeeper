@@ -5,7 +5,7 @@ use std::{
 
 use er_core::{
     EngineVersion, Error, GameInstallation, Mod, ModFile, ModVersion, Profile, ProfileMod, Result,
-    Runtime, Sha256, Snapshot, index_files,
+    Runtime, Sha256, Snapshot, index_files, now,
 };
 use serde_json::Value;
 use sqlx::{
@@ -16,18 +16,19 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use crate::{path_blob, workspace::disk_full};
+use crate::{backup, path_blob, workspace::disk_full};
 
-static MIGRATOR: Migrator = sqlx::migrate!();
+pub(crate) static MIGRATOR: Migrator = sqlx::migrate!();
 
 /// База лаунчера. Каждый метод записи — одна транзакция.
 #[derive(Clone, Debug)]
 pub struct Storage {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
 }
 
 impl Storage {
     /// Открывает или создаёт БД, проверяет целостность и применяет миграции.
+    /// Перед миграцией существующей БД рядом с ней сохраняется проверенная копия.
     /// Повреждённый файл не удаляет и не заменяет.
     pub async fn open(path: &Path) -> Result<Self> {
         if path.to_str().is_none() {
@@ -43,15 +44,21 @@ impl Storage {
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal);
+        // Миграции идут в отдельном пуле: соединение, открытое до ALTER TABLE, держит старую схему,
+        // и sqlx паникует на `SELECT *` с новым столбцом.
+        let setup = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .map_err(db_error)?;
+        let prepared = prepare(&setup, path).await;
+        setup.close().await;
+        prepared?;
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
             .await
             .map_err(db_error)?;
-        if let Err(error) = prepare(&pool).await {
-            pool.close().await;
-            return Err(error);
-        }
         Ok(Self { pool })
     }
 
@@ -61,7 +68,7 @@ impl Storage {
     }
 
     // IMMEDIATE: иначе чтение с последующей записью может получить SQLITE_BUSY без ожидания.
-    async fn write(&self) -> Result<Transaction<'static, Sqlite>> {
+    pub(crate) async fn write(&self) -> Result<Transaction<'static, Sqlite>> {
         self.pool
             .begin_with("BEGIN IMMEDIATE")
             .await
@@ -197,15 +204,16 @@ impl Storage {
         self.delete("DELETE FROM runtimes WHERE id = ?", id).await
     }
 
-    /// Добавляет версию движка или обновляет запись с тем же `id`.
+    /// Добавляет версию движка или обновляет путь и состояние записи с тем же `id`.
+    /// Саму версию заменить нельзя: на неё закреплены профили и снапшоты.
     pub async fn save_engine_version(&self, item: &EngineVersion) -> Result<()> {
         item.validate()?;
-        sqlx::query(
+        let done = sqlx::query(
             "INSERT INTO engine_versions (id, engine, version, target, artifact_hash, path, status)
              VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (id) DO UPDATE SET engine = excluded.engine, version = excluded.version,
-                target = excluded.target, artifact_hash = excluded.artifact_hash,
-                path = excluded.path, status = excluded.status",
+             ON CONFLICT (id) DO UPDATE SET path = excluded.path, status = excluded.status
+             WHERE engine = excluded.engine AND version = excluded.version
+                AND target = excluded.target AND artifact_hash = excluded.artifact_hash",
         )
         .bind(item.id)
         .bind(&item.engine)
@@ -217,6 +225,14 @@ impl Storage {
         .execute(&self.pool)
         .await
         .map_err(db_error)?;
+        if done.rows_affected() == 0 {
+            return Err(Error::new(
+                "ENGINE_VERSION_IMMUTABLE",
+                "Закреплённую версию движка нельзя заменить",
+                format!("{} {} {}", item.engine, item.version, item.target),
+                "Добавьте новую версию отдельно и выберите её в профиле",
+            ));
+        }
         Ok(())
     }
 
@@ -392,47 +408,8 @@ impl Storage {
 
     /// Создаёт или обновляет профиль вместе со списком модов.
     pub async fn save_profile(&self, profile: &Profile) -> Result<()> {
-        profile.validate()?;
         let mut tx = self.write().await?;
-        sqlx::query(
-            "INSERT INTO profiles (id, name, installation_id, runtime_id, engine_version_id, mode,
-                save_policy, settings_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (id) DO UPDATE SET name = excluded.name,
-                installation_id = excluded.installation_id, runtime_id = excluded.runtime_id,
-                engine_version_id = excluded.engine_version_id, mode = excluded.mode,
-                save_policy = excluded.save_policy, settings_json = excluded.settings_json",
-        )
-        .bind(profile.id)
-        .bind(&profile.name)
-        .bind(profile.installation_id)
-        .bind(profile.runtime_id)
-        .bind(profile.engine_version_id)
-        .bind(profile.mode.as_str())
-        .bind(profile.save_policy.as_str())
-        .bind(profile.settings.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-        sqlx::query("DELETE FROM profile_mods WHERE profile_id = ?")
-            .bind(profile.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        for (priority, item) in (0i64..).zip(&profile.mods) {
-            sqlx::query(
-                "INSERT INTO profile_mods (profile_id, mod_id, version_id, enabled, priority,
-                    options_json) VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(profile.id)
-            .bind(item.mod_id)
-            .bind(item.version_id)
-            .bind(item.enabled)
-            .bind(priority)
-            .bind(item.options.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        }
+        write_profile(&mut tx, profile).await?;
         tx.commit().await.map_err(db_error)
     }
 
@@ -514,7 +491,7 @@ impl Storage {
     }
 }
 
-async fn prepare(pool: &SqlitePool) -> Result<()> {
+async fn prepare(pool: &SqlitePool, path: &Path) -> Result<()> {
     let check: String = sqlx::query_scalar("PRAGMA quick_check(1)")
         .fetch_one(pool)
         .await
@@ -522,6 +499,7 @@ async fn prepare(pool: &SqlitePool) -> Result<()> {
     if check != "ok" {
         return Err(corrupt(check));
     }
+    backup::before_migration(pool, path).await?;
     MIGRATOR.run(pool).await.map_err(|error| match error {
         MigrateError::Execute(e) | MigrateError::ExecuteMigration(e, _) => db_error(e),
         MigrateError::VersionMissing(version)
@@ -543,7 +521,73 @@ async fn prepare(pool: &SqlitePool) -> Result<()> {
     })
 }
 
-async fn find_profile(tx: &mut Transaction<'_, Sqlite>, id: Uuid) -> Result<Profile> {
+pub(crate) async fn write_profile(
+    tx: &mut Transaction<'_, Sqlite>,
+    profile: &Profile,
+) -> Result<()> {
+    profile.validate()?;
+    // Уникальность держит блокировка записи. SQLite не умеет сравнивать кириллицу без регистра.
+    let names: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, name FROM profiles")
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    let key = |name: &str| name.trim().to_lowercase();
+    if names
+        .iter()
+        .any(|(id, name)| *id != profile.id && key(name) == key(&profile.name))
+    {
+        return Err(Error::new(
+            "PROFILE_NAME_TAKEN",
+            "Профиль с таким именем уже есть",
+            &profile.name,
+            "Выберите другое имя",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO profiles (id, name, installation_id, runtime_id, engine_version_id, mode,
+            save_policy, settings_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET name = excluded.name,
+            installation_id = excluded.installation_id, runtime_id = excluded.runtime_id,
+            engine_version_id = excluded.engine_version_id, mode = excluded.mode,
+            save_policy = excluded.save_policy, settings_json = excluded.settings_json,
+            updated_at = excluded.updated_at",
+    )
+    .bind(profile.id)
+    .bind(&profile.name)
+    .bind(profile.installation_id)
+    .bind(profile.runtime_id)
+    .bind(profile.engine_version_id)
+    .bind(profile.mode.as_str())
+    .bind(profile.save_policy.as_str())
+    .bind(profile.settings.to_string())
+    .bind(now())
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    sqlx::query("DELETE FROM profile_mods WHERE profile_id = ?")
+        .bind(profile.id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    for (priority, item) in (0i64..).zip(&profile.mods) {
+        sqlx::query(
+            "INSERT INTO profile_mods (profile_id, mod_id, version_id, enabled, priority,
+                options_json) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(profile.id)
+        .bind(item.mod_id)
+        .bind(item.version_id)
+        .bind(item.enabled)
+        .bind(priority)
+        .bind(item.options.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn find_profile(tx: &mut Transaction<'_, Sqlite>, id: Uuid) -> Result<Profile> {
     let row = sqlx::query("SELECT * FROM profiles WHERE id = ?")
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -553,7 +597,10 @@ async fn find_profile(tx: &mut Transaction<'_, Sqlite>, id: Uuid) -> Result<Prof
     load_profile(tx, &row).await
 }
 
-async fn load_profile(tx: &mut Transaction<'_, Sqlite>, row: &SqliteRow) -> Result<Profile> {
+pub(crate) async fn load_profile(
+    tx: &mut Transaction<'_, Sqlite>,
+    row: &SqliteRow,
+) -> Result<Profile> {
     let id: Uuid = get(row, "id")?;
     let mods = sqlx::query("SELECT * FROM profile_mods WHERE profile_id = ? ORDER BY priority")
         .bind(id)
@@ -596,14 +643,14 @@ fn mod_version(row: &SqliteRow) -> Result<ModVersion> {
     })
 }
 
-fn get<'r, T>(row: &'r SqliteRow, column: &str) -> Result<T>
+pub(crate) fn get<'r, T>(row: &'r SqliteRow, column: &str) -> Result<T>
 where
     T: sqlx::Decode<'r, Sqlite> + sqlx::Type<Sqlite>,
 {
     row.try_get(column).map_err(|e| bad_data(column, e))
 }
 
-fn parse<T: FromStr<Err = Error>>(row: &SqliteRow, column: &str) -> Result<T> {
+pub(crate) fn parse<T: FromStr<Err = Error>>(row: &SqliteRow, column: &str) -> Result<T> {
     get::<&str>(row, column)?
         .parse()
         .map_err(|e: Error| bad_data(column, e.detail))
@@ -632,7 +679,7 @@ fn maybe_hash(row: &SqliteRow, column: &str) -> Result<Option<Sha256>> {
         .map_err(|e| bad_data(column, e))
 }
 
-fn hash(row: &SqliteRow, column: &str) -> Result<Sha256> {
+pub(crate) fn hash(row: &SqliteRow, column: &str) -> Result<Sha256> {
     maybe_hash(row, column)?.ok_or_else(|| bad_data(column, "NULL"))
 }
 
@@ -644,7 +691,7 @@ fn hash_blob(hash: &Option<Sha256>) -> Option<Vec<u8>> {
     hash.map(|hash| hash.0.to_vec())
 }
 
-fn not_found(id: Uuid) -> Error {
+pub(crate) fn not_found(id: Uuid) -> Error {
     Error::new(
         "NOT_FOUND",
         "Запись не найдена",
@@ -671,7 +718,7 @@ fn corrupt(detail: impl ToString) -> Error {
     )
 }
 
-fn db_error(error: sqlx::Error) -> Error {
+pub(crate) fn db_error(error: sqlx::Error) -> Error {
     let Some(db) = error.as_database_error() else {
         return Error::new(
             "DB_ERROR",

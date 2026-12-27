@@ -805,9 +805,11 @@ name = "er-launch"
 version = "0.1.0"
 dependencies = [
  "er-core",
+ "er-storage",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "toml",
  "uuid",
 ]

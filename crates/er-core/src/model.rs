@@ -90,6 +90,20 @@ text_enum!(ProfileMode {
     SeamlessCoop = "seamless_coop",
 });
 text_enum!(SavePolicy { Vanilla = "vanilla", Isolated = "isolated" });
+text_enum!(Relation {
+    Required = "required",
+    Optional = "optional",
+    Incompatible = "incompatible",
+});
+text_enum!(
+    /// Кто объявил зависимость. Эвристика — догадка, она не блокирует запуск.
+    Evidence {
+        Author = "author",
+        User = "user",
+        Recipe = "recipe",
+        Heuristic = "heuristic",
+    }
+);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sha256(pub [u8; 32]);
@@ -284,6 +298,19 @@ pub struct ModFile {
     pub content_hash: Sha256,
     pub size: u64,
     pub role: FileRole,
+}
+
+/// Объявленная связь версии мода с другим модом.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Dependency {
+    /// Название, под которым мод указал автор.
+    pub name: String,
+    /// `None`, если такого мода нет в библиотеке.
+    pub mod_id: Option<Uuid>,
+    /// Точная метка версии. `None` — любая.
+    pub version_label: Option<String>,
+    pub relation: Relation,
+    pub evidence: Evidence,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

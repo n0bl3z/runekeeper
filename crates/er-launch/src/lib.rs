@@ -1,22 +1,30 @@
 //! A03. Модель Linux Steam + Proton без обращения к игровым файлам и процессам.
 //! Виртуальные пути в протоколе всегда POSIX, в том числе при запуске тестов на Windows.
+mod input;
+
 use std::collections::{BTreeMap, HashSet};
 
 use er_core::{Error, Result, RuntimeKind};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use input::{Preparation, prepare_launch};
+
 pub const ME3_VERSION: &str = "0.14.0";
 
-#[derive(Deserialize)]
+/// Вход плана. Из TOML его читает `TestBackend`, из профиля БД собирает `prepare_launch`.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Fixture {
+pub struct LaunchInput {
     data_dir: String,
+    /// Папка распакованного дистрибутива ME3. Без неё — стандартная папка в `data_dir`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine_dir: Option<String>,
     installation: Installation,
     profile: Profile,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Installation {
     runtime: RuntimeKind,
@@ -24,7 +32,7 @@ struct Installation {
     exe: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     id: Uuid,
@@ -35,7 +43,7 @@ struct Profile {
     natives: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Package {
     id: String,
@@ -99,7 +107,7 @@ fn validate_path(path: &str, field: &'static str) -> Result<()> {
     {
         return Err(Error::new(
             "INVALID_PATH",
-            "Некорректный путь в фикстуре",
+            "Некорректный путь в плане запуска",
             field,
             "Укажите абсолютный путь Linux без пустых компонентов, . и ..",
         ));
@@ -189,11 +197,7 @@ pub struct TestBackend;
 
 impl TestBackend {
     pub fn prepare(input: &str) -> Result<LaunchPlan> {
-        let Fixture {
-            data_dir,
-            installation,
-            profile,
-        } = toml::from_str(input).map_err(|e: toml::de::Error| {
+        let input: LaunchInput = toml::from_str(input).map_err(|e: toml::de::Error| {
             Error::new(
                 "INVALID_FIXTURE",
                 "Ошибка формата фикстуры",
@@ -201,6 +205,19 @@ impl TestBackend {
                 "Сверьте поля и UUID с fixtures/steam.toml",
             )
         })?;
+        input.plan()
+    }
+}
+
+impl LaunchInput {
+    /// План ME3 v0.14.0 для Linux Steam + Proton. Ничего не пишет и не запускает.
+    pub fn plan(self) -> Result<LaunchPlan> {
+        let Self {
+            data_dir,
+            engine_dir,
+            installation,
+            profile,
+        } = self;
         if profile.me3_version != ME3_VERSION {
             return Err(Error::new(
                 "ENGINE_UNSUPPORTED",
@@ -242,7 +259,10 @@ impl TestBackend {
             ));
         }
 
-        let bin = format!("{data_dir}/tools/me3/{ME3_VERSION}/linux-amd64/bin");
+        let engine_dir =
+            engine_dir.unwrap_or_else(|| format!("{data_dir}/tools/me3/{ME3_VERSION}/linux-amd64"));
+        validate_path(&engine_dir, "engine_dir")?;
+        let bin = format!("{engine_dir}/bin");
         let cwd = format!("{data_dir}/profiles/{}/generated", profile.id);
         let profile_path = format!("{cwd}/profile.me3");
         let savefile = format!("rk-{}.sl2", profile.id.simple());
@@ -273,7 +293,7 @@ impl TestBackend {
             profile_toml,
             savefile,
             warnings: [
-                "Тестовая фикстура. Пути и Steam не проверялись, файлы не записаны, игра не запускалась.",
+                "План без запуска. Пути и Steam не проверялись, файлы не записаны, игра не запускалась.",
                 "При первом запуске ME3 может скопировать исходный сейв в том же каталоге. Нужны согласие и резервная копия.",
             ],
         })

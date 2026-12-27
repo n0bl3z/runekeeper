@@ -5,14 +5,15 @@
 | Путь | Что там |
 |---|---|
 | `Cargo.toml`, `rust-toolchain.toml` | workspace и версия Rust |
-| `crates/er-core/src/` | модели и правила (`model.rs`), ключи путей мода (`mod_path.rs`), ошибка с кодом (`error.rs`) |
-| `crates/er-storage/src/` | папки приложения (`workspace.rs`), SQLite (`db.rs`), пути без потерь (`path_blob.rs`) |
-| `crates/er-storage/migrations/`, `crates/er-storage/tests/` | схема; тесты открытия (`open.rs`) и записей (`records.rs`) |
+| `crates/er-core/src/` | модели и правила (`model.rs`), правки профиля (`profile.rs`), правила конфликтов (`conflict.rs`), ключи путей мода (`mod_path.rs`), ошибка с кодом (`error.rs`) |
+| `crates/er-storage/src/` | папки приложения (`workspace.rs`), SQLite (`db.rs`), профили, зависимости и данные для UI (`profiles.rs`), копия перед миграцией (`backup.rs`), пути без потерь (`path_blob.rs`) |
+| `crates/er-storage/migrations/`, `crates/er-storage/tests/` | схема; тесты открытия (`open.rs`), записей (`records.rs`), профилей и замер (`profiles.rs`), миграции (`migration.rs`) |
 | `crates/er-providers/src/` | импорт ZIP: проверка и распаковка (`archive.rs`), раскладка (`layout.rs`), предпросмотр, импорт и уборка (`import.rs`) |
 | `crates/er-providers/tests/import.rs` | угрозы, сбои, повтор и версии на архивах из тестов |
 | `crates/er-platform/src/` | поиск и сохранение (`discovery.rs`), Steam (`steam.rs`), Proton/Wine/prefix (`runtime.rs`), проверка игры (`game.rs`), разбор VDF (`vdf.rs`) и PE (`pe.rs`) |
 | `crates/er-platform/tests/`, `examples/discover.rs` | фикстуры Steam и EXE в `tests/common`; пример печатает найденное и ничего не пишет |
 | `crates/er-launch/src/lib.rs`, `src/main.rs` | план и TOML для ME3 v0.14.0, CLI dry-run без запуска |
+| `crates/er-launch/src/input.rs`, `tests/profile_input.rs` | профиль из БД → вход плана или причины отказа |
 | `crates/er-launch/fixtures/`, `crates/er-launch/tests/dry_run.rs` | виртуальная установка, эталон профиля и тесты CLI |
 | `docs/adr/0001-me3.md`, `docs/testing/` | проверка релиза A02, протокол A03 и матрица совместимости |
 | `apps/desktop/src-tauri/src/main.rs` | точка входа Tauri; команд IPC пока нет |
@@ -43,7 +44,39 @@ let db = Storage::open(&workspace.db_path()).await?;    // при выходе d
 - **B02:** `save_installation`, `installations`, `delete_installation`; то же для `runtime`. `exe_path` уникален побайтово, поэтому путь сначала нормализовать, а при повторном поиске брать `id` существующей записи.
 - **B03 (готов):** `er_providers::preview` → выбор пользователя, если `recommended` пуст (`ImportPreview::layout(&choice)` пересчитывает файлы) → `import`. `recover` вызвать при старте приложения. Отмена и прогресс — через замыкание `progress`. Вызывать внутри runtime tokio.
 - **Пути файлов мода:** `managed_path` — относительно папки версии, с `/`. Чтобы конфликты находились между модами, раскладка должна быть одинаковой: `package/…` для пакетов, `natives/…` для DLL и файлов рядом с ними, `extra/…` для документации и прочего, что в игру не передаётся. `normalized_key` проверяет путь перед записью на диск, `index_files` находит совпадения без учёта регистра. Повтор архива ищет `versions_by_archive`.
-- **B04:** `save_profile`, `profiles`, `profile`, `delete_profile`, `create_snapshot`, `snapshots`, `save_engine_version`, `engine_versions`. Порядок `Profile.mods` и есть приоритет. Профиль перезаписывается целиком, поэтому правки одного профиля выполнять по очереди. Для запроса конфликтов есть индекс `mod_files(normalized_key)`.
+- **B04:** `save_profile`, `profiles`, `profile`, `delete_profile`, `create_snapshot`, `snapshots`, `save_engine_version`, `engine_versions`. Порядок `Profile.mods` и есть приоритет. `save_profile` перезаписывает профиль целиком, поэтому существующий менять через `edit_profile`.
+
+## Профили и конфликты: для B05 и B06
+
+```rust
+let mut profile = Profile::new(name, installation_id, runtime_id, ProfileMode::Modded);
+profile.engine_version_id = Some(engine_id);              // можно оставить None и выбрать позже
+db.save_profile(&profile).await?;
+db.edit_profile(id, |p| p.add_mod(mod_id, version_id, true)).await?;
+db.edit_profile(id, |p| p.set_load_order(&mod_ids)).await?; // все моды профиля, включая выключенные
+
+let snapshot = db.create_snapshot(id).await?;
+let ready = prepare_launch(&db, &workspace, &snapshot.manifest()?.profile).await?;
+if let Some(input) = ready.input { let plan = input.plan()?; } // иначе причины в ready.issues
+```
+
+- **`prepare_launch` — не разрешение на запуск.** Он не проверяет файлы игры, сейв, активную сессию и то, знает ли Steam игру. Последнее делает `Discovery::assess`. Vanilla и всё, кроме Linux Steam + Proton, получает отказ с причиной.
+- **`EngineVersion::path`** — папка распакованного дистрибутива ME3, внутри неё `bin/me3`. `target` — `linux-amd64` или `windows-amd64`, `artifact_hash` — SHA-256 архива.
+- **`analyze_profile(&profile)`** принимает и несохранённый профиль: для `previewInstall` добавить мод в копию в памяти.
+- **`set_dependencies`** пока никто не вызывает: импорт ZIP зависимостей не знает. Если `mod_id` пуст, обязательная зависимость считается отсутствующей, а несовместимость не проверяется.
+- **Удаление профиля** убирает запись и снапшоты. Папка `profile_dir` с сейвами и моды остаются, об этом нужно сказать пользователю.
+
+Отличия данных ядра от `types.ts`, которые закрывает B06:
+
+| В `types.ts` | В ядре |
+|---|---|
+| `Issue.id`, `subject`, `code`, `modIds` | `Issue`: `detail` вместо `subject`, `id` нет, есть список `files`; коды сверх `IssueCode` — в `conflict.rs` и `input.rs` |
+| `severity` строчными | `INFO`, `WARNING`, `BLOCKER` |
+| `Check[]` по разделам | плоский список, раздел определяется по коду |
+| `engineVersion: string`, `template`, `cover` | могут быть `null`; `template` и `cover` берутся из `settings` |
+| `Snapshot.reason` | нет |
+| `ProfileMod` | дополнительно `versionId` |
+| `activeId` | нет |
 
 ## Поиск игры: `er-platform`
 

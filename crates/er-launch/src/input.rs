@@ -1,0 +1,199 @@
+//! Профиль из БД → вход плана или причины, почему запускать нельзя.
+use std::path::Path;
+
+use er_core::{
+    EngineStatus, EngineVersion, Error, GameInstallation, InstallationStatus, Issue, Profile,
+    ProfileMode, Result, Runtime, RuntimeKind, Severity,
+};
+use er_storage::{Storage, Workspace};
+
+use crate::{Installation, LaunchInput, ME3_VERSION, Package, Profile as InputProfile};
+
+const TARGET: &str = "linux-amd64";
+/// SHA-256 архива ME3 v0.14.0 для Linux из ADR 0001.
+const ARCHIVE_SHA256: &str = "0284fe3e7b223f3f8d7cfbd6011915f3916375e94f417dc266613a10adcfba17";
+
+#[derive(Debug)]
+pub struct Preparation {
+    /// Все причины отказа и предупреждения.
+    pub issues: Vec<Issue>,
+    /// `None`, если среди `issues` есть `Blocker`.
+    pub input: Option<LaunchInput>,
+}
+
+/// Проверяет профиль и собирает вход плана. Для запуска передавать профиль из снапшота:
+/// `snapshot.manifest()?.profile`. Файлы игры, сейв, активную сессию и состояние Steam не проверяет.
+pub async fn prepare_launch(
+    db: &Storage,
+    workspace: &Workspace,
+    profile: &Profile,
+) -> Result<Preparation> {
+    profile.validate()?;
+    let games = db.installations().await?;
+    let runtimes = db.runtimes().await?;
+    let engines = db.engine_versions().await?;
+    let game = games.iter().find(|g| g.id == profile.installation_id);
+    let runtime = runtimes.iter().find(|r| r.id == profile.runtime_id);
+    let engine = engines
+        .iter()
+        .find(|e| Some(e.id) == profile.engine_version_id);
+
+    let mut issues: Vec<Issue> = check(profile, game, runtime, engine)
+        .into_iter()
+        .map(Issue::from)
+        .collect();
+    issues.extend(db.analyze_profile(profile).await?);
+
+    let mut packages = Vec::new();
+    let mut natives = Vec::new();
+    for item in profile.mods.iter().filter(|m| m.enabled) {
+        let dir = workspace.mod_version_dir(item.mod_id, item.version_id);
+        let points = db.load_points(item.version_id).await?;
+        let mut missing = Vec::new();
+        if points.package {
+            let path = dir.join("package");
+            if !path.is_dir() {
+                missing.push("package".to_owned());
+            }
+            packages.push(Package {
+                id: item.mod_id.to_string(),
+                path: text(&path)?,
+            });
+        }
+        for name in points.natives {
+            let path = dir.join(&name);
+            if !path.is_file() {
+                missing.push(name);
+            }
+            natives.push(text(&path)?);
+        }
+        // ME3 пропустил бы такой мод, оставив только предупреждение в логе.
+        if !missing.is_empty() {
+            issues.push(Issue {
+                error: Error::new(
+                    "MOD_FILES_MISSING",
+                    "Файлов мода нет в библиотеке",
+                    dir.display(),
+                    "Подключите диск с библиотекой или установите мод заново",
+                ),
+                mod_ids: vec![item.mod_id],
+                files: missing,
+            });
+        }
+    }
+
+    let blocked = issues.iter().any(|i| i.error.severity == Severity::Blocker);
+    let input = match (game, runtime, engine) {
+        (Some(game), Some(runtime), Some(engine)) if !blocked => Some(LaunchInput {
+            data_dir: text(&workspace.locations().data)?,
+            engine_dir: Some(text(&engine.path)?),
+            installation: Installation {
+                runtime: runtime.kind,
+                steam_dir: runtime.steam_dir.as_deref().map(text).transpose()?,
+                exe: text(&game.exe_path)?,
+            },
+            profile: InputProfile {
+                id: profile.id,
+                me3_version: engine.version.clone(),
+                packages,
+                natives,
+            },
+        }),
+        _ => None,
+    };
+    Ok(Preparation { issues, input })
+}
+
+/// Установка, среда и движок. Коды те же, что у `er-platform`, если смысл совпадает.
+fn check(
+    profile: &Profile,
+    game: Option<&GameInstallation>,
+    runtime: Option<&Runtime>,
+    engine: Option<&EngineVersion>,
+) -> Vec<Error> {
+    let mut errors = Vec::new();
+    match game {
+        Some(game) if game.status == InstallationStatus::Unsupported => errors.push(Error::new(
+            "GAME_NOT_USABLE",
+            "Установка игры не прошла проверку",
+            game.game_root.display(),
+            "Проверьте целостность файлов игры и повторите поиск",
+        )),
+        Some(game) if game.status != InstallationStatus::Missing => {}
+        _ => errors.push(Error::new(
+            "GAME_NOT_FOUND",
+            "Файл игры не найден",
+            game.map_or(profile.installation_id.to_string(), |g| {
+                g.exe_path.display().to_string()
+            }),
+            "Подключите диск с игрой или выберите в профиле другую установку",
+        )),
+    }
+    if profile.mode == ProfileMode::Vanilla {
+        errors.push(Error::new(
+            "VANILLA_LAUNCH_UNAVAILABLE",
+            "Запуск Vanilla из лаунчера ещё не поддерживается",
+            &profile.name,
+            "Запустите игру через Steam",
+        ));
+        return errors;
+    }
+    if !runtime.is_some_and(|r| r.kind == RuntimeKind::SteamProton && r.steam_dir.is_some()) {
+        errors.push(Error::new(
+            "RUNTIME_UNSUPPORTED",
+            "План запуска готов только для Steam с Proton в Linux",
+            runtime.map_or("среда не найдена", |r| r.kind.as_str()),
+            "Выберите в профиле среду Steam Proton",
+        ));
+    }
+    let engine_error = match engine {
+        None => Some((
+            "ENGINE_NOT_SELECTED",
+            "В профиле не выбрана версия ME3",
+            "Выберите в профиле ME3 0.14.0",
+        )),
+        Some(e)
+            if e.engine != "me3"
+                || e.version != ME3_VERSION
+                || e.target != TARGET
+                || e.artifact_hash.to_string() != ARCHIVE_SHA256 =>
+        {
+            Some((
+                "ENGINE_UNSUPPORTED",
+                "Непроверенная версия ME3",
+                "Выберите официальный выпуск ME3 0.14.0 для Linux",
+            ))
+        }
+        Some(e) => match e.status {
+            EngineStatus::Installed => None,
+            EngineStatus::Missing => Some((
+                "ENGINE_MISSING",
+                "Закреплённая версия ME3 не установлена",
+                "Установите закреплённую версию ME3",
+            )),
+            EngineStatus::Damaged => Some((
+                "ENGINE_DAMAGED",
+                "Файлы ME3 повреждены",
+                "Установите закреплённую версию ME3 заново",
+            )),
+        },
+    };
+    if let Some((code, message, fix)) = engine_error {
+        let detail = engine.map_or(profile.name.clone(), |e| {
+            format!("{} {} {}", e.engine, e.version, e.target)
+        });
+        errors.push(Error::new(code, message, detail, fix));
+    }
+    errors
+}
+
+fn text(path: &Path) -> Result<String> {
+    path.to_str().map(Into::into).ok_or_else(|| {
+        Error::new(
+            "PATH_UNSUPPORTED",
+            "Путь нельзя записать в профиль ME3: он не в UTF-8",
+            path.display(),
+            "Переименуйте папку, используя обычные символы",
+        )
+    })
+}
