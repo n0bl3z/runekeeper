@@ -1,13 +1,134 @@
 <script lang="ts">
-  // lang="ts" нужен даже пустому компоненту: без него svelte-check не видит типов при импорте.
+  import { untrack, type Component } from 'svelte';
+  import Dialog from './components/Dialog.svelte';
+  import ErrorState from './components/ErrorState.svelte';
+  import SearchDialog from './components/SearchDialog.svelte';
+  import Sidebar from './components/Sidebar.svelte';
+  import Skeleton from './components/Skeleton.svelte';
+  import TitleBar from './components/TitleBar.svelte';
+  import Toasts from './components/Toasts.svelte';
+  import { app } from './lib/app.svelte';
+  import { t } from './lib/i18n';
+  import { go, router, type Section } from './lib/router.svelte';
+  import Browse from './screens/Browse.svelte';
+  import Doctor from './screens/Doctor.svelte';
+  import Downloads from './screens/Downloads.svelte';
+  import Home from './screens/Home.svelte';
+  import ModDetails from './screens/ModDetails.svelte';
+  import Mods from './screens/Mods.svelte';
+  import Profiles from './screens/Profiles.svelte';
+  import Saves from './screens/Saves.svelte';
+  import Settings from './screens/Settings.svelte';
+  import Welcome from './screens/Welcome.svelte';
+
+  const screens: Record<Section, Component> = {
+    home: Home,
+    browse: Browse,
+    mods: Mods,
+    profiles: Profiles,
+    doctor: Doctor,
+    saves: Saves,
+    downloads: Downloads,
+    settings: Settings,
+  };
+
+  const route = $derived(router.route);
+  const modOpen = $derived(!!route.id && (route.section === 'mods' || route.section === 'browse'));
+
+  let main: HTMLElement;
+  let searching = $state(false);
+  let explaining = $state(false);
+
+  void app.load().then(() => {
+    if (app.status === 'ready' && !app.installations.length && !app.profiles.length) go('welcome');
+  });
+
+  // Новый экран: прокрутка вверх и фокус на содержимое, кроме самого первого показа.
+  let shown = untrack(() => route);
+  $effect(() => {
+    if (route === shown) return;
+    shown = route;
+    main.scrollTop = 0;
+    main.focus({ preventScroll: true });
+  });
+
+  function onkeydown(e: KeyboardEvent) {
+    if (!(e.ctrlKey || e.metaKey) || e.code !== 'KeyK') return;
+    e.preventDefault();
+    if (app.status === 'ready' && route.section !== 'welcome' && !document.querySelector('dialog'))
+      searching = true;
+  }
 </script>
 
-<main aria-label="Runekeeper"></main>
+<svelte:window {onkeydown} />
+<svelte:head>
+  <title>
+    {route.section === 'welcome' ? t.welcome.title : t.nav[route.section]} — {t.brand}
+  </title>
+</svelte:head>
+
+<div class="app">
+  <button class="skip" onclick={() => main.focus()}>{t.shell.skip}</button>
+  {#if route.section !== 'welcome'}<Sidebar />{/if}
+  <div class="column">
+    <TitleBar onsearch={() => (searching = true)} ondemo={() => (explaining = true)} />
+    <main bind:this={main} tabindex="-1">
+      {#if app.status === 'loading'}
+        <Skeleton rows={5} />
+      {:else if app.status === 'error' && app.error}
+        <ErrorState error={app.error} retry={() => app.load()} />
+      {:else if route.section === 'welcome'}
+        <Welcome />
+      {:else if modOpen && route.id}
+        {#key route.id}<ModDetails id={route.id} />{/key}
+      {:else}
+        {const Screen = $derived(screens[route.section])}
+        <Screen />
+      {/if}
+    </main>
+  </div>
+</div>
+
+{#if searching}<SearchDialog onclose={() => (searching = false)} />{/if}
+{#if explaining}
+  <Dialog title={t.shell.demoTitle} onclose={() => (explaining = false)}>
+    <p>{t.shell.demoBody}</p>
+    <p class="muted">{t.shell.demoLocked}</p>
+  </Dialog>
+{/if}
+<Toasts />
 
 <style>
-  :global(body) {
-    margin: 0;
-    background: #0d0e10;
-    color-scheme: dark;
+  .app {
+    display: flex;
+    height: 100%;
+  }
+  .column {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+  }
+  main {
+    flex: 1;
+    min-height: 0;
+    padding: 20px var(--page) var(--page);
+    overflow-y: auto;
+  }
+  main:focus {
+    outline: none;
+  }
+  .skip {
+    position: fixed;
+    z-index: 30;
+    top: 8px;
+    left: 8px;
+    padding: 10px 16px;
+    border: 1px solid var(--gold);
+    border-radius: var(--r-control);
+    background: var(--surface-3);
+  }
+  .skip:not(:focus) {
+    clip-path: inset(50%);
   }
 </style>
