@@ -813,6 +813,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "er-platform"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "er-core",
+ "er-storage",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "winreg",
+]
+
+[[package]]
 name = "er-providers"
 version = "0.1.0"
 dependencies = [
