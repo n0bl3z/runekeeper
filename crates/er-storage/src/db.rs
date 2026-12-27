@@ -23,7 +23,7 @@ static MIGRATOR: Migrator = sqlx::migrate!();
 /// База лаунчера. Каждый метод записи — одна транзакция.
 #[derive(Clone, Debug)]
 pub struct Storage {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
 }
 
 impl Storage {
@@ -596,7 +596,7 @@ fn mod_version(row: &SqliteRow) -> Result<ModVersion> {
     })
 }
 
-fn get<'r, T>(row: &'r SqliteRow, column: &str) -> Result<T>
+pub(crate) fn get<'r, T>(row: &'r SqliteRow, column: &str) -> Result<T>
 where
     T: sqlx::Decode<'r, Sqlite> + sqlx::Type<Sqlite>,
 {
@@ -621,18 +621,18 @@ fn maybe_path(row: &SqliteRow, column: &str) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
-fn path(row: &SqliteRow, column: &str) -> Result<PathBuf> {
+pub(crate) fn path(row: &SqliteRow, column: &str) -> Result<PathBuf> {
     maybe_path(row, column)?.ok_or_else(|| bad_data(column, "NULL"))
 }
 
-fn maybe_hash(row: &SqliteRow, column: &str) -> Result<Option<Sha256>> {
+pub(crate) fn maybe_hash(row: &SqliteRow, column: &str) -> Result<Option<Sha256>> {
     get::<Option<&[u8]>>(row, column)?
         .map(|bytes| bytes.try_into().map(Sha256))
         .transpose()
         .map_err(|e| bad_data(column, e))
 }
 
-fn hash(row: &SqliteRow, column: &str) -> Result<Sha256> {
+pub(crate) fn hash(row: &SqliteRow, column: &str) -> Result<Sha256> {
     maybe_hash(row, column)?.ok_or_else(|| bad_data(column, "NULL"))
 }
 
@@ -640,11 +640,11 @@ fn opt_path(path: &Option<PathBuf>) -> Option<Vec<u8>> {
     path.as_deref().map(path_blob::encode)
 }
 
-fn hash_blob(hash: &Option<Sha256>) -> Option<Vec<u8>> {
+pub(crate) fn hash_blob(hash: &Option<Sha256>) -> Option<Vec<u8>> {
     hash.map(|hash| hash.0.to_vec())
 }
 
-fn not_found(id: Uuid) -> Error {
+pub(crate) fn not_found(id: Uuid) -> Error {
     Error::new(
         "NOT_FOUND",
         "Запись не найдена",
@@ -653,7 +653,7 @@ fn not_found(id: Uuid) -> Error {
     )
 }
 
-fn bad_data(column: &str, detail: impl std::fmt::Display) -> Error {
+pub(crate) fn bad_data(column: &str, detail: impl std::fmt::Display) -> Error {
     Error::new(
         "DB_DATA_INVALID",
         "Недопустимое значение в базе",
@@ -671,7 +671,7 @@ fn corrupt(detail: impl ToString) -> Error {
     )
 }
 
-fn db_error(error: sqlx::Error) -> Error {
+pub(crate) fn db_error(error: sqlx::Error) -> Error {
     let Some(db) = error.as_database_error() else {
         return Error::new(
             "DB_ERROR",

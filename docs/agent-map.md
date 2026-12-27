@@ -6,13 +6,14 @@
 |---|---|
 | `Cargo.toml`, `rust-toolchain.toml` | workspace и версия Rust |
 | `crates/er-core/src/` | модели и правила (`model.rs`), ключи путей мода (`mod_path.rs`), ошибка с кодом (`error.rs`) |
-| `crates/er-storage/src/` | папки приложения (`workspace.rs`), SQLite (`db.rs`), пути без потерь (`path_blob.rs`) |
-| `crates/er-storage/migrations/`, `crates/er-storage/tests/` | схема; тесты открытия (`open.rs`) и записей (`records.rs`) |
+| `crates/er-storage/src/` | папки приложения (`workspace.rs`), SQLite (`db.rs`), копии сохранений (`save_backups.rs`), пути без потерь (`path_blob.rs`) |
+| `crates/er-storage/migrations/`, `crates/er-storage/tests/` | схема (`0001_init`, `0003_save_backups`); тесты открытия (`open.rs`), записей (`records.rs`) и копий (`save_backups.rs`) |
 | `crates/er-providers/src/` | импорт ZIP: проверка и распаковка (`archive.rs`), раскладка (`layout.rs`), предпросмотр, импорт и уборка (`import.rs`) |
 | `crates/er-providers/tests/import.rs` | угрозы, сбои, повтор и версии на архивах из тестов |
 | `crates/er-platform/src/` | поиск и сохранение (`discovery.rs`), Steam (`steam.rs`), Proton/Wine/prefix (`runtime.rs`), проверка игры (`game.rs`), разбор VDF (`vdf.rs`) и PE (`pe.rs`) |
 | `crates/er-platform/tests/`, `examples/discover.rs` | фикстуры Steam и EXE в `tests/common`; пример печатает найденное и ничего не пишет |
 | `crates/er-launch/src/lib.rs`, `src/main.rs` | план и TOML для ME3 v0.14.0, CLI dry-run без запуска |
+| `crates/er-launch/src/saves/`, `tests/saves.rs` | `SaveManager`: поиск аккаунтов, бэкап, проверка, ротация, атомарное восстановление, изоляция, тесты отказов и обезличивания |
 | `crates/er-launch/fixtures/`, `crates/er-launch/tests/dry_run.rs` | виртуальная установка, эталон профиля и тесты CLI |
 | `docs/adr/0001-me3.md`, `docs/testing/` | проверка релиза A02, протокол A03 и матрица совместимости |
 | `apps/desktop/src-tauri/src/main.rs` | точка входа Tauri; команд IPC пока нет |
@@ -51,5 +52,11 @@ let db = Storage::open(&workspace.db_path()).await?;    // при выходе d
 - `Discovery::runners` и `prefixes` — кандидаты. Среду строит `runner.runtime(prefix)` после выбора пользователя, сохраняет `save_runtime`. Для Wine вручную — `wine_runner` и `wine_prefix`.
 - `Discovery::assess(game, runtime)` возвращает состояние пары и причины. Замечания везде имеют тип `er_core::Error`, различать по `code`.
 - `prefix_path` — папка с `drive_c` (для Proton `compatdata/<id>/pfx`), `runner_path` — скрипт `proton` или файл `wine`, `game_root` — папка с `eldenring.exe`.
+
+## Сохранения: `er-launch::saves`
+
+- `SaveManager::new(&workspace, &db, game_checker)` (или `with_sync_checker`). `game_checker: GameProcessChecker` реализует вторая часть B05 (`NotRunning` / `Running` / `Unknown`).
+- `SaveLocation::from_runtime(&runtime, windows_appdata)` → `discover(&location)` возвращает кандидатов `SaveAccountCandidate` с обезличенным `account_ref`; выбор всегда явный, AppID не используется.
+- `profile_isolation`, `backup`, `verify`, `list_backups`, `set_pin`, `plan_retention` → `apply_retention`, `restore_to_profile`, `copy_save_to_profile`. Все отчёты и ошибки возвращают `er_core::Error` без сырых идентификаторов аккаунтов.
 
 Команды — в `README.md`. Граф SpannerCG не построен.
