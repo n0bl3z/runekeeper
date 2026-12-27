@@ -13,14 +13,14 @@ use er_core::{
     ELDEN_RING, Error, GameInstallation, InstallationStatus, Profile, ProfileMode, Result, Runtime,
     RuntimeKind, SavePolicy, Sha256, SourceKind,
 };
-use er_storage::{Locations, Storage, Workspace};
+use er_storage::{Locations, SaveOrigin, Storage, Workspace};
 use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::saves::{
-    GameProcessChecker, GameProcessState, SaveAccountCandidate, SaveLocation, SaveManager,
-    ops::RestoreStep, profile_save_name,
+    AccountRef, ExternalSyncChecker, GameProcessChecker, GameProcessState, SaveAccountCandidate,
+    SaveLocation, SaveManager, ops::RestoreStep, profile_save_name,
 };
 
 struct SwitchableGameChecker {
@@ -381,4 +381,298 @@ async fn restore_rolls_back_cleanly_when_target_did_not_exist() {
     assert!(!fx.save_path.exists());
     assert!(!fx.bak_path.exists());
     assert_no_stage_files(fx.account.save_dir());
+}
+
+// ---- Независимая проверка B05: каждый тест воспроизводит найденный путь потери данных. ----
+
+struct Always;
+
+impl GameProcessChecker for Always {
+    fn check_game_process(&self, _installation: &GameInstallation) -> Result<GameProcessState> {
+        Ok(GameProcessState::NotRunning)
+    }
+}
+
+/// Создаёт файл во время проверки синхронизации, то есть после проверки «цели ещё нет».
+struct CreatesDuringCheck(std::path::PathBuf);
+
+impl ExternalSyncChecker for CreatesDuringCheck {
+    fn check_sync(&self, _: &Path, _: Option<&Path>, _: &AccountRef) -> Result<()> {
+        fs::write(&self.0, b"CREATED_BY_GAME").unwrap();
+        Ok(())
+    }
+}
+
+fn accounts(fx: &Fixture) -> Vec<SaveAccountCandidate> {
+    let prefix = fx._dir.path().join("prefix");
+    SaveManager::new(&fx.workspace, &fx.db, Always)
+        .discover(&SaveLocation::Prefix(prefix))
+        .unwrap()
+        .candidates
+}
+
+fn second_account(fx: &Fixture) -> SaveAccountCandidate {
+    let dir = fx.account.save_dir().with_file_name("76561198000099999");
+    fs::create_dir_all(&dir).unwrap();
+    accounts(fx)
+        .into_iter()
+        .find(|a| a.save_dir() == dir)
+        .unwrap()
+}
+
+async fn vanilla_profile(fx: &Fixture, name: &str) -> Profile {
+    let profile = Profile::new(
+        name,
+        fx.installation.id,
+        fx.profile.runtime_id,
+        ProfileMode::Vanilla,
+    );
+    fx.db.save_profile(&profile).await.unwrap();
+    profile
+}
+
+/// Основного файла нет, остался только `.bak`: это единственная копия прогресса.
+#[tokio::test]
+async fn restore_keeps_a_lone_bak() {
+    for fail in [false, true] {
+        let fx = prepare_restore_fixture(true).await;
+        fs::remove_file(&fx.save_path).unwrap();
+        let mgr = SaveManager::new(&fx.workspace, &fx.db, Always);
+        let result = mgr
+            .restore_to_profile_with_hook(
+                &fx.installation,
+                &fx.profile,
+                &fx.account,
+                fx.backup_v1_id,
+                |step| match step {
+                    RestoreStep::PostReplaceVerify if fail => Err(injected(step)),
+                    _ => Ok(()),
+                },
+            )
+            .await;
+        assert_eq!(result.is_err(), fail);
+        if fail {
+            assert!(!fx.save_path.exists());
+            assert_eq!(fs::read(&fx.bak_path).unwrap(), b"SAVE_V2_CURRENT_BAK");
+        }
+        let kept = mgr.list_backups(fx.profile.id).await.unwrap();
+        assert!(
+            kept.iter()
+                .any(|b| b.save_hash == Sha256::of(b"SAVE_V2_CURRENT_BAK")),
+            "единственная копия .bak потеряна"
+        );
+    }
+}
+
+/// Сбой после замены основного файла: пользователь видит ошибку, значит файл должен быть прежним.
+#[tokio::test]
+async fn failure_right_after_replace_rolls_back() {
+    let fx = prepare_restore_fixture(true).await;
+    let mgr = SaveManager::new(&fx.workspace, &fx.db, Always);
+    let err = mgr
+        .restore_to_profile_with_hook(
+            &fx.installation,
+            &fx.profile,
+            &fx.account,
+            fx.backup_v1_id,
+            |step| match step {
+                RestoreStep::SyncAfterReplace => Err(injected(step)),
+                _ => Ok(()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "INJECTED_FAULT");
+    assert_eq!(fs::read(&fx.save_path).unwrap(), b"SAVE_V2_CURRENT_STATE");
+    assert_eq!(fs::read(&fx.bak_path).unwrap(), b"SAVE_V2_CURRENT_BAK");
+}
+
+/// Два профиля Vanilla пишут в один и тот же ER0000.sl2.
+#[tokio::test(flavor = "multi_thread")]
+async fn profiles_sharing_a_file_share_the_lock() {
+    let fx = prepare_restore_fixture(true).await;
+    fs::write(fx.account.save_dir().join("ER0000.sl2"), b"VANILLA").unwrap();
+    let (a, b) = (
+        vanilla_profile(&fx, "Ваниль 1").await,
+        vanilla_profile(&fx, "Ваниль 2").await,
+    );
+    let mgr = SaveManager::new(&fx.workspace, &fx.db, Always);
+    let backup = mgr
+        .backup(&fx.installation, &a, &fx.account, false, None)
+        .await
+        .unwrap();
+    let mut other = None;
+    mgr.restore_to_profile_with_hook(&fx.installation, &a, &fx.account, backup.id, |step| {
+        if step == RestoreStep::AtomicReplace {
+            other = Some(tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(mgr.restore_to_profile(
+                    &fx.installation,
+                    &b,
+                    &fx.account,
+                    backup.id,
+                ))
+            }));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(other.unwrap().unwrap_err().code, "SAVES_BUSY");
+}
+
+/// Проверка «игра закрыта» по чужой установке ничего не говорит об игре профиля.
+#[tokio::test]
+async fn installation_must_belong_to_the_profile() {
+    let fx = prepare_restore_fixture(true).await;
+    fs::write(fx.account.save_dir().join("ER0000.sl2"), b"VANILLA").unwrap();
+    let other = GameInstallation {
+        id: Uuid::new_v4(),
+        exe_path: fx._dir.path().join("Другая/eldenring.exe"),
+        game_root: fx._dir.path().join("Другая"),
+        ..fx.installation.clone()
+    };
+    fx.db.save_installation(&other).await.unwrap();
+    let mgr = SaveManager::new(&fx.workspace, &fx.db, Always);
+    let restore = mgr
+        .restore_to_profile(&other, &fx.profile, &fx.account, fx.backup_v1_id)
+        .await
+        .unwrap_err();
+    let backup = mgr
+        .backup(&other, &fx.profile, &fx.account, false, None)
+        .await
+        .unwrap_err();
+    fs::remove_file(&fx.save_path).unwrap();
+    fs::remove_file(&fx.bak_path).unwrap();
+    let copy = mgr
+        .copy_save_to_profile(
+            &other,
+            &fx.profile,
+            &fx.account,
+            SaveOrigin::Vanilla,
+            "ER0000.sl2",
+        )
+        .await
+        .unwrap_err();
+    for err in [restore, backup, copy] {
+        assert_eq!(err.code, "INSTALLATION_MISMATCH");
+    }
+}
+
+/// Сейв привязан к аккаунту: чужая копия подменила бы прогресс нерабочим файлом.
+#[tokio::test]
+async fn backup_of_another_account_is_refused() {
+    let fx = prepare_restore_fixture(true).await;
+    let other = second_account(&fx);
+    let target = other.save_dir().join(fx.save_path.file_name().unwrap());
+    fs::write(&target, b"SECOND_ACCOUNT").unwrap();
+    let err = SaveManager::new(&fx.workspace, &fx.db, Always)
+        .restore_to_profile(&fx.installation, &fx.profile, &other, fx.backup_v1_id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "ACCOUNT_MISMATCH");
+    assert_eq!(fs::read(&target).unwrap(), b"SECOND_ACCOUNT");
+}
+
+#[tokio::test]
+async fn copy_source_must_be_the_vanilla_file_of_the_chosen_account() {
+    let fx = prepare_restore_fixture(false).await;
+    let other = second_account(&fx);
+    fs::write(other.save_dir().join("ER0000.sl2"), b"SECOND_ACCOUNT").unwrap();
+    fs::write(fx.account.save_dir().join("rk-other.sl2"), b"MODDED").unwrap();
+    let mgr = SaveManager::new(&fx.workspace, &fx.db, Always);
+    for name in ["../76561198000099999/ER0000.sl2", "rk-other.sl2"] {
+        let result = mgr
+            .copy_save_to_profile(
+                &fx.installation,
+                &fx.profile,
+                &fx.account,
+                SaveOrigin::Vanilla,
+                name,
+            )
+            .await;
+        assert_eq!(result.unwrap_err().code, "SAVE_SOURCE_INVALID", "{name}");
+        assert!(!fx.save_path.exists());
+    }
+}
+
+#[tokio::test]
+async fn copy_never_overwrites_a_target_that_appeared_meanwhile() {
+    let fx = prepare_restore_fixture(false).await;
+    fs::write(fx.account.save_dir().join("ER0000.sl2"), b"VANILLA").unwrap();
+    let checker = CreatesDuringCheck(fx.save_path.clone());
+    let err = SaveManager::with_sync_checker(&fx.workspace, &fx.db, Always, checker)
+        .copy_save_to_profile(
+            &fx.installation,
+            &fx.profile,
+            &fx.account,
+            SaveOrigin::Vanilla,
+            "ER0000.sl2",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "TARGET_SAVE_EXISTS");
+    assert_eq!(fs::read(&fx.save_path).unwrap(), b"CREATED_BY_GAME");
+    assert_no_stage_files(fx.account.save_dir());
+}
+
+/// Частая игра одним аккаунтом не должна вытеснять копии другого.
+#[tokio::test]
+async fn retention_counts_each_account_separately() {
+    let fx = prepare_restore_fixture(true).await;
+    let other = second_account(&fx);
+    fs::write(
+        other.save_dir().join(fx.save_path.file_name().unwrap()),
+        b"SECOND_ACCOUNT",
+    )
+    .unwrap();
+    let mgr = SaveManager::new(&fx.workspace, &fx.db, Always);
+    for _ in 0..2 {
+        mgr.backup(&fx.installation, &fx.profile, &other, false, None)
+            .await
+            .unwrap();
+    }
+    let plan = mgr.plan_retention(fx.profile.id, 1).await.unwrap();
+    assert!(plan.keep.iter().any(|b| b.id == fx.backup_v1_id));
+    assert_eq!(plan.to_delete.len(), 1);
+}
+
+/// Файлы подготовки от аварийно прерванного восстановления не копятся в папке игры.
+#[tokio::test]
+async fn stale_stage_files_are_removed_by_the_next_operation() {
+    let fx = prepare_restore_fixture(true).await;
+    let stale = fx.account.save_dir().join(".rk-stage-crashed");
+    fs::write(&stale, b"half").unwrap();
+    SaveManager::new(&fx.workspace, &fx.db, Always)
+        .restore_to_profile(&fx.installation, &fx.profile, &fx.account, fx.backup_v1_id)
+        .await
+        .unwrap();
+    assert!(!stale.exists());
+}
+
+/// После удаления профиля копии видны и восстанавливаются в другой профиль.
+#[tokio::test]
+async fn backups_outlive_their_profile() {
+    let fx = prepare_restore_fixture(true).await;
+    fx.db.delete_profile(fx.profile.id).await.unwrap();
+    let mgr = SaveManager::new(&fx.workspace, &fx.db, Always);
+    let left = mgr.orphaned_backups().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].profile_name, "Модовый");
+    let heir = Profile::new(
+        "Наследник",
+        fx.installation.id,
+        fx.profile.runtime_id,
+        ProfileMode::Modded,
+    );
+    fx.db.save_profile(&heir).await.unwrap();
+    let report = mgr
+        .restore_to_profile(&fx.installation, &heir, &fx.account, left[0].id)
+        .await
+        .unwrap();
+    assert_eq!(report.warnings[0].code, "CROSS_PROFILE_RESTORE");
+    let restored = fx
+        .account
+        .save_dir()
+        .join(profile_save_name(&heir).unwrap());
+    assert_eq!(fs::read(restored).unwrap(), b"SAVE_V1_CONTENT_PAYLOAD");
 }

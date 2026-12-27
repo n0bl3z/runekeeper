@@ -267,6 +267,8 @@ impl<T: ExternalSyncChecker + ?Sized> ExternalSyncChecker for Arc<T> {
 pub struct BackupSummary {
     pub id: Uuid,
     pub profile_id: Uuid,
+    /// Имя профиля на момент копирования: сам профиль мог быть удалён.
+    pub profile_name: String,
     pub installation_id: Uuid,
     pub account_ref: String,
     pub save_name: String,
@@ -284,6 +286,7 @@ impl From<&SaveBackupRecord> for BackupSummary {
         Self {
             id: record.id,
             profile_id: record.profile_id,
+            profile_name: record.profile_name.clone(),
             installation_id: record.installation_id,
             account_ref: record.account_ref.clone(),
             save_name: record.save_name.clone(),
