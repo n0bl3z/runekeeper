@@ -3,6 +3,7 @@ members = [
     "apps/desktop/src-tauri",
     "crates/er-core",
     "crates/er-launch",
+    "crates/er-platform",
     "crates/er-storage",
 ]
 resolver = "3"
