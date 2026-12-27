@@ -1,0 +1,20 @@
+# Виртуальная установка Linux. Путей на диске может не быть.
+data_dir = "/fixture/Данные Runekeeper"
+
+[installation]
+runtime = "steam_proton"
+steam_dir = "/fixture/Steam"
+exe = "/fixture/Игры Steam/ELDEN RING/Game/eldenring.exe"
+
+[profile]
+id = "80c4baa5-5eb2-4bbe-a057-546064b9d212"
+me3_version = "0.14.0"
+natives = ["/fixture/Моды/Свет и тень.dll"]
+
+[[profile.packages]]
+id = "base"
+path = "/fixture/Моды/Основной"
+
+[[profile.packages]]
+id = "patch"
+path = "/fixture/Моды/Правки №1"

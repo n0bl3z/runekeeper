@@ -1,0 +1,21 @@
+profileVersion = "v1"
+savefile = "rk-80c4baa55eb24bbea057546064b9d212.sl2"
+start_online = false
+
+[[supports]]
+game = "eldenring"
+
+[[packages]]
+id = "base"
+path = "/fixture/Моды/Основной"
+
+[[packages]]
+id = "patch"
+path = "/fixture/Моды/Правки №1"
+
+[[packages.load_after]]
+id = "base"
+optional = false
+
+[[natives]]
+path = "/fixture/Моды/Свет и тень.dll"
