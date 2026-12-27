@@ -2,7 +2,7 @@
 
 Локальный менеджер модов Elden Ring (Rust, Tauri 2, Svelte 5, ME3). Название рабочее.
 
-Сейчас это только пустая оболочка (срез A01): окно «Runekeeper» без функций. Требования — в [docs/SPEC.md](docs/SPEC.md), состояние — в [docs/STATUS.md](docs/STATUS.md).
+Сейчас это интерфейс на демо-данных: моды не ставятся, игра не запускается. Требования — в [docs/SPEC.md](docs/SPEC.md), состояние — в [docs/STATUS.md](docs/STATUS.md).
 
 ## Что нужно
 
@@ -23,6 +23,7 @@ npm run format         # форматирование Prettier
 npm run check          # svelte-check и TypeScript
 npm test               # Vitest
 npm run build          # только фронтенд
+npm run test:ui        # проверка собранного UI в Chromium (после build); -- --shots обновит снимки
 ```
 
 Из корня (сначала нужен `npm run build`, иначе нет `dist/`):

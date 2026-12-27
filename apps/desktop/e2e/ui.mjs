@@ -1,0 +1,216 @@
+/**
+ * Проверка собранного интерфейса в настоящем браузере и снимки всех экранов.
+ *   npm run build && npm run test:ui            — проверки
+ *   npm run test:ui -- --shots                  — ещё и docs/ui-screenshots/
+ * Браузер: CHROMIUM или /usr/bin/chromium. CSP берётся из tauri.conf.json.
+ */
+import assert from 'node:assert/strict';
+import { readFileSync, mkdirSync } from 'node:fs';
+import { chromium } from 'playwright-core';
+import { preview } from 'vite';
+
+const root = new URL('../', import.meta.url);
+const shots = process.argv.includes('--shots');
+const out = new URL('../../docs/ui-screenshots/', root).pathname;
+const csp = JSON.parse(readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8')).app
+  .security.csp;
+
+const sizes = [
+  { width: 1280, height: 800 },
+  { width: 1586, height: 992 },
+];
+const click =
+  (name, role = 'button') =>
+  (page) =>
+    page.getByRole(role, { name }).first().click();
+
+/** [имя файла, адрес, что сделать перед снимком] */
+const screens = [
+  ['home', '#/home'],
+  ['browse', '#/browse'],
+  ['browse-local', '#/browse', click('Локальные', 'tab')],
+  ['mods', '#/mods'],
+  ['profiles', '#/profiles'],
+  ['profile-settings', '#/profiles/vanilla', click('Настройки', 'tab')],
+  ['profile-history', '#/profiles', click('История', 'tab')],
+  ['doctor', '#/doctor/overhaul'],
+  ['doctor-warnings', '#/doctor'],
+  ['saves', '#/saves'],
+  ['downloads', '#/downloads'],
+  ['settings', '#/settings'],
+  ['mod-details', '#/mods/reforged'],
+  ['mod-long-name', '#/mods/community-fixes'],
+  ['dialog-install', '#/browse', click('Установить…')],
+  ['dialog-launch', '#/home', click('Играть')],
+  ['dialog-create-profile', '#/profiles', click('Создать профиль')],
+  [
+    'dialog-delete',
+    '#/profiles',
+    async (page) => {
+      await click('Действия: Vanilla+')(page);
+      await click('Удалить профиль…', 'menuitem')(page);
+    },
+  ],
+  ['search', '#/home', (page) => page.keyboard.press('Control+k')],
+  ['welcome', '?demo=first-run', click('Найти игру')],
+  ['empty-home', '?demo=empty#/home'],
+  ['empty-mods', '?demo=empty#/mods'],
+  ['empty-saves', '?demo=empty#/saves'],
+  ['loading', '?demo=loading#/home'],
+  ['error', '?demo=error#/home'],
+];
+
+const server = await preview({
+  root: root.pathname,
+  logLevel: 'error',
+  preview: { port: 4317, strictPort: true, headers: { 'Content-Security-Policy': csp } },
+});
+const base = 'http://localhost:4317/';
+const browser = await chromium.launch({
+  executablePath: process.env.CHROMIUM ?? '/usr/bin/chromium',
+});
+const problems = [];
+
+async function open(size, url) {
+  const context = await browser.newContext({
+    viewport: size,
+    locale: 'ru-RU',
+    reducedMotion: 'reduce',
+  });
+  context.setDefaultTimeout(5000);
+  const page = await context.newPage();
+  page.on('pageerror', (e) => problems.push(`${url}: ${e.message}`));
+  page.on(
+    'console',
+    (m) =>
+      m.type() === 'error' &&
+      !m.location().url.endsWith('/favicon.ico') &&
+      problems.push(`${url}: ${m.text()}`),
+  );
+  await page.goto(base + url);
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForTimeout(350);
+  return page;
+}
+
+/** Ничего не вылезает за окно, а текст кнопок и плашек не обрезан. */
+const layout = () => {
+  const bad = [];
+  const main = document.querySelector('main');
+  if (main.scrollWidth > main.clientWidth + 1) bad.push('горизонтальная прокрутка main');
+  const scope = document.querySelector('dialog[open]') ?? document.body;
+  const edge = scope === document.body ? innerWidth : scope.getBoundingClientRect().right;
+  for (const el of scope.querySelectorAll('button, a, .badge, h1, h2, h3, strong, input, select')) {
+    const box = el.getBoundingClientRect();
+    if (!box.width || el.closest('.sr-only, .skip')) continue;
+    const name = `${el.tagName} «${el.textContent.trim().slice(0, 40)}»`;
+    if (box.right > edge + 1) bad.push(`${name} за краем`);
+    if (el.matches('button, .badge') && el.scrollWidth > el.clientWidth + 2)
+      bad.push(`${name} обрезан`);
+  }
+  for (const el of document.querySelectorAll('main button, main a, main select')) {
+    const box = el.getBoundingClientRect();
+    if (box.width && box.height < 24 && !el.closest('.hit'))
+      bad.push(`мелкая цель ${el.className}`);
+  }
+  return bad;
+};
+
+async function shoot(size) {
+  const dir = `${out}${size.width}x${size.height}/`;
+  if (shots) mkdirSync(dir, { recursive: true });
+  for (const [name, url, act] of screens) {
+    const page = await open(size, url);
+    if (act) {
+      await act(page);
+      await page.waitForTimeout(400);
+    }
+    for (const bad of await page.evaluate(layout)) problems.push(`${size.width} ${name}: ${bad}`);
+    if (shots) await page.screenshot({ path: `${dir}${name}.jpg`, quality: 88 });
+    await page.context().close();
+  }
+}
+
+async function keyboard() {
+  const page = await open(sizes[0], '#/profiles');
+  const names = () => page.locator('tbody .name a').allTextContents();
+  const focused = () =>
+    page.evaluate(() => {
+      const el = document.activeElement;
+      return {
+        label: el.getAttribute('aria-label') ?? el.textContent.trim(),
+        outline: getComputedStyle(el).outlineStyle,
+      };
+    });
+
+  // Каждый шаг Tab показывает рамку фокуса.
+  for (let i = 0; i < 25; i++) {
+    await page.keyboard.press('Tab');
+    const at = await page.evaluate(() => {
+      const el = document.activeElement;
+      return { tag: el.tagName, outline: getComputedStyle(el).outlineStyle };
+    });
+    assert.notEqual(at.outline, 'none', `нет рамки фокуса на ${at.tag}, шаг ${i}`);
+  }
+
+  // Порядок загрузки: стрелки, фокус остаётся на ручке.
+  const before = await names();
+  await page.getByRole('button', { name: `Порядок загрузки «${before[0]}»` }).focus();
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.waitForTimeout(500);
+  const after = await names();
+  assert.deepEqual(after.slice(0, 3), [before[1], before[2], before[0]]);
+  assert.match((await focused()).label, new RegExp(`${before[0]}»: 3`));
+
+  // Порядок загрузки: мышь.
+  const handle = page.getByRole('button', { name: `Порядок загрузки «${after[0]}»` });
+  const from = await handle.boundingBox();
+  const to = await page
+    .getByRole('button', { name: `Порядок загрузки «${after[3]}»` })
+    .boundingBox();
+  await page.mouse.move(from.x + 10, from.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 10, to.y + 30, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  assert.equal((await names())[3], after[0]);
+
+  // Поиск: Ctrl+K, ввод, Enter; Escape закрывает и возвращает фокус.
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('загруз');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(200);
+  assert.match(page.url(), /#\/downloads$/);
+  const opener = page.getByRole('button', { name: /Поиск модов/ });
+  await opener.focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('dialog').count(), 0);
+  assert.match((await focused()).label, /Поиск модов/);
+
+  // Меню: стрелки и Escape.
+  await page.goto(`${base}#/profiles`);
+  await page.waitForTimeout(400);
+  await page.getByRole('button', { name: 'Действия: Vanilla+' }).focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('ArrowDown');
+  assert.equal((await focused()).label, 'Создать копию');
+  await page.keyboard.press('Escape');
+  assert.equal((await focused()).label, 'Действия: Vanilla+');
+  await page.context().close();
+}
+
+try {
+  await Promise.all([...sizes.map(shoot), keyboard()]);
+} finally {
+  await browser.close();
+  await server.close();
+}
+if (problems.length) {
+  console.error([...new Set(problems)].join('\n'));
+  process.exit(1);
+}
+console.log(
+  `UI: ${screens.length} состояний × ${sizes.length} размера, клавиатура — без замечаний`,
+);
