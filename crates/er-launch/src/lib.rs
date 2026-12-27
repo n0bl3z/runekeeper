@@ -2,6 +2,7 @@
 //! Виртуальные пути в протоколе всегда POSIX, в том числе при запуске тестов на Windows.
 use std::collections::{BTreeMap, HashSet};
 
+use er_core::{Error, Result, RuntimeKind};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -18,7 +19,7 @@ struct Fixture {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Installation {
-    runtime: String,
+    runtime: RuntimeKind,
     steam_dir: Option<String>,
     exe: String,
 }
@@ -42,35 +43,9 @@ struct Package {
 }
 
 #[derive(Debug, Serialize)]
-pub struct Blocker {
-    pub code: &'static str,
-    severity: &'static str,
-    message: &'static str,
-    detail: String,
-    fix: &'static str,
-}
-
-impl Blocker {
-    pub fn new(
-        code: &'static str,
-        message: &'static str,
-        detail: impl ToString,
-        fix: &'static str,
-    ) -> Self {
-        Self {
-            code,
-            severity: "BLOCKER",
-            message,
-            detail: detail.to_string(),
-            fix,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
 pub struct LaunchPlan {
     backend: &'static str,
-    runtime: String,
+    runtime: RuntimeKind,
     me3_version: String,
     program: String,
     argv: Vec<String>,
@@ -113,7 +88,7 @@ struct Dependency<'a> {
     optional: bool,
 }
 
-fn validate_path(path: &str, field: &'static str) -> Result<(), Blocker> {
+fn validate_path(path: &str, field: &'static str) -> Result<()> {
     if !path.starts_with('/')
         || path
             .split('/')
@@ -122,7 +97,7 @@ fn validate_path(path: &str, field: &'static str) -> Result<(), Blocker> {
         || path.contains('\\')
         || path.chars().any(char::is_control)
     {
-        return Err(Blocker::new(
+        return Err(Error::new(
             "INVALID_PATH",
             "Некорректный путь в фикстуре",
             field,
@@ -133,12 +108,12 @@ fn validate_path(path: &str, field: &'static str) -> Result<(), Blocker> {
 }
 
 impl Profile {
-    fn render(&self, savefile: &str) -> Result<String, Blocker> {
+    fn render(&self, savefile: &str) -> Result<String> {
         let mut ids = HashSet::new();
         for package in &self.packages {
             validate_path(&package.path, "packages.path")?;
             if package.id.trim().is_empty() || !ids.insert(package.id.to_lowercase()) {
-                return Err(Blocker::new(
+                return Err(Error::new(
                     "INVALID_PACKAGE_ID",
                     "Пустой или повторяющийся ID пакета",
                     &package.id,
@@ -151,7 +126,7 @@ impl Profile {
             validate_path(path, "natives")?;
             let name = basename(path).to_lowercase();
             if !name.ends_with(".dll") || name == ".dll" || !ids.insert(name) {
-                return Err(Blocker::new(
+                return Err(Error::new(
                     "INVALID_NATIVE",
                     "Некорректное или повторяющееся имя DLL",
                     basename(path),
@@ -173,7 +148,7 @@ impl Profile {
             natives: ordered(self.natives.iter().map(|p| (None, p.as_str()))),
         })
         .map_err(|e| {
-            Blocker::new(
+            Error::new(
                 "PROFILE_INVALID",
                 "Ошибка генерации профиля ME3",
                 e,
@@ -213,13 +188,13 @@ fn ordered<'a>(sources: impl Iterator<Item = (Option<&'a str>, &'a str)>) -> Vec
 pub struct TestBackend;
 
 impl TestBackend {
-    pub fn prepare(input: &str) -> Result<LaunchPlan, Blocker> {
+    pub fn prepare(input: &str) -> Result<LaunchPlan> {
         let Fixture {
             data_dir,
             installation,
             profile,
         } = toml::from_str(input).map_err(|e: toml::de::Error| {
-            Blocker::new(
+            Error::new(
                 "INVALID_FIXTURE",
                 "Ошибка формата фикстуры",
                 e.message(),
@@ -227,7 +202,7 @@ impl TestBackend {
             )
         })?;
         if profile.me3_version != ME3_VERSION {
-            return Err(Blocker::new(
+            return Err(Error::new(
                 "ENGINE_UNSUPPORTED",
                 "Непроверенная версия ME3",
                 &profile.me3_version,
@@ -235,7 +210,7 @@ impl TestBackend {
             ));
         }
         if profile.id.is_nil() {
-            return Err(Blocker::new(
+            return Err(Error::new(
                 "INVALID_PROFILE_ID",
                 "Пустой UUID профиля",
                 profile.id,
@@ -247,11 +222,11 @@ impl TestBackend {
             steam_dir,
             exe,
         } = installation;
-        let Some(steam_dir) = steam_dir.filter(|_| runtime == "steam_proton") else {
-            return Err(Blocker::new(
+        let Some(steam_dir) = steam_dir.filter(|_| runtime == RuntimeKind::SteamProton) else {
+            return Err(Error::new(
                 "RUNTIME_UNSUPPORTED",
                 "Для Linux ME3 требуется Steam с Proton",
-                &runtime,
+                runtime.as_str(),
                 "Выберите steam_proton и укажите steam_dir",
             ));
         };
@@ -259,7 +234,7 @@ impl TestBackend {
         validate_path(&exe, "exe")?;
         validate_path(&data_dir, "data_dir")?;
         if basename(&exe) != "eldenring.exe" {
-            return Err(Blocker::new(
+            return Err(Error::new(
                 "INVALID_GAME_EXE",
                 "Ожидается eldenring.exe",
                 basename(&exe),

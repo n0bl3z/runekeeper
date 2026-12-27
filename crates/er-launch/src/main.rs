@@ -1,13 +1,14 @@
 use std::{env, fs, path::PathBuf, process::ExitCode};
 
-use er_launch::{Blocker, LaunchPlan, TestBackend};
+use er_core::{Error, Result};
+use er_launch::{LaunchPlan, TestBackend};
 
-fn plan() -> Result<LaunchPlan, Blocker> {
+fn plan() -> Result<LaunchPlan> {
     let mut args = env::args_os().skip(1);
     let file = match (args.next(), args.next(), args.next()) {
         (Some(mode), Some(path), None) if mode == "dry-run" => PathBuf::from(path),
         _ => {
-            return Err(Blocker::new(
+            return Err(Error::new(
                 "USAGE",
                 "Ожидается режим dry-run и путь к фикстуре",
                 "argv",
@@ -16,7 +17,7 @@ fn plan() -> Result<LaunchPlan, Blocker> {
         }
     };
     let input = fs::read_to_string(file).map_err(|e| {
-        Blocker::new(
+        Error::new(
             "FIXTURE_IO",
             "Не удалось прочитать фикстуру",
             e,

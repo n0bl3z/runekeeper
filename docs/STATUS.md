@@ -12,11 +12,15 @@
 
 На Linux x64 прошли `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (7 тестов er-launch и 1 тест оболочки) и `cargo build --workspace --locked`.
 
+**B01** — `er-core` (модели, правила, структурированные ошибки) и `er-storage` (рабочее пространство, SQLite с миграцией `0001_init`, репозитории для B02–B04). `er-launch` использует ошибки и `RuntimeKind` из `er-core`. В приложении хранилище пока не подключено: команд Tauri нет.
+
+Для B01 на Linux x64 прошли `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (7 тестов er-core, 14 er-storage, 7 er-launch, 1 оболочки) и `cargo build --workspace --locked`. Код для Windows (пути UTF-16, LocalAppData) не компилировался и не запускался.
+
 ## Не готово
 
 **Блокер A03** — реальный запуск игры требует согласия владельца на прогон и первое копирование сейва, проверки установки, аккаунта и резервной копии. Работа мода, изоляция сейва и возврат в Vanilla [не проверены](testing/COMPATIBILITY.md). [Инструкция владельцу](testing/A03.md).
 
-Дальнейшие срезы включают поиск установки, SQLite, экраны из макетов и установку модов.
+Дальнейшие срезы включают поиск установки, экраны из макетов и установку модов.
 
 ## Проверенные платформы
 
