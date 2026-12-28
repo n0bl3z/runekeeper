@@ -9,6 +9,7 @@ pub use integrity::{
 };
 pub use versions::{GameRevision, RemovalPlan};
 mod overhaul;
+mod own_proxy;
 mod path_blob;
 mod profiles;
 mod proxy;
@@ -18,6 +19,10 @@ mod sessions;
 mod workspace;
 
 pub use db::Storage;
+pub use own_proxy::{
+    OwnChanges, OwnFile, OwnProxy, build_own_proxy, check_layout, inspect_own_proxy, list_files,
+    remove_own_files, remove_revision, same_name,
+};
 pub use profiles::{LoadPoints, ProfileModView, ProfileView, SnapshotView};
 pub use safe_mode::{SafeModeRun, closing_error};
 pub use save_backups::{SaveBackupRecord, SaveOrigin};

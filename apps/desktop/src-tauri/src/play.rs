@@ -222,7 +222,7 @@ impl Core {
             profile_id: id,
             account_ref: self.last_account(id).await?,
             confirm_first_copy: false,
-            proxy: None,
+            ..Default::default()
         };
         let service = DiagnosticService::new(&self.launcher);
         let found = service.diagnose(&scan.discovery, &request).await?;

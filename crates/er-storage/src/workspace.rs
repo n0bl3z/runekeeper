@@ -91,6 +91,7 @@ impl Workspace {
             workspace.downloads_dir(),
             workspace.staging_dir(),
             workspace.locations.library.join("mods"),
+            workspace.locations.library.join("proxies"),
         ] {
             prepare_dir(&dir).map_err(|e| io_error(&dir, &e))?;
         }

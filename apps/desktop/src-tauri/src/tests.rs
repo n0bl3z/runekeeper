@@ -441,6 +441,8 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
         "report",
         "folderImport",
         "safeMode",
+        #[cfg(target_os = "linux")]
+        "ownProxy",
     ];
     assert_eq!(info["features"], json!(ready));
     assert_eq!(info["finished"], json!([]));

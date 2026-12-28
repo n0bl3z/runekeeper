@@ -204,7 +204,7 @@ impl Env {
             profile_id: profile.id,
             account_ref: Some(self.account.clone()),
             confirm_first_copy: true,
-            proxy: None,
+            ..Default::default()
         }
     }
 
@@ -1030,7 +1030,7 @@ async fn preflight_reports_every_problem_with_actions() {
     // Посторонняя DLL опасна и для Vanilla.
     let dll = env.game.game_root.join("DInput8.dll");
     fs::write(&dll, "").unwrap();
-    for profile in [&env.profile, &env.vanilla] {
+    for (profile, closed) in [(&env.profile, false), (&env.vanilla, true)] {
         let result = env.check(profile).await;
         let check = result
             .checks
@@ -1038,7 +1038,7 @@ async fn preflight_reports_every_problem_with_actions() {
             .find(|c| c.issue.error.code == "GAME_DIR_MODIFIED")
             .unwrap();
         assert_eq!(check.actions, [Action::CleanGameFolder, Action::Retry]);
-        assert!(result.plan.is_none());
+        assert_eq!(result.plan.is_none(), closed);
     }
     // Чужой файл не удаляется.
     assert!(dll.exists());
@@ -1214,13 +1214,17 @@ async fn versions_preview_update_rollback_and_preflight() {
     assert_eq!(plan.files[0].changed, ["package/parts/a"]);
     assert_eq!(plan.previous[0].label, "1");
     assert_eq!(plan.proposed[0].label, "2");
-    let dll = env.game.game_root.join("dxgi.dll");
-    fs::write(&dll, "foreign").unwrap();
+    // Чужая DLL смене версии не мешает, пропавшая игра — мешает.
+    let exe = &env.game.exe_path;
+    let away = env.fx.root.join("away.exe");
+    fs::rename(exe, &away).unwrap();
     assert_eq!(
         launcher.apply_version_change(&plan).await.unwrap_err().code,
-        "GAME_DIR_MODIFIED"
+        "GAME_NOT_FOUND"
     );
-    fs::remove_file(dll).unwrap();
+    fs::rename(away, exe).unwrap();
+    fs::write(env.game.game_root.join("dxgi.dll"), "foreign").unwrap();
+    let plan = launcher.plan_version_change(id, change).await.unwrap();
     assert!(db.snapshots(id).await.unwrap().is_empty());
     let result = launcher
         .apply_and_preflight(&plan, &env.found, &env.request(&original))
@@ -1726,7 +1730,7 @@ async fn symlinked_or_unreadable_save_dir_blocks_launch_without_account() {
         profile_id: env.profile.id,
         account_ref: None,
         confirm_first_copy: false,
-        proxy: None,
+        ..Default::default()
     };
     assert_eq!(env.blockers(&req).await, ["SAVE_SYMLINK_UNSUPPORTED"]);
     assert_eq!(
@@ -1749,7 +1753,7 @@ async fn symlinked_or_unreadable_save_dir_blocks_launch_without_account() {
         profile_id: env.profile.id,
         account_ref: None,
         confirm_first_copy: false,
-        proxy: None,
+        ..Default::default()
     };
     assert_eq!(env.blockers(&req).await, ["SAVE_SYMLINK_UNSUPPORTED"]);
 
@@ -1761,7 +1765,7 @@ async fn symlinked_or_unreadable_save_dir_blocks_launch_without_account() {
         profile_id: env.profile.id,
         account_ref: None,
         confirm_first_copy: false,
-        proxy: None,
+        ..Default::default()
     };
     let blockers = env.blockers(&req).await;
     fs::set_permissions(&er_dir, fs::Permissions::from_mode(0o700)).unwrap();

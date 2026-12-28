@@ -60,15 +60,18 @@ fn restrictive_recipe_and_root() {
 
 #[test]
 fn every_journal_transition_survives_abort() {
-    // Копия конфига, две публикации, проверка, две уборки и закрытие.
-    assert_eq!(abort_everywhere(false), 2 + 2 * 4 + 1 + 2 * 4 + 1);
+    // Две папки, копия конфига, три публикации, проверка, три уборки, две папки и закрытие.
+    assert_eq!(abort_everywhere(false), 4 + 2 + 3 * 4 + 1 + 3 * 4 + 4 + 1);
     // Плюс намерение и публикация при возврате убранного конфига.
-    assert_eq!(abort_everywhere(true), 2 + 2 * 4 + 1 + 2 * 4 + 2 + 1);
+    assert_eq!(
+        abort_everywhere(true),
+        4 + 2 + 3 * 4 + 1 + 3 * 4 + 2 + 4 + 1
+    );
 }
 
 fn abort_everywhere(config_removed: bool) -> usize {
     let mut steps = 0;
-    for n in 1..=32 {
+    for n in 1..=64 {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -175,10 +178,10 @@ async fn setup(path: &Path) -> (Storage, Uuid, GameInstallation, ProxyPlan) {
     })
     .await
     .unwrap();
-    let files = ["keep.ini", "new.ini", "dxgi.dll"]
+    let files = ["keep.ini", "fx/sub/a.fx", "new.ini", "dxgi.dll"]
         .into_iter()
         .map(|name| {
-            let source = path.join(name);
+            let source = path.join(name.replace('/', "-"));
             fs::write(&source, name).unwrap();
             Placement {
                 source,

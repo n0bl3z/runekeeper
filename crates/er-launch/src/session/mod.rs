@@ -238,6 +238,24 @@ impl Launcher {
                 "Сверьте файлы и подтвердите временное размещение ещё раз",
             ));
         }
+        if let Some(foreign) = &plan.foreign_dlls {
+            let shown = foreign.confirmation.to_string();
+            let agreed = request.foreign_dlls.as_ref() == Some(&shown);
+            if !agreed && !foreign.remembered {
+                return Err(Error::new(
+                    "FOREIGN_DLL_CONFIRMATION",
+                    "В папке игры посторонние DLL, и согласия на их нынешний состав нет",
+                    profile.id,
+                    "Сверьте список файлов и отметьте «Всё равно запустить» ещё раз",
+                ));
+            }
+            if agreed {
+                let run = self.db.safe_mode_by_copy(profile.id).await?;
+                let owner = run.and_then(|r| r.source_profile_id).unwrap_or(profile.id);
+                let keep = request.remember_foreign_dlls.then_some(shown.as_str());
+                self.db.accept_dlls(owner, keep).await?;
+            }
+        }
         record.snapshot_id = Some(self.snapshot(&profile).await?);
         record.account_ref = account.as_ref().map(|a| a.account_ref.as_str().to_owned());
         record.status = Status::PlanReady;

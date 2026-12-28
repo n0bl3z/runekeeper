@@ -81,6 +81,7 @@ export const ru = {
     modConfig: { title: 'Редактор настроек мода', stage: '1.0' },
     english: { title: 'Английский язык', stage: '1.0' },
     folderImport: { title: 'Импорт из папки', stage: '0.2' },
+    ownProxy: { title: 'Размещение DLL в папке игры', stage: '0.2' },
     moveLibrary: { title: 'Перенос папки модов', stage: '0.2' },
   },
   lockedReason: (title: string, stage: string) =>
@@ -156,6 +157,7 @@ export const ru = {
       restore_backup: 'Копии сохранений',
       recover_session: 'Восстановить сессию',
       create_separate_profile: 'Выбрать основу',
+      open_proxies: 'Свои proxy DLL',
     },
   },
   support: {
@@ -238,6 +240,13 @@ export const ru = {
   launch: {
     title: 'План запуска',
     proxy: 'Временно разместить proxy-DLL для этого запуска профиля',
+    foreignTitle: 'В папке игры лежат посторонние DLL',
+    foreignBody:
+      'Игра загрузит их вместе с модами. Runekeeper их не ставил, не меняет и не настраивает.',
+    foreignRisk:
+      'Не проверено: работу этих DLL вместе с ME3 мы не обещаем. Генерация кадров может конфликтовать с ME3.',
+    foreignAccept: 'Всё равно запустить',
+    foreignRemember: 'Запомнить для профиля, пока эти файлы не изменятся',
     proxyRisk:
       'DLL получит доступ к вашим данным. До восстановления не запускайте игру отдельно через Steam. Vanilla заблокирована.',
     proxyRemove: 'Удалим после выхода, если файл не изменился',
@@ -1373,6 +1382,72 @@ export const ru = {
     errors: { NETWORK_TIMEOUT: 'Сервер перестал отвечать. Скачанная часть сохранена.' },
     emptyTitle: 'Загрузок нет',
     emptyBody: 'Здесь будут файлы, которые вы скачиваете через Runekeeper.',
+  },
+  ownProxy: {
+    title: 'Свои proxy DLL',
+    hint: 'DLL, которую игра должна загрузить из своей папки. Файлы лежат в хранилище Runekeeper и попадают в папку игры только на время запуска.',
+    empty: 'Пока ничего не добавлено.',
+    unverified: 'Не проверено',
+    risk: 'Работу DLL вместе с ME3 мы не обещаем. Генерация кадров может конфликтовать с ME3.',
+    add: 'Добавить DLL…',
+    edit: 'Изменить…',
+    remove: 'Удалить…',
+    size: (target: string, size: string) => `Имя в папке игры: ${target}, ${size}`,
+    files: 'Сопутствующие файлы',
+    profiles: 'Включить в профилях',
+    noProfiles: 'Нужен профиль с модами и отдельным сохранением.',
+    enable: (title: string, profile: string) => `Включить «${title}» в профиле «${profile}»`,
+    notPe:
+      'Файл не похож на 64-битную DLL Windows. Игра, скорее всего, его не загрузит. Добавить всё равно можно.',
+    notPeBadge: 'Не 64-битная DLL',
+    changedTitle: 'Файлы в хранилище изменились',
+    changedBody: 'До вашего решения запуск профилей с этой DLL закрыт.',
+    changed: 'Изменены',
+    missing: 'Пропали',
+    added: 'Появились',
+    accept: 'Принять новую версию',
+    restore: 'Вернуть прежнюю',
+    accepted: 'Новая версия принята, хеши пересчитаны',
+    restored: 'Прежние файлы возвращены',
+    chooseTitle: (target: string) => `Имя ${target} уже занято`,
+    chooseBody: (now: string, next: string, profile: string) =>
+      `В профиле «${profile}» под этим именем включена «${now}». Одновременно работает только одна DLL. Включить «${next}» и выключить «${now}»?`,
+    choose: (next: string) => `Включить «${next}»`,
+    removeTitle: (title: string) => `Удалить «${title}»?`,
+    removeBody:
+      'Файлы исчезнут из хранилища, во всех профилях DLL выключится. Файл, который вы выбирали, останется на месте.',
+    dialog: {
+      add: 'Своя proxy DLL',
+      edit: (title: string) => `Изменить «${title}»`,
+      pick: 'Выбрать DLL…',
+      repick: 'Выбрать другую DLL…',
+      dll: 'Файл DLL',
+      none: 'Не выбран',
+      plainTitle: 'Возможно, это обычная DLL мода',
+      plainBody:
+        'Её имя не совпадает с системной библиотекой. Такие DLL загружает ME3 без записи в папку игры: добавьте её обычным импортом. Если автор просит положить файл рядом с игрой, укажите имя сами.',
+      import: 'К обычному импорту',
+      name: 'Название',
+      target: 'Какое имя DLL подменяет',
+      targetHint: 'Например, dxgi.dll. Имя указано в инструкции автора.',
+      order: 'Порядок загрузки для Wine и Proton',
+      orders: {
+        'n,b': 'Сначала эта DLL, затем встроенная',
+        n: 'Только эта DLL',
+        'b,n': 'Сначала встроенная, затем эта DLL',
+        none: 'Не задавать',
+      },
+      companions: 'Сопутствующие файлы и папки',
+      companionsHint:
+        'Лягут рядом с DLL под своими именами. Если DLL сама меняет свои настройки во время игры, после выхода Runekeeper попросит решить, что с ними делать.',
+      addFile: 'Добавить файл',
+      addFolder: 'Добавить папку',
+      drop: (name: string) => `Убрать ${name}`,
+      folder: (name: string, n: number) => `${name}/, ${plural(n, 'файл', 'файла', 'файлов')}`,
+      trust:
+        'Я доверяю этой DLL. Она получит доступ ко всем моим данным, Runekeeper её не проверял',
+      save: 'Сохранить DLL',
+    },
   },
   settings: {
     subtitle: 'Игра, библиотека и приложение',

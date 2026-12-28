@@ -58,6 +58,8 @@ pub struct Core {
     pub(crate) report: Shown<String>,
     /// Показанный рецепт из чужого файла.
     pub(crate) recipe: Shown<Recipe>,
+    /// Файлы и папки, выбранные для своей DLL.
+    pub(crate) own_picks: Mutex<HashMap<Uuid, PathBuf>>,
     /// Профиль последней проверки и её отчёт.
     pub(crate) last_report: Mutex<Option<(Uuid, String)>>,
     pub notices: Vec<Error>,
@@ -217,7 +219,7 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
 /// Раздел диагностики для кода ядра.
 fn section(code: &str) -> &'static str {
     match code {
-        "GAME_DIR_MODIFIED" | "GAME_UNKNOWN_DLL" | "EXTERNAL_CHANGE" => "folder",
+        "GAME_DIR_MODIFIED" | "GAME_UNKNOWN_DLL" | "EXTERNAL_CHANGE" | "PROXY_OCCUPIED" => "folder",
         "GAME_START_TIMEOUT" => "runtime",
         "REGULATION_VERSION_MISMATCH" => "game",
         "OVERHAUL_SAVE_ISOLATION_UNVERIFIED" => "saves",
@@ -241,7 +243,9 @@ fn section(code: &str) -> &'static str {
         | "MOD_FILES_DAMAGED"
         | "LIBRARY_UNREADABLE" => "dependencies",
         "FILE_OVERWRITE" | "MERGE_REQUIRED" | "DUPLICATE_FILES" | "DUPLICATE_NATIVE"
-        | "PROXY_COLLISION" | "PROXY_NOT_LOADED" => "conflicts",
+        | "PROXY_COLLISION" | "PROXY_NOT_LOADED" | "PROXY_SAME_NAME" | "PROXY_ENV_CONFLICT" => {
+            "conflicts"
+        }
         _ => "runtime",
     }
 }
@@ -276,6 +280,7 @@ impl Core {
             removal_plan: Default::default(),
             report: Default::default(),
             recipe: Default::default(),
+            own_picks: Default::default(),
             last_report: Default::default(),
             notices,
         })

@@ -226,8 +226,9 @@ impl<'a> DiagnosticService<'a> {
         if checks.iter().any(|c| {
             matches!(
                 c.issue.error.code,
-                "MOD_FILES_DAMAGED" | "OVERHAUL_CONFIG_DRIFT" | "GAME_DIR_MODIFIED"
-            )
+                "MOD_FILES_DAMAGED" | "OVERHAUL_CONFIG_DRIFT"
+            ) || c.issue.error.code == "GAME_DIR_MODIFIED"
+                && c.issue.error.severity == Severity::Blocker
         }) {
             extra.push(
                 Error::new(

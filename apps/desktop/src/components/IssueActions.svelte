@@ -30,6 +30,7 @@
     install_dependency: href('browse'),
     restore_backup: href('saves'),
     recover_session: href('home'),
+    open_proxies: href('settings'),
   });
   const shown = $derived(
     (issue.actions ?? []).filter(

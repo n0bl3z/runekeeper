@@ -122,9 +122,10 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 
 ## C04 — временная установка proxy
 
-- Вход — `LaunchDialog.svelte` и `session/preflight.rs`. Поле `proxy` отсутствует по умолчанию, пустая строка запрашивает план, возвращённый хеш подтверждает его при запуске.
+- Вход — `LaunchDialog.svelte` и `session/preflight.rs`. `mod_proxies` включает рецепты модов, свои DLL берутся из профиля. План приходит в `plan.proxy`, его хеш в поле `proxy` подтверждает запуск. Чужие DLL приходят в `plan.foreign_dlls`, согласие — хеш в `foreign_dlls` и `remember_foreign_dlls`.
 - В `crates/er-launch/src/session/proxy.rs` описаны согласие и окружение. В `proxy/linux.rs` находятся проверка рецепта, публикация и восстановление. Журнал — `crates/er-storage/src/proxy.rs` и миграция 0009. Перед завершением любой сессии `Launcher::finish` проверяет журнал.
-- Прерывания — `proxy/linux/crash.rs`, проверки сессий — `tests/session/proxy.rs`, окно — `scenario_proxy` в gate.py. [Передача и сценарий](testing/C04.md).
+- Свои DLL — `crates/er-storage/src/own_proxy.rs` (миграция 0010, ревизии в `library/proxies`), команды `*_own_proxy` в `src-tauri/src/own_proxy.rs`, окна `OwnProxies.svelte` и `OwnProxyDialog.svelte`.
+- Прерывания — `proxy/linux/crash.rs`, проверки сессий — `tests/session/proxy.rs`, окно — `scenario_proxy` и `scenario_ownproxy` в gate.py. [Передача и сценарий](testing/C04.md).
 
 ## C02 — Wine
 
@@ -144,7 +145,7 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 ```rust
 let launcher = Launcher::new(workspace.clone(), db.clone());     // один на приложение
 let discovery = er_platform::refresh(&db, sources).await?;       // свежий перед проверкой и запуском
-let request = LaunchRequest { profile_id, account_ref, confirm_first_copy, proxy: None };
+let request = LaunchRequest { profile_id, account_ref, confirm_first_copy, ..Default::default() };
 let result = launcher.preflight(&discovery, &request).await?;    // checks и plan
 let session = launcher.start(&discovery, &request, &mut |s| emit(s)).await?;
 tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });

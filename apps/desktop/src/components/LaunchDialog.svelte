@@ -19,6 +19,7 @@
   import AccountSelect from './AccountSelect.svelte';
   import Button from './Button.svelte';
   import Dialog from './Dialog.svelte';
+  import FileNames from './FileNames.svelte';
   import IssueActions from './IssueActions.svelte';
   import Loader from './Loader.svelte';
   import Notice from './Notice.svelte';
@@ -39,7 +40,11 @@
   let found = $state.raw<Accounts | null>(null);
   let accountRef = $state<string | null>(null);
   let copyAllowed = $state(false);
-  let proxy = $state(false);
+  let modProxies = $state(false);
+  /** Ответ о чужих DLL относится к составу, который показали. */
+  let foreignSeen = '';
+  let foreignOk = $state(false);
+  let foreignRemember = $state(false);
   let accepted = $state(false);
   /** Что именно копируется в проверке, знает только ядро. */
   let copied = $state('');
@@ -55,7 +60,7 @@
     profileId: profile.id,
     accountRef,
     confirmFirstCopy: copyAllowed,
-    ...(proxy ? { proxy: '' } : {}),
+    ...(modProxies ? { modProxies } : {}),
   });
 
   /** Эти причины закрывают поля окна, а не исправления на других экранах. */
@@ -80,8 +85,17 @@
     if (current !== request) return result.checks;
     copied = result.checks.find((i) => i.code === 'FIRST_COPY_CONFIRMATION')?.message ?? copied;
     plan = result.plan;
-    if (proxy) accepted = false;
-    warned = proxy || result.checks.some((i) => i.severity === 'warning');
+    const foreign = plan?.foreignDlls;
+    if (foreign && foreign.confirmation !== foreignSeen) {
+      foreignSeen = foreign.confirmation;
+      foreignOk = foreignRemember = foreign.remembered;
+    }
+    if (plan?.proxy) accepted = false;
+    warned =
+      !!plan?.proxy ||
+      result.checks.some(
+        (i) => i.severity === 'warning' && !(foreign && i.code === 'GAME_DIR_MODIFIED'),
+      );
     return result.checks;
   }
 
@@ -89,9 +103,13 @@
     starting = true;
     error = null;
     try {
-      await backend.startSession(
-        plan?.proxy ? { ...request, proxy: plan.proxy.confirmation } : request,
-      );
+      await backend.startSession({
+        ...request,
+        ...(plan?.proxy ? { proxy: plan.proxy.confirmation } : {}),
+        ...(plan?.foreignDlls
+          ? { foreignDlls: plan.foreignDlls.confirmation, rememberForeignDlls: foreignRemember }
+          : {}),
+      });
       app.failure = null;
       onclose();
       if (!check) go('home');
@@ -128,11 +146,11 @@
     {/if}
     <Loader {load} rows={2}>
       {#snippet children(checks)}
-        {#each checks.filter((i) => !asked(i)) as issue (issue.id)}
+        {#each checks.filter((i) => !asked(i) && !(plan?.foreignDlls && i.code === 'GAME_DIR_MODIFIED')) as issue (issue.id)}
           {const text = $derived(issueText(issue))}
           <Notice tone={issue.severity}>
             <strong>{text.title(issue.subject)}</strong>
-            {#if ['GAME_DIR_MODIFIED', 'GAME_UNKNOWN_DLL', 'PROXY_CHANGED', 'PROXY_ENV_CONFLICT', 'PROXY_RECIPE'].includes(issue.code)}
+            {#if ['GAME_DIR_MODIFIED', 'GAME_UNKNOWN_DLL', 'PROXY_CHANGED', 'PROXY_ENV_CONFLICT', 'PROXY_OCCUPIED', 'PROXY_RECIPE', 'PROXY_SAME_NAME', 'PROXY_STORAGE_CHANGED'].includes(issue.code)}
               <code>{issue.subject}</code>
             {/if}
             {#if issue.severity !== 'info'}<p>{text.fix}</p>{/if}
@@ -154,17 +172,56 @@
             <span aria-hidden="true">{consent}</span>
           </div>
         {/if}
-        {#if !check && !profile.overhaul && (proxy || checks.some((i) => i.code === 'PROXY_NOT_LOADED'))}
+        {#if !check && !profile.overhaul && (modProxies || checks.some((i) => i.code === 'PROXY_NOT_LOADED'))}
           <div class="row">
-            <Toggle checked={proxy} label={t.launch.proxy} onchange={(on) => (proxy = on)} />
+            <Toggle
+              checked={modProxies}
+              label={t.launch.proxy}
+              onchange={(on) => (modProxies = on)}
+            />
             <span aria-hidden="true">{t.launch.proxy}</span>
           </div>
         {/if}
+        {#if plan?.foreignDlls}
+          <Notice tone="warning">
+            <strong>{t.launch.foreignTitle}</strong>
+            <p>{t.launch.foreignBody}</p>
+            {#each plan.foreignDlls.files as [name, sha256] (name)}
+              <details class="small">
+                <summary>{name} · SHA-256</summary>
+                <code>{sha256}</code>
+              </details>
+            {/each}
+            <p>{t.launch.foreignRisk}</p>
+            <div class="row">
+              <Toggle
+                checked={foreignOk}
+                label={t.launch.foreignAccept}
+                onchange={(on) => (foreignOk = on)}
+              />
+              <span aria-hidden="true">{t.launch.foreignAccept}</span>
+            </div>
+            <div class="row">
+              <Toggle
+                checked={foreignRemember}
+                label={t.launch.foreignRemember}
+                onchange={(on) => (foreignRemember = on)}
+              />
+              <span aria-hidden="true">{t.launch.foreignRemember}</span>
+            </div>
+          </Notice>
+        {/if}
         {#if plan?.proxy}
+          {const nested = $derived(plan.proxy.files.filter((f) => f.name.includes('/')))}
           <Notice tone="warning">
             <strong>{t.launch.proxyList}</strong>
             <p>{t.launch.proxyRisk}</p>
-            {#each plan.proxy.files as file (file.name)}
+            <p>{t.launch.foreignRisk}</p>
+            <FileNames
+              title={t.ownProxy.files}
+              names={{ paths: nested.map((f) => f.name), total: nested.length }}
+            />
+            {#each plan.proxy.files.filter((f) => !f.name.includes('/')) as file (file.name)}
               <p>{file.name} · {file.keepExisting ? t.launch.proxyKeep : t.launch.proxyRemove}</p>
               <details class="small">
                 <summary>SHA-256 · {file.name}</summary>
@@ -217,7 +274,7 @@
       variant="primary"
       icon={Play}
       feature="launch"
-      disabled={!plan || starting || (warned && !accepted)}
+      disabled={!plan || starting || (warned && !accepted) || (!!plan.foreignDlls && !foreignOk)}
       onclick={start}
     >
       {starting ? t.launch.starting : t.launch.run}

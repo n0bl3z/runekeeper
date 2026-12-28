@@ -58,6 +58,7 @@ async fn migrates_from_scratch_and_reopens_with_data() {
     assert_eq!(
         tables,
         [
+            "accepted_dlls",
             "base_transition",
             "dependencies",
             "engine_versions",
@@ -66,7 +67,9 @@ async fn migrates_from_scratch_and_reopens_with_data() {
             "mod_files",
             "mod_versions",
             "mods",
+            "own_proxies",
             "profile_mods",
+            "profile_proxies",
             "profile_snapshots",
             "profiles",
             "proxy_backups",

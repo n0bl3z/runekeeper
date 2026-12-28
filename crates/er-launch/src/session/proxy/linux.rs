@@ -1,10 +1,12 @@
-//! Имена в Game — один компонент. Все изменения относительно проверенного дескриптора.
+//! Пути в Game относительные, без ссылок внутри. Все изменения относительно проверенного дескриптора.
 //! O_TMPFILE исчезает при падении до linkat. linkat никогда не заменяет занятую цель.
-use er_core::{Error, FileRole, GameInstallation, ModFile, Result, Sha256};
-use er_storage::{Storage, ensure_space};
+use er_core::{Error, FileRole, GameInstallation, ModFile, Result, Sha256, normalized_key};
+use er_storage::{
+    OwnProxy, Storage, Workspace, check_layout, ensure_space, inspect_own_proxy, same_name,
+};
 use rustix::fs::{
     AtFlags, CWD, Mode, OFlags, RenameFlags, ResolveFlags, XattrFlags, fgetxattr, fsetxattr,
-    linkat, openat2, renameat_with, unlinkat,
+    linkat, mkdirat, openat2, renameat_with, unlinkat,
 };
 use serde::Deserialize;
 use std::{
@@ -95,13 +97,28 @@ fn root(game: &GameInstallation) -> Result<(File, (u64, u64))> {
     Ok((dir, (meta.dev(), meta.ino())))
 }
 
+const INSIDE: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_XDEV);
+
+fn open_dir(dir: &File, path: &str) -> rustix::io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    openat2(dir, path, flags, Mode::empty(), INSIDE).map(File::from)
+}
+
+/// Папка файла и его имя в ней: изменения всегда идут через один компонент пути.
+fn parent<'a>(dir: &File, path: &'a str) -> rustix::io::Result<(File, &'a str)> {
+    let (folder, name) = path.rsplit_once('/').unwrap_or((".", path));
+    Ok((open_dir(dir, folder)?, name))
+}
+
 fn lookup(dir: &File, name: &str) -> Result<Option<File>> {
     match openat2(
         dir,
         name,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        INSIDE,
     ) {
         Ok(fd) => {
             let file = File::from(fd);
@@ -124,25 +141,65 @@ fn checked(dir: &File, file: &Placement) -> Result<File> {
     Ok(input)
 }
 
-fn check_destinations(dir: &File, files: &[Placement]) -> Result<()> {
-    let mut names = BTreeSet::new();
+fn occupied(name: &str) -> Error {
+    Error::new(
+        "PROXY_OCCUPIED",
+        "В папке игры уже есть чужой файл с таким именем",
+        name,
+        "Runekeeper его не заменит. Уберите этот файл сами или выключите DLL, которой нужно это место",
+    )
+}
+
+/// Имена на диске, которые Windows считает тем же именем.
+fn same_entries(dir: &File, name: &str) -> Result<Vec<String>> {
+    let key = name.to_lowercase();
+    let mut found = Vec::new();
     for entry in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(io_error)? {
-        names.insert(
-            entry
-                .map_err(io_error)?
-                .file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase(),
-        );
+        let other = entry.map_err(io_error)?.file_name();
+        let other = other.to_string_lossy();
+        if other.to_lowercase() == key {
+            found.push(other.into_owned());
+        }
     }
+    Ok(found)
+}
+
+/// Все места свободны. Возвращает папки, которых не хватает, родители раньше вложенных.
+fn check_destinations(dir: &File, files: &[Placement]) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    let mut checked_dirs = BTreeSet::new();
     for file in files {
         if file.keep_existing {
             checked(dir, file)?;
-        } else if names.contains(&file.name.to_ascii_lowercase()) {
-            return Err(changed(&file.name));
+            continue;
+        }
+        for (end, _) in file.name.match_indices('/') {
+            let folder = &file.name[..end];
+            if !checked_dirs.insert(folder) {
+                continue;
+            }
+            let (up, name) = folder.rsplit_once('/').unwrap_or((".", folder));
+            if missing.iter().any(|m| m == up) {
+                missing.push(folder.to_owned());
+                continue;
+            }
+            let up = open_dir(dir, up).map_err(|_| occupied(folder))?;
+            match &same_entries(&up, name)?[..] {
+                [] => missing.push(folder.to_owned()),
+                [same] if same == name && open_dir(&up, name).is_ok() => {}
+                _ => return Err(occupied(folder)),
+            }
+        }
+        let (up, name) = file.name.rsplit_once('/').unwrap_or((".", &file.name));
+        if missing.iter().any(|m| m == up) {
+            continue;
+        }
+        let up = open_dir(dir, up).map_err(|_| occupied(&file.name))?;
+        if !same_entries(&up, name)?.is_empty() {
+            return Err(occupied(&file.name));
         }
     }
-    Ok(())
+    Ok(missing)
 }
 
 type Environment = BTreeMap<String, String>;
@@ -180,11 +237,12 @@ fn add_env(env: &mut Environment, recipe: &Recipe) -> Result<()> {
 pub(super) fn plan(
     game: &GameInstallation,
     versions: Vec<(PathBuf, Vec<ModFile>)>,
+    workspace: &Workspace,
+    own: &[OwnProxy],
 ) -> Result<(Vec<Placement>, Environment)> {
     let (dir, _) = root(game)?;
     let mut result = Vec::new();
     let mut env = Environment::new();
-    let mut names = BTreeSet::new();
     for (base, files) in versions {
         let recipe = files
             .iter()
@@ -215,7 +273,7 @@ pub(super) fn plan(
         }
         add_env(&mut env, &recipe)?;
         for (name, sha256) in recipe.files {
-            if !valid_name(&name) || !names.insert(name.to_ascii_lowercase()) {
+            if !valid_name(&name) {
                 return Err(invalid(name));
             }
             let path = format!("natives/{name}");
@@ -241,11 +299,39 @@ pub(super) fn plan(
             });
         }
     }
+    for item in own {
+        let (changes, _) = inspect_own_proxy(workspace, item)?;
+        if changes != Default::default() {
+            return Err(Error::new(
+                "PROXY_STORAGE_CHANGED",
+                "Файлы своей DLL в хранилище изменились",
+                &item.title,
+                "Откройте Настройки, раздел «Свои proxy DLL»: примите новую версию или верните прежнюю",
+            ));
+        }
+        for file in &item.files {
+            result.push(Placement {
+                source: item.files_dir(workspace).join(&file.path),
+                name: file.path.clone(),
+                sha256: file.sha256,
+                size: file.size,
+                keep_existing: false,
+            });
+        }
+        if let Some(order) = &item.load_order {
+            let key = "WINEDLLOVERRIDES";
+            let target = item.target.to_lowercase();
+            let rule = format!("{}={order}", target.trim_end_matches(".dll"));
+            let merged = super::merge(key, env.get(key).map(String::as_str), &rule)?;
+            env.insert(key.into(), merged);
+        }
+    }
     if result.is_empty() {
         return Err(invalid("proxy"));
     }
+    check_layout(result.iter().map(|f| f.name.as_str())).map_err(|e| same_name(e.detail))?;
     // Сначала настройки, при восстановлении первыми убираются DLL.
-    result.sort_by_key(|f| f.name.ends_with(".dll"));
+    result.sort_by_key(|f| f.name.to_lowercase().ends_with(".dll"));
     check_destinations(&dir, &result)?;
     ensure_space(
         &game.game_root,
@@ -279,24 +365,25 @@ fn unnamed(dir: &File) -> Result<File> {
     .map_err(io_error)
 }
 
-fn publish(dir: &File, tmp: &File, name: &str) -> Result<()> {
+fn publish(dir: &File, tmp: &File, path: &str) -> Result<()> {
+    let (up, name) = parent(dir, path).map_err(|_| changed(path))?;
     linkat(
         CWD,
         format!("/proc/self/fd/{}", tmp.as_raw_fd()),
-        dir,
+        &up,
         name,
         AtFlags::SYMLINK_FOLLOW,
     )
     .map_err(|e| {
         if e == rustix::io::Errno::EXIST {
-            changed(name)
+            changed(path)
         } else {
             io_error(e)
         }
     })?;
     #[cfg(test)]
     crash::checkpoint();
-    dir.sync_all().map_err(io_error)
+    up.sync_all().map_err(io_error)
 }
 
 fn stage(dir: &File, file: &Placement, id: Uuid) -> Result<File> {
@@ -347,14 +434,38 @@ pub(in crate::session) async fn deploy(
     if plan.root != game.game_root {
         return Err(invalid("Game"));
     }
-    check_destinations(&dir, &plan.files)?;
+    let missing = check_destinations(&dir, &plan.files)?;
+    // Для восстановления исходники не нужны.
+    let files = plan.files.iter().cloned().map(|file| Placement {
+        source: PathBuf::new(),
+        ..file
+    });
     let mut j = Journal {
         root: plan.root.clone(),
         identity,
-        files: plan.files.clone(),
+        files: files.collect(),
+        dirs: vec![],
         inodes: vec![None; plan.files.len()],
         operation: Operation::Stage(0),
     };
+    for folder in missing {
+        let (up, name) = parent(&dir, &folder).map_err(|_| changed(&folder))?;
+        j.dirs.push(folder.clone());
+        j.save(db, id, Operation::Mkdir).await?;
+        if let Err(e) = mkdirat(&up, name, Mode::from_raw_mode(0o755)) {
+            // Папка не наша: убираем её из плана восстановления.
+            j.dirs.pop();
+            j.save(db, id, Operation::Mkdir).await?;
+            return Err(if e == rustix::io::Errno::EXIST {
+                changed(&folder)
+            } else {
+                io_error(e)
+            });
+        }
+        #[cfg(test)]
+        crash::checkpoint();
+        up.sync_all().map_err(io_error)?;
+    }
     for (index, file) in plan.files.iter().enumerate() {
         if file.keep_existing {
             j.save(db, id, Operation::Backup(index)).await?;
@@ -402,7 +513,7 @@ pub(in crate::session) async fn verify(
         return Err(changed("Game"));
     }
     for (file, inode) in j.files.iter().zip(j.inodes) {
-        if !valid_name(&file.name) {
+        if normalized_key(&file.name).is_err() {
             return Err(invalid(&file.name));
         }
         if file.keep_existing {
@@ -433,29 +544,34 @@ pub(in crate::session) async fn restore(
         return Err(changed("Game"));
     }
     while let Some(file) = j.files.last().cloned() {
-        if !valid_name(&file.name) {
+        if normalized_key(&file.name).is_err() {
             return Err(invalid(&file.name));
         }
         if let Some(inode) = j.inodes.last().copied().flatten() {
-            let temp = format!(".runekeeper-{id}-{}", j.files.len());
+            let mark = format!(".runekeeper-{id}-{}", j.files.len());
+            let temp = match file.name.rsplit_once('/') {
+                Some((folder, _)) => format!("{folder}/{mark}"),
+                None => mark.clone(),
+            };
             if owned(&dir, &file.name, id, inode, file.sha256)? {
                 j.save(db, id, Operation::Quarantine).await?;
-                renameat_with(&dir, &file.name, &dir, &temp, RenameFlags::NOREPLACE)
-                    .map_err(io_error)?;
+                let (up, name) = parent(&dir, &file.name).map_err(|_| changed(&file.name))?;
+                renameat_with(&up, name, &up, &mark, RenameFlags::NOREPLACE).map_err(io_error)?;
                 #[cfg(test)]
                 crash::checkpoint();
-                dir.sync_all().map_err(io_error)?;
+                up.sync_all().map_err(io_error)?;
             }
             // После падения между rename и unlink продолжаем с временного имени.
             if owned(&dir, &temp, id, inode, file.sha256)? {
                 j.save(db, id, Operation::Remove).await?;
                 if owned(&dir, &temp, id, inode, file.sha256)? {
-                    unlinkat(&dir, &temp, AtFlags::empty()).map_err(io_error)?;
+                    let (up, _) = parent(&dir, &temp).map_err(|_| changed(&file.name))?;
+                    unlinkat(&up, &mark, AtFlags::empty()).map_err(io_error)?;
                     #[cfg(test)]
                     crash::checkpoint();
+                    up.sync_all().map_err(io_error)?;
                 }
             }
-            dir.sync_all().map_err(io_error)?;
             if lookup(&dir, &file.name)?.is_some() || lookup(&dir, &temp)?.is_some() {
                 return Err(changed(&file.name));
             }
@@ -477,6 +593,24 @@ pub(in crate::session) async fn restore(
         }
         j.files.pop();
         j.inodes.pop();
+    }
+    while let Some(folder) = j.dirs.last().cloned() {
+        if normalized_key(&folder).is_err() {
+            return Err(invalid(&folder));
+        }
+        // Удаляется только пустая папка. С чужими файлами или подменённая остаётся как есть.
+        if let Ok((up, name)) = parent(&dir, &folder) {
+            use rustix::io::Errno;
+            j.save(db, id, Operation::Rmdir).await?;
+            match unlinkat(&up, name, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT | Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR) => {}
+                Err(e) => return Err(io_error(e)),
+            }
+            #[cfg(test)]
+            crash::checkpoint();
+            up.sync_all().map_err(io_error)?;
+        }
+        j.dirs.pop();
     }
     #[cfg(test)]
     crash::checkpoint();

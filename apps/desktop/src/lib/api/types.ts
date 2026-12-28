@@ -24,6 +24,7 @@ export type Feature =
   | 'modConfig'
   | 'english'
   | 'folderImport'
+  | 'ownProxy'
   | 'moveLibrary';
 
 export interface AppInfo {
@@ -245,7 +246,8 @@ export type Action =
   | 'recover_session'
   | 'clean_game_folder'
   | 'view_log'
-  | 'install_dependency';
+  | 'install_dependency'
+  | 'open_proxies';
 
 export interface Check {
   id: CheckId;
@@ -611,7 +613,13 @@ export interface LaunchRequest {
   profileId: Id;
   accountRef: string | null;
   confirmFirstCopy: boolean;
+  /** Разместить и proxy-DLL модов по их рецептам. */
+  modProxies?: boolean;
+  /** Хеш показанного плана размещения. */
   proxy?: string;
+  /** «Всё равно запустить»: хеш показанного списка чужих DLL. */
+  foreignDlls?: string;
+  rememberForeignDlls?: boolean;
 }
 
 export interface LaunchPlan {
@@ -624,6 +632,8 @@ export interface LaunchPlan {
     confirmation: string;
     files: { source: string; name: string; sha256: string; keepExisting: boolean }[];
   } | null;
+  /** Чужие DLL в папке игры: имя и SHA-256. remembered — на этот состав уже согласились. */
+  foreignDlls?: { files: [string, string][]; confirmation: string; remembered: boolean } | null;
   saveName: string;
   backsUpSave: boolean;
   copiesVanillaSave: boolean;
@@ -733,6 +743,53 @@ export class BackendError extends Error {
   ) {
     super(details);
   }
+}
+
+export type LoadOrder = 'n,b' | 'b,n' | 'n';
+
+/** DLL, которую человек добавил сам. Включается отдельно в каждом профиле. */
+export interface OwnProxy {
+  id: Id;
+  title: string;
+  /** Имя, под которым DLL ляжет в папку игры. */
+  target: string;
+  loadOrder: LoadOrder | null;
+  /** Сопутствующие файлы, без самой DLL. */
+  files: string[];
+  sizeBytes: number;
+  sha256: string | null;
+  folder: string;
+  peX64: boolean;
+  profiles: Id[];
+  /** Папка в хранилище отличается от принятой. */
+  changes: { digest: string; changed: string[]; missing: string[]; added: string[] } | null;
+  /** Папку не удалось сверить. */
+  issue: Issue | null;
+}
+
+/** Файл или папка из системного диалога. Путь остаётся в ядре. */
+export interface PickedProxy {
+  id: Id;
+  name: string;
+  folder: boolean;
+  files: number;
+  sizeBytes: number;
+  /** Подсказка имени подмены. null — похоже на обычную DLL мода. */
+  target: string | null;
+  peX64: boolean;
+}
+
+export interface OwnProxyInput {
+  id: Id | null;
+  title: string;
+  target: string;
+  loadOrder: LoadOrder | null;
+  /** Номер выбранной DLL. null при правке оставляет прежнюю. */
+  dll: Id | null;
+  add: Id[];
+  /** Прежние сопутствующие файлы, которые нужно убрать. */
+  remove: string[];
+  trusted: boolean;
 }
 
 export interface Backend {
@@ -877,6 +934,15 @@ export interface Backend {
   setSafeModeGroup(id: Id, modIds: Id[]): Promise<SafeMode>;
   /** Завершение и отмена. leaveSave — оставить тестовое сохранение, если его папка недоступна. */
   finishSafeMode(id: Id, leaveSave: boolean): Promise<void>;
+  listOwnProxies(): Promise<OwnProxy[]>;
+  /** null — пользователь передумал. */
+  pickOwnProxy(kind: 'dll' | 'file' | 'folder'): Promise<PickedProxy | null>;
+  saveOwnProxy(input: OwnProxyInput): Promise<Id>;
+  /** Изменившаяся папка: accept — принять, иначе вернуть прежние файлы. */
+  resolveOwnProxy(id: Id, digest: string, accept: boolean): Promise<void>;
+  removeOwnProxy(id: Id): Promise<void>;
+  /** replace — выключить в профиле другую DLL с тем же именем. */
+  setOwnProxy(input: { id: Id; profileId: Id; enabled: boolean; replace?: boolean }): Promise<void>;
   listDownloads(): Promise<Download[]>;
   /** Данные изменились не по команде окна, например закончился поиск игры. */
   onChanged(listener: () => void): void;

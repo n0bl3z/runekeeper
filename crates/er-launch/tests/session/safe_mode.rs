@@ -470,7 +470,7 @@ async fn lost_prefix_needs_an_explicit_decision() {
         profile_id: copy2.id,
         account_ref: None,
         confirm_first_copy: false,
-        proxy: None,
+        ..Default::default()
     };
     let session = env2
         .launcher

@@ -1,10 +1,11 @@
 //! C04. Рецепт — часть проверенной версии мода, а не указание пути из IPC.
 //! Обычные package/native остаются у ME3. Только явное requiresGameRoot допускает
 //! временную публикацию графической DLL. Никаких команд или расширений списка имён.
+//! «Свои DLL» человек добавил и включил сам: рецепт собрал лаунчер, путь размещения тот же.
 use std::path::PathBuf;
 
 use er_core::{Error, GameInstallation, Profile, Result, Sha256};
-use er_storage::{Storage, Workspace};
+use er_storage::{OwnProxy, Storage, Workspace};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -58,25 +59,28 @@ pub(super) async fn prepare(
     workspace: &Workspace,
     profile: &Profile,
     game: &GameInstallation,
+    own: Vec<OwnProxy>,
+    mods: bool,
     plan: &mut SessionPlan,
 ) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (db, workspace, profile, game, plan);
+        let _ = (db, workspace, profile, game, own, mods, plan);
         Err(unsupported())
     }
     #[cfg(target_os = "linux")]
     {
         let mut versions = Vec::new();
-        for (m, v) in profile.active_versions() {
+        for (m, v) in profile.active_versions().filter(|_| mods) {
             let files = db.mod_files(v).await?;
             if files.iter().any(|f| f.role == er_core::FileRole::Proxy) {
                 versions.push((workspace.mod_version_dir(m, v), files));
             }
         }
         let root = game.game_root.clone();
-        let game = game.clone();
-        let (files, env) = super::blocking(move || linux::plan(&game, versions)).await?;
+        let (game, workspace) = (game.clone(), workspace.clone());
+        let (files, env) =
+            super::blocking(move || linux::plan(&game, versions, &workspace, &own)).await?;
         for (key, value) in env {
             let old = plan.env_overrides.get(&key).cloned().or_else(|| {
                 std::env::var_os(&key).map(|s| s.into_string().unwrap_or_else(|_| "\0".into()))
@@ -116,7 +120,7 @@ fn merge(key: &str, old: Option<&str>, value: &str) -> Result<String> {
     if key == "WINEDLLOVERRIDES" && !old.contains('\0') {
         let mut result = old.to_owned();
         for rule in value.split(';') {
-            let (target, _) = rule.split_once('=').ok_or_else(|| invalid(key))?;
+            let (target, wanted) = rule.split_once('=').ok_or_else(|| invalid(key))?;
             let mut found = false;
             for item in old.split(';').filter(|s| !s.trim().is_empty()) {
                 let (names, mode) = item.split_once('=').ok_or_else(|| invalid(key))?;
@@ -125,7 +129,7 @@ fn merge(key: &str, old: Option<&str>, value: &str) -> Result<String> {
                     if name.trim_start_matches('*').trim_end_matches(".dll") == target
                         || name == "*"
                     {
-                        if mode.trim() != "n,b" {
+                        if mode.trim() != wanted {
                             return Err(conflict(key));
                         }
                         found = true;
@@ -160,11 +164,16 @@ struct Journal {
     identity: (u64, u64),
     files: Vec<Placement>,
     inodes: Vec<Option<u64>>,
+    /// Созданные папки, родители раньше вложенных.
+    #[serde(default)]
+    dirs: Vec<String>,
     operation: Operation,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Operation {
+    Mkdir,
+    Rmdir,
     Backup(usize),
     Stage(usize),
     Publish(usize),
@@ -182,13 +191,23 @@ async fn read(db: &Storage, id: Uuid) -> Result<Option<Journal>> {
 }
 
 impl super::Launcher {
+    /// Что лежит в папке игры. Папка показана одной строкой.
     pub async fn pending_proxy(&self, id: Uuid) -> Result<Vec<String>> {
-        Ok(read(&self.db, id)
-            .await?
+        let Some(journal) = read(&self.db, id).await? else {
+            return Ok(vec![]);
+        };
+        let top = |name: String| match name.split_once('/') {
+            Some((dir, _)) => format!("{dir}/"),
+            None => name,
+        };
+        let names: std::collections::BTreeSet<_> = journal
+            .files
             .into_iter()
-            .flat_map(|j| j.files)
             .map(|p| p.name)
-            .collect())
+            .chain(journal.dirs.into_iter().map(|d| d + "/"))
+            .map(top)
+            .collect();
+        Ok(names.into_iter().collect())
     }
 }
 
@@ -226,6 +245,8 @@ mod tests {
             "foo,DXGI.dll=n,b"
         );
         assert!(merge(key, Some("*dxgi=b"), "dxgi=n,b").is_err());
+        assert_eq!(merge(key, Some("dxgi=n"), "dxgi=n").unwrap(), "dxgi=n");
+        assert!(merge(key, Some("dxgi=n,b"), "dxgi=n").is_err());
         assert!(merge("DXVK_LOG_LEVEL", Some("info"), "warn").is_err());
     }
 }

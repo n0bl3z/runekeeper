@@ -302,6 +302,12 @@ export const createTauriBackend = (): Backend => ({
   rateSafeMode: (id, verdict) => call('rate_safe_mode', { id, verdict }),
   setSafeModeGroup: (id, modIds) => call('set_safe_mode_group', { id, modIds }),
   finishSafeMode: (id, leaveSave) => call('finish_safe_mode', { id, leaveSave }),
+  listOwnProxies: () => call('list_own_proxies'),
+  pickOwnProxy: (kind) => call('pick_own_proxy', { kind }),
+  saveOwnProxy: (input) => call('save_own_proxy', { input }),
+  resolveOwnProxy: (id, digest, accept) => call('resolve_own_proxy', { id, digest, accept }),
+  removeOwnProxy: (id) => call('remove_own_proxy', { id }),
+  setOwnProxy: (input) => call('set_own_proxy', { input }),
   // Загрузок приложение ещё не ведёт: список честно пуст.
   listDownloads: async () => [],
   onChanged: (listener) => void listen('installation/changed', listener),
