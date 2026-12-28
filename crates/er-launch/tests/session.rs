@@ -2,6 +2,8 @@
 //! их заменяет скрипт во временной папке, который показывает в /proc имя `eldenring.exe`.
 #![cfg(target_os = "linux")]
 
+#[path = "session/c04_review.rs"]
+mod c04_review;
 #[path = "../../er-platform/tests/common/mod.rs"]
 mod platform;
 #[path = "session/proxy.rs"]
