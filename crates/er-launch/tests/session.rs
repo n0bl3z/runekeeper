@@ -1306,6 +1306,7 @@ async fn diagnostic_export_excludes_all_dynamic_data_and_reports_recovery() {
         account_ref: Some(secret.into()),
         backup_before: None,
         backup_after: None,
+        runtime_id: None,
     };
     let snapshot = db.create_snapshot(profile.id).await.unwrap();
     let change = er_launch::VersionChange::Rollback {

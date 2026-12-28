@@ -404,6 +404,7 @@ async fn snapshot_removal_keeps_sessions_and_account_frees_versions_and_cleans_o
         game: None,
         backup_before: None,
         backup_after: None,
+        runtime_id: Some(core.db.profile(two.profile).await.unwrap().runtime_id),
     };
     core.db.add_session(&rec).await.unwrap();
     rec.status = SessionStatus::Completed;
@@ -465,6 +466,40 @@ async fn snapshot_removal_keeps_sessions_and_account_frees_versions_and_cleans_o
         core.last_account(two.profile).await.unwrap().as_deref(),
         Some("acct-deadbeefcafe1234")
     );
+
+    // Без снимка проверка среды действует: в другой среде или установке аккаунт не подставляется.
+    let original = core.db.profile(two.profile).await.unwrap();
+    let mut runtime = core.db.runtimes().await.unwrap().remove(0);
+    runtime.id = Uuid::new_v4();
+    runtime.prefix_path = Some(two.fixture.root.join("other-prefix"));
+    core.db.save_runtime(&runtime).await.unwrap();
+    let mut game = core.db.installations().await.unwrap().remove(0);
+    game.id = Uuid::new_v4();
+    game.game_root = two.fixture.root.join("other-game");
+    game.exe_path = game.game_root.join("eldenring.exe");
+    core.db.save_installation(&game).await.unwrap();
+    for (installation_id, runtime_id, expected) in [
+        (original.installation_id, runtime.id, None),
+        (game.id, original.runtime_id, None),
+        (
+            original.installation_id,
+            original.runtime_id,
+            Some("acct-deadbeefcafe1234"),
+        ),
+    ] {
+        core.db
+            .edit_profile(two.profile, |p| {
+                p.installation_id = installation_id;
+                p.runtime_id = runtime_id;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            core.last_account(two.profile).await.unwrap().as_deref(),
+            expected
+        );
+    }
 
     // Для управляемой основы вместе со старым снимком убирается и неиспользуемый слот runtime-*.
     let built = super::overhaul::duskfall(core, &two.fixture, "Сборка Заката").await;

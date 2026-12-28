@@ -690,6 +690,11 @@ async fn upgrade_from_0007_preserves_sessions_accounts_and_forbids_unsafe_snapsh
         [1, 2, 3, 4, 5, 6, 7]
     );
 
+    // Среда старых сессий заполняется из их снимков.
+    let sessions = db.sessions(id).await.unwrap();
+    assert_eq!(sessions.len(), 3);
+    assert!(sessions.iter().all(|s| s.runtime_id == Some(id)));
+
     // Текущий снимок запрещено удалять даже после переименования профиля.
     let current_plan = db.plan_snapshot_removal(id, snap_cur).await.unwrap();
     assert_eq!(
@@ -738,6 +743,7 @@ async fn upgrade_from_0007_preserves_sessions_accounts_and_forbids_unsafe_snapsh
         game: None,
         backup_before: None,
         backup_after: None,
+        runtime_id: None,
     };
     db.add_session(&active).await.unwrap();
     db.update_session(&active).await.unwrap();

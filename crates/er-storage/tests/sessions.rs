@@ -32,6 +32,7 @@ async fn unfinished_session_is_unique_and_freezes_its_profile() {
         game: None,
         backup_before: None,
         backup_after: None,
+        runtime_id: None,
     };
     db.add_session(&s).await.unwrap();
     let second = SessionRecord {

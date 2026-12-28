@@ -22,7 +22,9 @@ CREATE TABLE launch_sessions (
     game_json       TEXT CHECK (json_valid(game_json)),
     -- Без внешних ключей: ротация может удалить копию раньше записи о сессии.
     backup_before   BLOB,
-    backup_after    BLOB
+    backup_after    BLOB,
+    -- Среда запуска: снимок могут удалить, а выбор аккаунта действует только для неё.
+    runtime_id      BLOB
 ) STRICT;
 
 INSERT INTO launch_sessions (
@@ -37,6 +39,11 @@ SELECT
 FROM saved_sessions
 ORDER BY old_rowid;
 DROP TABLE saved_sessions;
+
+UPDATE launch_sessions SET runtime_id = (
+    SELECT unhex(replace(json_extract(p.manifest_json, '$.profile.runtime_id'), '-', ''))
+    FROM profile_snapshots p WHERE p.id = launch_sessions.snapshot_id
+);
 
 CREATE INDEX launch_sessions_profile ON launch_sessions (profile_id, started_at);
 CREATE INDEX launch_sessions_snapshot ON launch_sessions (snapshot_id);
