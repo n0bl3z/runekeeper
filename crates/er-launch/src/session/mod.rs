@@ -15,6 +15,7 @@ use std::{
     io::{self, Write},
     path::Path,
     process::{Child, Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -24,7 +25,7 @@ use er_storage::{SaveOrigin, SessionRecord, SessionStatus as Status, Storage, Wo
 use uuid::Uuid;
 
 pub use preflight::{Action, Check, LaunchRequest, Preflight, SessionPlan};
-pub use process::GameGuard;
+pub use process::{GameGuard, ProcessSource, SystemProcesses};
 
 use crate::saves::{
     GameProcessChecker, GameProcessState, SaveAccountCandidate, SaveLocation, SaveManager,
@@ -63,6 +64,7 @@ pub struct Launcher {
     workspace: Workspace,
     db: Storage,
     timing: Timing,
+    processes: Arc<dyn ProcessSource>,
 }
 
 /// Что стало с незавершённой сессией при старте приложения.
@@ -99,6 +101,19 @@ impl Launcher {
             workspace,
             db,
             timing,
+            processes: Arc::new(SystemProcesses),
+        }
+    }
+
+    /// Подменяет источник списка PID (для изоляции тестов от чужих процессов на машине).
+    pub fn with_process_source(mut self, processes: Arc<dyn ProcessSource>) -> Self {
+        self.processes = processes;
+        self
+    }
+
+    pub(super) fn process_checker(&self) -> ProcessChecker {
+        ProcessChecker {
+            processes: self.processes.clone(),
         }
     }
 
@@ -106,6 +121,7 @@ impl Launcher {
     pub fn game_guard(&self) -> GameGuard {
         GameGuard {
             workspace: self.workspace.clone(),
+            processes: self.processes.clone(),
         }
     }
 
@@ -207,7 +223,7 @@ impl Launcher {
         record.status = Status::Preparing;
         self.save(record, observe).await?;
         if let Some(account) = &account {
-            let saves = SaveManager::new(&self.workspace, &self.db, ProcessChecker);
+            let saves = SaveManager::new(&self.workspace, &self.db, self.process_checker());
             record.backup_before = saves
                 .backup_if_changed(&game, &profile, account, plan.copies_vanilla_save)
                 .await?
@@ -229,7 +245,7 @@ impl Launcher {
         if let Some((path, text)) = &plan.generated_profile {
             write_atomic(path, text)?;
         }
-        if ProcessChecker.check_game_process(&game)? != GameProcessState::NotRunning {
+        if self.process_checker().check_game_process(&game)? != GameProcessState::NotRunning {
             return Err(Error::new(
                 "GAME_RUNNING",
                 "Игра запустилась во время подготовки",
@@ -276,7 +292,7 @@ impl Launcher {
             return Ok(record);
         }
         let game = self.installation(&record).await?;
-        let seen = scan_game(&game).await?;
+        let seen = scan_game(&self.processes, &game).await?;
         let known = [&record.game, &record.launcher];
         if !seen.owned.is_empty() || seen.uncertain || known.into_iter().flatten().any(is_alive) {
             return Err(Error::new(
@@ -330,7 +346,7 @@ impl Launcher {
             return Ok(Recovered::Finished(record));
         }
         let game = self.installation(&record).await?;
-        let seen = scan_game(&game).await?;
+        let seen = scan_game(&self.processes, &game).await?;
         let same_game = record.game.as_ref().is_some_and(is_alive);
         let mut session = Session {
             launcher: self.clone(),
@@ -369,8 +385,14 @@ impl Launcher {
             let alive = match record.launcher.clone().filter(is_alive) {
                 Some(launcher) => Some(launcher),
                 None => {
-                    blocking(move || Ok(find_launcher(&profile_dir.join("generated/profile.me3"))))
-                        .await?
+                    let processes = self.processes.clone();
+                    blocking(move || {
+                        Ok(find_launcher(
+                            processes.as_ref(),
+                            &profile_dir.join("generated/profile.me3"),
+                        ))
+                    })
+                    .await?
                 }
             };
             let expired = record.launch_age() > self.timing.start_timeout;
@@ -489,7 +511,7 @@ impl Session {
             if launcher_gone.is_none() && !self.launcher_alive() {
                 launcher_gone = Some(Instant::now());
             }
-            let seen = scan_game(&self.game).await?;
+            let seen = scan_game(&self.launcher.processes, &self.game).await?;
             if self.record.status == Status::Starting {
                 if let Some(game) = seen.owned.first() {
                     self.record.game = Some(game.clone());
@@ -604,7 +626,11 @@ impl Session {
                     "Подключите диск с prefix игры и повторите восстановление",
                 )
             })?;
-        let saves = SaveManager::new(&launcher.workspace, &launcher.db, ProcessChecker);
+        let saves = SaveManager::new(
+            &launcher.workspace,
+            &launcher.db,
+            launcher.process_checker(),
+        );
         Ok(saves
             .backup_if_changed(&self.game, &profile, &account, false)
             .await?
@@ -622,11 +648,13 @@ impl Session {
         };
         let launcher = &self.launcher;
         let place = SaveLocation::from_runtime(&runtime, None)?;
-        Ok(
-            SaveManager::new(&launcher.workspace, &launcher.db, ProcessChecker)
-                .discover(&place)?
-                .candidates,
+        Ok(SaveManager::new(
+            &launcher.workspace,
+            &launcher.db,
+            launcher.process_checker(),
         )
+        .discover(&place)?
+        .candidates)
     }
 
     async fn redactor(&self) -> Result<log::Redactor> {
@@ -795,9 +823,13 @@ fn spawn(plan: &SessionPlan, output: &Path) -> Result<Child> {
     })
 }
 
-async fn scan_game(game: &GameInstallation) -> Result<Scan> {
-    let (root, exe) = (game.game_root.clone(), game.exe_path.clone());
-    blocking(move || Ok(scan(&root, &exe))).await
+async fn scan_game(processes: &Arc<dyn ProcessSource>, game: &GameInstallation) -> Result<Scan> {
+    let (processes, root, exe) = (
+        processes.clone(),
+        game.game_root.clone(),
+        game.exe_path.clone(),
+    );
+    blocking(move || Ok(scan(processes.as_ref(), &root, &exe))).await
 }
 
 async fn blocking<T: Send + 'static>(

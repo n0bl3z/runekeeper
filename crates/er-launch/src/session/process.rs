@@ -1,12 +1,41 @@
 //! Поиск процесса игры и его принадлежности установке (раздел 6.2, п. 5).
 //! Поддержан Linux: под Proton игра видна в `/proc` с именем `eldenring.exe`. В других системах
 //! ответ всегда «неизвестно», поэтому запуск и подмена сейвов там не разрешаются.
-use std::path::Path;
+use std::{io, path::Path, sync::Arc};
 
 use er_core::{GameInstallation, Result};
 use er_storage::{ProcessStamp, Workspace};
 
 use crate::saves::{GameProcessChecker, GameProcessState};
+
+/// Источник списка PID, среди которых ищутся игра, ME3 и Steam.
+/// По умолчанию на Linux читает `/proc`; подмена нужна для изоляции тестов от чужих процессов.
+pub trait ProcessSource: Send + Sync + std::fmt::Debug {
+    fn pids(&self) -> io::Result<Vec<u32>>;
+}
+
+/// Системный список процессов машины (поведение по умолчанию).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemProcesses;
+
+impl ProcessSource for SystemProcesses {
+    fn pids(&self) -> io::Result<Vec<u32>> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(std::fs::read_dir("/proc")?
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+                .collect())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "process listing is only supported on Linux",
+            ))
+        }
+    }
+}
 
 /// Что известно о процессах с именем игры.
 #[derive(Clone, Debug, Default)]
@@ -20,12 +49,18 @@ pub(crate) struct Scan {
 }
 
 /// Проверка без учёта сессий лаунчера: только процессы.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ProcessChecker;
+#[derive(Clone, Debug)]
+pub(crate) struct ProcessChecker {
+    pub(crate) processes: Arc<dyn ProcessSource>,
+}
 
 impl GameProcessChecker for ProcessChecker {
     fn check_game_process(&self, installation: &GameInstallation) -> Result<GameProcessState> {
-        let scan = scan(&installation.game_root, &installation.exe_path);
+        let scan = scan(
+            self.processes.as_ref(),
+            &installation.game_root,
+            &installation.exe_path,
+        );
         Ok(if !scan.owned.is_empty() {
             GameProcessState::Running
         } else if scan.uncertain || scan.foreign {
@@ -42,6 +77,7 @@ impl GameProcessChecker for ProcessChecker {
 #[derive(Clone, Debug)]
 pub struct GameGuard {
     pub(crate) workspace: Workspace,
+    pub(crate) processes: Arc<dyn ProcessSource>,
 }
 
 impl GameProcessChecker for GameGuard {
@@ -49,7 +85,10 @@ impl GameProcessChecker for GameGuard {
         if super::session_is_locked(&self.workspace, installation.id)? {
             return Ok(GameProcessState::Running);
         }
-        ProcessChecker.check_game_process(installation)
+        ProcessChecker {
+            processes: self.processes.clone(),
+        }
+        .check_game_process(installation)
     }
 }
 
@@ -98,10 +137,10 @@ mod imp {
         start_of(stamp.pid) == Some(stamp.start) && boot_id() == stamp.boot_id
     }
 
-    fn processes() -> io::Result<Vec<(u32, Vec<String>)>> {
-        Ok(fs::read_dir("/proc")?
-            .flatten()
-            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+    fn processes(source: &dyn ProcessSource) -> io::Result<Vec<(u32, Vec<String>)>> {
+        Ok(source
+            .pids()?
+            .into_iter()
             .filter_map(|pid: u32| {
                 let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
                 let args = raw
@@ -160,9 +199,9 @@ mod imp {
         }
     }
 
-    pub(crate) fn scan(root: &Path, exe: &Path) -> Scan {
+    pub(crate) fn scan(source: &dyn ProcessSource, root: &Path, exe: &Path) -> Scan {
         let mut result = Scan::default();
-        let Ok(processes) = processes() else {
+        let Ok(processes) = processes(source) else {
             result.uncertain = true;
             return result;
         };
@@ -188,16 +227,19 @@ mod imp {
     }
 
     /// Лаунчер ME3, запущенный с этим профилем. Нужен, если PID не успел попасть в журнал.
-    pub(crate) fn find_launcher(profile_path: &Path) -> Option<ProcessStamp> {
-        processes().ok()?.into_iter().find_map(|(pid, args)| {
+    pub(crate) fn find_launcher(
+        source: &dyn ProcessSource,
+        profile_path: &Path,
+    ) -> Option<ProcessStamp> {
+        processes(source).ok()?.into_iter().find_map(|(pid, args)| {
             let ours = args.iter().any(|a| a == "launch")
                 && args.iter().any(|a| Path::new(a) == profile_path);
             ours.then(|| stamp(pid)).flatten()
         })
     }
 
-    pub(crate) fn steam_is_running() -> bool {
-        processes().is_ok_and(|all| {
+    pub(crate) fn steam_is_running(source: &dyn ProcessSource) -> bool {
+        processes(source).is_ok_and(|all| {
             all.iter().any(|(_, args)| {
                 args.first()
                     .is_some_and(|a| a.rsplit('/').next() == Some("steam"))
@@ -218,18 +260,21 @@ mod imp {
         false
     }
 
-    pub(crate) fn scan(_root: &Path, _exe: &Path) -> Scan {
+    pub(crate) fn scan(_source: &dyn ProcessSource, _root: &Path, _exe: &Path) -> Scan {
         Scan {
             uncertain: true,
             ..Scan::default()
         }
     }
 
-    pub(crate) fn find_launcher(_profile_path: &Path) -> Option<ProcessStamp> {
+    pub(crate) fn find_launcher(
+        _source: &dyn ProcessSource,
+        _profile_path: &Path,
+    ) -> Option<ProcessStamp> {
         None
     }
 
-    pub(crate) fn steam_is_running() -> bool {
+    pub(crate) fn steam_is_running(_source: &dyn ProcessSource) -> bool {
         false
     }
 }

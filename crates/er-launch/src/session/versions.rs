@@ -315,13 +315,14 @@ impl Launcher {
         {
             return Err(unavailable(engine_id));
         }
-        let mut issues = preflight::update_checks(&game)?;
+        let checker = self.process_checker();
+        let mut issues = preflight::update_checks(&checker, &game)?;
         if before.installation_id != after.installation_id
             && let Some(prev_game) = installations
                 .iter()
                 .find(|g| g.id == before.installation_id)
         {
-            for issue in preflight::update_checks(prev_game)? {
+            for issue in preflight::update_checks(&checker, prev_game)? {
                 if !issues.iter().any(|old| old.error.code == issue.error.code) {
                     issues.push(issue);
                 }
