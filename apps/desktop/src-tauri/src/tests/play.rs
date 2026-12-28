@@ -12,13 +12,14 @@ use std::{
 };
 
 use er_core::{EngineStatus, EngineVersion, Relation, Sha256, search::Verdict};
-use er_launch::{LaunchRequest, Launcher, Timing};
+use er_launch::{FolderState, LaunchRequest, Launcher, Timing};
 use flate2::{Compression, write::GzEncoder};
 use uuid::Uuid;
 
 use super::*;
 use crate::{
     engine::{self, Release},
+    own_proxy::{OwnProxyInput, OwnProxySwitch, PickKind},
     play::Emit,
     safe_mode::DependencyInput,
     views::SessionView,
@@ -133,7 +134,7 @@ impl Env {
             profile_id,
             account_ref: Some(self.account.clone()),
             confirm_first_copy: true,
-            proxy: None,
+            ..Default::default()
         }
     }
 
@@ -460,7 +461,7 @@ async fn installation_outside_steam_is_for_mods_only() {
         profile_id: id,
         account_ref: None,
         confirm_first_copy: false,
-        proxy: None,
+        ..Default::default()
     };
     assert!(
         core.preflight(&request, quiet)
@@ -681,4 +682,146 @@ fn test_sources_stay_inside_the_fixture() {
     for path in all.iter().flatten() {
         assert!(path.starts_with(&fx.root), "{}", path.display());
     }
+}
+
+#[tokio::test]
+async fn own_proxy_is_added_switched_updated_and_removed() {
+    let env = Env::new().await;
+    let core = &env.core;
+    let from = env.fx.root.join("graphics");
+    common::write(from.join("dxgi (1).dll"), "не PE");
+    common::write(from.join("effects/sub/a.fx"), "a");
+    let dll = from.join("dxgi (1).dll");
+    let dll = core.pick_own_proxy(PickKind::Dll, dll).await.unwrap();
+    // Подсказка и предупреждение о формате, но не запрет.
+    assert_eq!(dll.target.as_deref(), Some("dxgi.dll"));
+    assert!(!dll.pe_x64);
+    let folder = from.join("effects");
+    let folder = core.pick_own_proxy(PickKind::Folder, folder).await.unwrap();
+    let input = |id, dll, title: &str, target: &str| OwnProxyInput {
+        id,
+        title: title.into(),
+        target: target.into(),
+        load_order: Some("n,b".into()),
+        dll,
+        add: vec![],
+        remove: vec![],
+        trusted: true,
+    };
+    let mut first = input(None, Some(dll.id), "Графика", "dxgi.dll");
+    first.add = vec![folder.id];
+    first.trusted = false;
+    let refused = core.save_own_proxy(first).await.unwrap_err();
+    assert_eq!(refused.code, "PROXY_RISK");
+    for bad in ["../dxgi.dll", "a/b.dll", "dxgi", ".dll", "nul.dll"] {
+        let bad = input(None, Some(dll.id), "Графика", bad);
+        assert!(core.save_own_proxy(bad).await.is_err());
+    }
+    let mut first = input(None, Some(dll.id), "Графика", "dxgi.dll");
+    first.add = vec![folder.id];
+    let id = core.save_own_proxy(first).await.unwrap();
+    let list = core.own_proxies().await.unwrap();
+    let [item] = &list[..] else {
+        panic!("{list:?}")
+    };
+    assert_eq!(item.files, ["effects/sub/a.fx"]);
+    assert!(item.profiles.is_empty() && item.changes.is_none());
+
+    // Вторая DLL на то же имя: отказ, затем выбор человека.
+    let pick = from.join("dxgi (1).dll");
+    let pick = core.pick_own_proxy(PickKind::Dll, pick).await.unwrap();
+    let other = input(None, Some(pick.id), "Другая", "DXGI.dll");
+    let other = core.save_own_proxy(other).await.unwrap();
+    let switch = |id, replace| OwnProxySwitch {
+        id,
+        profile_id: env.modded,
+        enabled: true,
+        replace,
+    };
+    core.set_own_proxy(switch(id, false)).await.unwrap();
+    let error = core.set_own_proxy(switch(other, false)).await.unwrap_err();
+    assert_eq!(error.code, "PROXY_SAME_NAME");
+    core.set_own_proxy(switch(other, true)).await.unwrap();
+    core.set_own_proxy(switch(id, true)).await.unwrap();
+    // Копия профиля начинает без своих DLL.
+    let copy = core.clone_profile(env.modded, "Копия").await.unwrap();
+    let list = core.own_proxies().await.unwrap();
+    assert_eq!(list[0].profiles, [env.modded]);
+    assert!(list[1].profiles.is_empty() && copy != env.modded);
+
+    // Файл в хранилище изменился: запуск закрыт, пока человек не решит.
+    let stored = PathBuf::from(&list[0].folder);
+    common::write(stored.join("dxgi.dll"), "новая");
+    common::write(stored.join("extra.ini"), "x");
+    let request = env.request(env.modded);
+    let found = core.preflight(&request, quiet).await.unwrap();
+    assert_eq!(found.checks[0].code, "PROXY_STORAGE_CHANGED");
+    let edit = input(Some(id), None, "Графика", "dxgi.dll");
+    let edit = core.save_own_proxy(edit).await.unwrap_err();
+    assert_eq!(edit.code, "PROXY_STORAGE_CHANGED");
+    let seen = core.own_proxies().await.unwrap().remove(0).changes.unwrap();
+    assert_eq!(seen.list.changed, ["dxgi.dll"]);
+    assert_eq!(seen.list.added, ["extra.ini"]);
+    let stale = core.resolve_own_proxy(id, "нет".into(), true).await;
+    assert_eq!(stale.unwrap_err().code, "PLAN_EXPIRED");
+    core.resolve_own_proxy(id, seen.digest, false)
+        .await
+        .unwrap();
+    let list = core.own_proxies().await.unwrap();
+    assert!(list[0].changes.is_none());
+    let stored = PathBuf::from(&list[0].folder);
+    assert_eq!(
+        fs::read_to_string(stored.join("dxgi.dll")).unwrap(),
+        "не PE"
+    );
+    common::write(stored.join("dxgi.dll"), "новая");
+    let seen = core.own_proxies().await.unwrap().remove(0).changes.unwrap();
+    core.resolve_own_proxy(id, seen.digest, true).await.unwrap();
+    let item = core.own_proxies().await.unwrap().remove(0);
+    let hash = Sha256::of("новая".as_bytes()).to_string();
+    assert_eq!(item.sha256.as_deref(), Some(hash.as_str()));
+
+    // Правка имени и состава сохраняет DLL и включение.
+    // Испорченная скрытая копия не попадает в новый состав.
+    let hidden = Path::new(&item.folder).with_file_name("original");
+    common::write(hidden.join("dxgi.dll"), "порча");
+    let mut edit = input(Some(id), None, "Графика 2", "winmm.dll");
+    edit.remove = vec!["effects/sub/a.fx".into()];
+    core.save_own_proxy(edit).await.unwrap();
+    let item = core.own_proxies().await.unwrap().remove(0);
+    assert_eq!((item.target.as_str(), item.files.len()), ("winmm.dll", 0));
+    assert_eq!((item.sha256, item.profiles), (Some(hash), vec![env.modded]));
+    let place = Path::new(&item.folder).parent().unwrap().parent().unwrap();
+    assert_eq!(fs::read_dir(place).unwrap().count(), 1);
+
+    core.remove_own_proxy(id).await.unwrap();
+    assert!(!place.exists());
+    let found = core.preflight(&request, quiet).await.unwrap();
+    assert!(found.plan.unwrap().proxy.is_none());
+}
+
+/// Одна нечитаемая запись не прячет список сессий, и закрыть её можно из окна.
+#[tokio::test]
+async fn damaged_journal_is_reported_and_can_be_closed() {
+    let env = Env::new().await;
+    let core = &env.core;
+    core.start_session(&env.request(env.modded), env.emit())
+        .await
+        .unwrap();
+    env.until("running").await;
+    let id = core.sessions().await.unwrap()[0].id;
+    core.db.record_proxy(id, "{}").await.unwrap();
+    env.stop();
+    env.until("recovery_required").await;
+    let found = core.sessions().await.unwrap();
+    assert!(found[0].needs_recovery && found[0].proxy_files.is_empty());
+    assert_eq!(found[0].error_code.as_deref(), Some("PROXY_JOURNAL"));
+    let report = found[0].proxy.as_ref().unwrap();
+    assert_eq!(report.state, FolderState::JournalDamaged);
+    let stale = core.leave_session_files(id, "нет", env.emit()).await;
+    assert_eq!(stale.unwrap_err().code, "PLAN_EXPIRED");
+    core.leave_session_files(id, &report.digest, env.emit())
+        .await
+        .unwrap();
+    assert!(core.sessions().await.unwrap().is_empty());
 }

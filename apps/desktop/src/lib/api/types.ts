@@ -14,6 +14,7 @@ export type Feature =
   | 'engine'
   | 'logs'
   | 'rollback'
+  | 'snapshotRemoval'
   | 'safeMode'
   | 'report'
   | 'nexus'
@@ -24,6 +25,7 @@ export type Feature =
   | 'modConfig'
   | 'english'
   | 'folderImport'
+  | 'ownProxy'
   | 'moveLibrary';
 
 export interface AppInfo {
@@ -174,6 +176,8 @@ export interface Snapshot {
   /** Ядро причину пока не хранит. */
   reason: null | 'created' | 'mods-changed' | 'order-changed' | 'settings-changed';
   modCount: number;
+  /** Совпадает с нынешней сборкой профиля: такой снимок удалить нельзя. */
+  current: boolean;
 }
 
 export type Template = 'empty' | 'vanilla' | 'performance' | 'coop' | 'overhaul';
@@ -245,7 +249,8 @@ export type Action =
   | 'recover_session'
   | 'clean_game_folder'
   | 'view_log'
-  | 'install_dependency';
+  | 'install_dependency'
+  | 'open_proxies';
 
 export interface Check {
   id: CheckId;
@@ -378,6 +383,29 @@ export interface RemovalPlan {
   files: Integrity | null;
   /** Кто в библиотеке останется без подходящей версии. */
   impact: Issue[];
+}
+
+export interface FreedVersion {
+  modId: Id;
+  versionId: Id;
+  name: string;
+  label: string;
+  sizeBytes: number;
+}
+
+export interface SnapshotRemovalPlan {
+  id: Id;
+  removable: boolean;
+  blocker: Issue | null;
+  freedVersions: FreedVersion[];
+  freedBytes: number;
+}
+
+export interface SnapshotRemoved {
+  freedVersions: FreedVersion[];
+  freedBytes: number;
+  /** Замечание — снимок уже удалён, но старый слот настроек стереть не удалось. */
+  stuck: Issue | null;
 }
 
 /** Папка, которую не удалось стереть, или отложенная копия. */
@@ -611,7 +639,13 @@ export interface LaunchRequest {
   profileId: Id;
   accountRef: string | null;
   confirmFirstCopy: boolean;
+  /** Разместить и proxy-DLL модов по их рецептам. */
+  modProxies?: boolean;
+  /** Хеш показанного плана размещения. */
   proxy?: string;
+  /** «Всё равно запустить»: хеш показанного списка чужих DLL. */
+  foreignDlls?: string;
+  rememberForeignDlls?: boolean;
 }
 
 export interface LaunchPlan {
@@ -622,8 +656,17 @@ export interface LaunchPlan {
   proxy?: {
     root: string;
     confirmation: string;
-    files: { source: string; name: string; sha256: string; keepExisting: boolean }[];
+    files: {
+      source: string;
+      name: string;
+      sha256: string;
+      keepExisting: boolean;
+      /** Хеш файла мода, вместо которого ставятся настройки с прошлой игры. */
+      base?: string | null;
+    }[];
   } | null;
+  /** Чужие DLL в папке игры: имя и SHA-256. remembered — на этот состав уже согласились. */
+  foreignDlls?: { files: [string, string][]; confirmation: string; remembered: boolean } | null;
   saveName: string;
   backsUpSave: boolean;
   copiesVanillaSave: boolean;
@@ -657,7 +700,15 @@ export interface Session {
   /** Сессия не завершена, и за ней никто не следит. */
   needsRecovery: boolean;
   proxyFiles?: string[];
-  proxyRoot?: string | null;
+  /** Что с папкой игры, пока сессия требует восстановления. null — в ней ничего нашего нет. */
+  proxy?: ProxyReport | null;
+}
+
+export interface ProxyReport {
+  folder: string;
+  state: 'found' | 'missing' | 'other' | 'unreadable' | 'journal_damaged';
+  files: { path: string; state: 'placed' | 'changed' | 'kept_changed' | 'unknown' }[];
+  digest: string;
 }
 
 export type Verdict = 'works' | 'broken' | 'unclear';
@@ -736,6 +787,53 @@ export class BackendError extends Error {
   }
 }
 
+export type LoadOrder = 'n,b' | 'b,n' | 'n';
+
+/** DLL, которую человек добавил сам. Включается отдельно в каждом профиле. */
+export interface OwnProxy {
+  id: Id;
+  title: string;
+  /** Имя, под которым DLL ляжет в папку игры. */
+  target: string;
+  loadOrder: LoadOrder | null;
+  /** Сопутствующие файлы, без самой DLL. */
+  files: string[];
+  sizeBytes: number;
+  sha256: string | null;
+  folder: string;
+  peX64: boolean;
+  profiles: Id[];
+  /** Папка в хранилище отличается от принятой. */
+  changes: { digest: string; changed: string[]; missing: string[]; added: string[] } | null;
+  /** Папку не удалось сверить. */
+  issue: Issue | null;
+}
+
+/** Файл или папка из системного диалога. Путь остаётся в ядре. */
+export interface PickedProxy {
+  id: Id;
+  name: string;
+  folder: boolean;
+  files: number;
+  sizeBytes: number;
+  /** Подсказка имени подмены. null — похоже на обычную DLL мода. */
+  target: string | null;
+  peX64: boolean;
+}
+
+export interface OwnProxyInput {
+  id: Id | null;
+  title: string;
+  target: string;
+  loadOrder: LoadOrder | null;
+  /** Номер выбранной DLL. null при правке оставляет прежнюю. */
+  dll: Id | null;
+  add: Id[];
+  /** Прежние сопутствующие файлы, которые нужно убрать. */
+  remove: string[];
+  trusted: boolean;
+}
+
 export interface Backend {
   getAppInfo(): Promise<AppInfo>;
   getSettings(): Promise<Settings>;
@@ -802,6 +900,8 @@ export interface Backend {
   planVersionRemoval(versionId: Id, onprogress?: OnProgress): Promise<RemovalPlan>;
   /** Замечание — версии уже нет, но её папку стереть не удалось. */
   removeModVersion(planId: Id, onprogress?: OnProgress): Promise<Issue | null>;
+  planSnapshotRemoval(profileId: Id, snapshotId: Id): Promise<SnapshotRemovalPlan>;
+  removeSnapshot(planId: Id): Promise<SnapshotRemoved>;
   listLeftovers(): Promise<Leftover[]>;
   removeLeftover(id: Id): Promise<void>;
   /** text — ровно то, что попадёт в файл. */
@@ -819,6 +919,10 @@ export interface Backend {
   recoverSession(): Promise<{ finished: Session[]; issues: Issue[] }>;
   /** Закрывает сессию без копии сохранения. Только после подтверждения. */
   dismissSession(id: Id): Promise<void>;
+  /** Закрывает сессию, оставив в папке игры файлы из показанного отчёта. */
+  leaveSessionFiles(id: Id, digest: string): Promise<void>;
+  /** Забыть настройки, которые плагины изменили в этом профиле. */
+  resetProxySettings(profileId: Id): Promise<void>;
   getSessionLog(profileId: Id): Promise<SessionLog | null>;
   listAccounts(profileId: Id): Promise<Accounts>;
   listBackups(): Promise<SaveBackup[]>;
@@ -878,6 +982,15 @@ export interface Backend {
   setSafeModeGroup(id: Id, modIds: Id[]): Promise<SafeMode>;
   /** Завершение и отмена. leaveSave — оставить тестовое сохранение, если его папка недоступна. */
   finishSafeMode(id: Id, leaveSave: boolean): Promise<void>;
+  listOwnProxies(): Promise<OwnProxy[]>;
+  /** null — пользователь передумал. */
+  pickOwnProxy(kind: 'dll' | 'file' | 'folder'): Promise<PickedProxy | null>;
+  saveOwnProxy(input: OwnProxyInput): Promise<Id>;
+  /** Изменившаяся папка: accept — принять, иначе вернуть прежние файлы. */
+  resolveOwnProxy(id: Id, digest: string, accept: boolean): Promise<void>;
+  removeOwnProxy(id: Id): Promise<void>;
+  /** replace — выключить в профиле другую DLL с тем же именем. */
+  setOwnProxy(input: { id: Id; profileId: Id; enabled: boolean; replace?: boolean }): Promise<void>;
   listDownloads(): Promise<Download[]>;
   /** Данные изменились не по команде окна, например закончился поиск игры. */
   onChanged(listener: () => void): void;

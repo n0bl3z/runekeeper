@@ -13,8 +13,8 @@ use std::{
 
 use er_core::{Compatibility, Error, Mod, ModFile, ModVersion, Provider, Result, Sha256, now};
 use er_storage::{
-    Integrity, RemovalPlan, Storage, Workspace, check_library_parent, ensure_space, is_safe_dir,
-    remove_dir_bounded, verify_files,
+    FreedVersion, Integrity, RemovalPlan, SnapshotRemovalPlan, Storage, Workspace, check_dir_chain,
+    check_library_parent, ensure_space, is_safe_dir, remove_dir_bounded, verify_files,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -26,6 +26,7 @@ use crate::{
 };
 
 const PREFIX: &str = "import-";
+const SNAPSHOT_PREFIX: &str = "snapshot-";
 const CONTENT: &str = "content";
 
 /// Снимает блокировку явно: закрытия файла мало, пока копия дескриптора есть у процесса,
@@ -300,6 +301,131 @@ pub async fn remove_version(ws: &Workspace, db: &Storage, plan: &RemovalPlan) ->
     result
 }
 
+/// Удерживаем общую блокировку до конца удаления, чтобы запуск или откат
+/// не успел занять установку между проверкой и уборкой настроек.
+fn snapshot_lock(ws: &Workspace, installation_id: Uuid) -> Result<FileLock> {
+    let dir = ws.locations().data.join("locks");
+    fs::create_dir_all(&dir).map_err(|e| write_error(&dir, &e))?;
+    let path = dir.join(format!("session-{installation_id}.lock"));
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| write_error(&path, &e))?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(FileLock(file)),
+        Err(TryLockError::WouldBlock) => Err(session_active_error(installation_id)),
+        Err(TryLockError::Error(e)) => Err(write_error(&path, &e)),
+    }
+}
+
+fn session_active_error(installation_id: Uuid) -> Error {
+    Error::new(
+        "SESSION_ACTIVE",
+        "Игра уже запускается или работает",
+        installation_id,
+        "Дождитесь завершения текущей сессии",
+    )
+}
+
+fn valid_slot_name(slot: &str) -> bool {
+    slot == "runtime-workspace"
+        || slot
+            .strip_prefix("runtime-")
+            .is_some_and(|hash| hash.parse::<Sha256>().is_ok())
+}
+
+/// Строит план удаления снимка истории с проверкой живой файловой блокировки сессии.
+pub async fn plan_snapshot_removal(
+    ws: &Workspace,
+    db: &Storage,
+    profile_id: Uuid,
+    snapshot_id: Uuid,
+) -> Result<SnapshotRemovalPlan> {
+    let mut plan = db.plan_snapshot_removal(profile_id, snapshot_id).await?;
+    if plan.blocker.is_none() {
+        let profile = db.profile(profile_id).await?;
+        if let Err(error) = snapshot_lock(ws, profile.installation_id) {
+            plan.blocker = Some(error);
+            plan.freed_versions.clear();
+            plan.orphan_config_slot = None;
+        }
+    }
+    Ok(plan)
+}
+
+/// Точка фиксации — DELETE снимка в SQLite. До неё recover оставит снимок и настройки, после — дочистит слот.
+pub async fn remove_snapshot(
+    ws: &Workspace,
+    db: &Storage,
+    plan: &SnapshotRemovalPlan,
+) -> Result<(Vec<FreedVersion>, Option<Error>)> {
+    let _lock = lock(ws)?;
+    clean_locked(ws, db).await?;
+    let (p, s) = (plan.profile_id, plan.snapshot_id);
+    let profile = db.profile(p).await?;
+    let _session = snapshot_lock(ws, profile.installation_id)?;
+    let current = db.plan_snapshot_removal(p, s).await?;
+    if let Some(blocker) = current.blocker {
+        return Err(blocker);
+    }
+    if !plan.removable() || current != *plan {
+        return Err(Error::new(
+            "PROFILE_CHANGED",
+            "Состояние профиля или истории изменилось",
+            s,
+            "Откройте подтверждение удаления ещё раз",
+        ));
+    }
+    if let Some(slot) = &plan.orphan_config_slot {
+        if !valid_slot_name(slot) {
+            return Err(changed());
+        }
+        let profile_dir = ws.profile_dir(p);
+        check_dir_chain(&profile_dir, 1)?;
+        if exists(&profile_dir)?
+            && !is_safe_dir(
+                &profile_dir
+                    .symlink_metadata()
+                    .map_err(|e| write_error(&profile_dir, &e))?,
+            )
+        {
+            return Err(changed());
+        }
+        let slot_dir = profile_dir.join(slot);
+        if exists(&slot_dir)?
+            && !is_safe_dir(
+                &slot_dir
+                    .symlink_metadata()
+                    .map_err(|e| write_error(&slot_dir, &e))?,
+            )
+        {
+            return Err(changed());
+        }
+    }
+    let job = ws.staging_dir().join(format!("{SNAPSHOT_PREFIX}{p}_{s}"));
+    finish_snapshot(ws, db, &job, p, s).await?;
+    fs::create_dir(&job).map_err(|e| write_error(&job, &e))?;
+    if let Some(slot) = &plan.orphan_config_slot {
+        use std::io::Write;
+        let tmp = job.join("slot.tmp");
+        let mut file = File::create_new(&tmp).map_err(|e| write_error(&tmp, &e))?;
+        file.write_all(slot.as_bytes())
+            .map_err(|e| write_error(&tmp, &e))?;
+        file.sync_all().map_err(|e| write_error(&tmp, &e))?;
+        drop(file);
+        let final_slot = job.join("slot");
+        fs::rename(&tmp, &final_slot).map_err(|e| write_error(&final_slot, &e))?;
+        sync_dir(&job)?;
+    }
+    sync_dir(&ws.staging_dir())?;
+    let result = db.commit_snapshot_removal(plan).await;
+    let cleanup = finish_snapshot(ws, db, &job, p, s).await;
+    Ok((result?, cleanup.err()))
+}
+
 fn exists(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
@@ -394,18 +520,74 @@ async fn clean_locked(workspace: &Workspace, db: &Storage) -> Result<Cleanup> {
     for item in fs::read_dir(&staging).map_err(read)? {
         let item = item.map_err(read)?;
         let name = item.file_name();
-        let ids = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(PREFIX)?.split_once('_'))
-            .and_then(|(m, v)| Some((Uuid::parse_str(m).ok()?, Uuid::parse_str(v).ok()?)));
-        if let Some((mod_id, version_id)) = ids {
+        let parse_pair = |prefix: &str| {
+            name.to_str()
+                .and_then(|name| name.strip_prefix(prefix)?.split_once('_'))
+                .and_then(|(a, b)| Some((Uuid::parse_str(a).ok()?, Uuid::parse_str(b).ok()?)))
+        };
+        if let Some((mod_id, version_id)) = parse_pair(PREFIX) {
             match finish(workspace, db, &item.path(), mod_id, version_id).await {
+                Ok(_) => done.finished += 1,
+                Err(e) => done.stuck.push((item.path(), e)),
+            }
+        } else if let Some((profile_id, snapshot_id)) = parse_pair(SNAPSHOT_PREFIX) {
+            match finish_snapshot(workspace, db, &item.path(), profile_id, snapshot_id).await {
                 Ok(_) => done.finished += 1,
                 Err(e) => done.stuck.push((item.path(), e)),
             }
         }
     }
     Ok(done)
+}
+
+/// Убирает старый слот настроек `runtime-*`, если снимок уже удалён из БД, и затем сам журнал.
+pub(crate) async fn finish_snapshot(
+    workspace: &Workspace,
+    db: &Storage,
+    job: &Path,
+    profile_id: Uuid,
+    snapshot_id: Uuid,
+) -> Result<bool> {
+    let recorded = match db.snapshots(profile_id).await {
+        Ok(list) => list.iter().any(|s| s.id == snapshot_id),
+        Err(e) if e.code == "NOT_FOUND" => false,
+        Err(e) => return Err(e),
+    };
+    if !exists(job)? {
+        return Ok(recorded);
+    }
+    if job.parent() != Some(workspace.staging_dir().as_path())
+        || !is_safe_dir(&job.symlink_metadata().map_err(|e| write_error(job, &e))?)
+    {
+        return Err(changed());
+    }
+    if !recorded {
+        let slot_file = job.join("slot");
+        if exists(&slot_file)? {
+            let meta = slot_file
+                .symlink_metadata()
+                .map_err(|e| write_error(&slot_file, &e))?;
+            if !meta.is_file() || meta.is_symlink() {
+                return Err(changed());
+            }
+            let slot = fs::read_to_string(&slot_file).map_err(|e| write_error(&slot_file, &e))?;
+            let slot = slot.trim();
+            if !valid_slot_name(slot) {
+                return Err(changed());
+            }
+            let active = db.active_config_slots(profile_id).await?;
+            if !active.contains(slot) {
+                let profile_dir = workspace.profile_dir(profile_id);
+                check_dir_chain(&profile_dir, 1)?;
+                let slot_dir = profile_dir.join(slot);
+                if exists(&slot_dir)? {
+                    remove_dir_bounded(&slot_dir, &profile_dir)?;
+                }
+            }
+        }
+    }
+    remove_dir_bounded(job, &workspace.staging_dir())?;
+    Ok(recorded)
 }
 
 /// Удаляет файлы версии, если её нет в БД, и затем журнал. Возвращает, есть ли версия в БД.

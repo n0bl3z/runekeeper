@@ -54,7 +54,7 @@ fn session(record: &SessionRecord, watched: bool) -> SessionView {
         error_code: record.error_code.clone(),
         needs_recovery: !record.status.is_finished() && !watched,
         proxy_files: vec![],
-        proxy_root: None,
+        proxy: None,
     }
 }
 
@@ -223,7 +223,7 @@ impl Core {
             profile_id: id,
             account_ref: self.last_account(id).await?,
             confirm_first_copy: false,
-            proxy: None,
+            ..Default::default()
         };
         let service = DiagnosticService::new(&self.launcher);
         let found = service.diagnose(&scan.discovery, &request).await?;
@@ -250,23 +250,9 @@ impl Core {
             return Ok(None);
         };
         let profile = self.db.profile(profile_id).await?;
-        if last.installation_id != profile.installation_id {
-            return Ok(None);
-        }
-        let Some(snapshot) = self
-            .db
-            .snapshots(profile_id)
-            .await?
-            .into_iter()
-            .find(|s| Some(s.id) == last.snapshot_id)
-        else {
-            return Ok(None);
-        };
-        Ok(last.account_ref.filter(|_| {
-            snapshot
-                .manifest()
-                .is_ok_and(|m| m.profile.runtime_id == profile.runtime_id)
-        }))
+        let same = last.installation_id == profile.installation_id
+            && last.runtime_id == Some(profile.runtime_id);
+        Ok(last.account_ref.filter(|_| same))
     }
 
     pub async fn start_session(&self, request: &LaunchRequest, emit: Emit) -> Result<SessionView> {
@@ -318,9 +304,10 @@ impl Core {
         let mut views = Vec::new();
         for record in found {
             let mut view = session(&record, lock(&self.watched).contains(&record.id));
-            if let Some((root, files)) = self.launcher.pending_proxy(record.id).await? {
-                view.proxy_root = Some(root.display().to_string());
-                view.proxy_files = files;
+            // Нечитаемая запись одной сессии не прячет остальные: о ней скажет отчёт.
+            view.proxy_files = (self.launcher.pending_proxy(record.id).await).unwrap_or_default();
+            if view.needs_recovery {
+                view.proxy = self.launcher.proxy_report(record.id).await?;
             }
             views.push(view);
         }
@@ -362,6 +349,19 @@ impl Core {
         let watched = self.watched.clone();
         let mut observe = |record: &SessionRecord| track(&watched, &emit, record);
         self.launcher.dismiss(id, &mut observe).await.map(drop)
+    }
+
+    /// Закрывает сессию, оставив показанные файлы в папке игры.
+    pub async fn leave_session_files(&self, id: Uuid, digest: &str, emit: Emit) -> Result<()> {
+        let watched = self.watched.clone();
+        let mut observe = |record: &SessionRecord| track(&watched, &emit, record);
+        let done = self.launcher.leave_files(id, digest, &mut observe).await;
+        done.map(drop)
+    }
+
+    /// Следующий запуск возьмёт файлы модов вместо настроек, которые изменил плагин.
+    pub async fn reset_proxy_settings(&self, profile_id: Uuid) -> Result<()> {
+        self.db.reset_proxy_settings(profile_id).await
     }
 
     /// Журнал последней сессии профиля. Личные данные из него убраны ещё при записи.

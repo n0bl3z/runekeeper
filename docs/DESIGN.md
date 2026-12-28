@@ -78,6 +78,7 @@
 | `DependencyPlan`, `ModDependencies` | шаги и остаток плана зависимостей; связи версии мода с правкой |
 | `ImpactDialog`, `ImpactList`, `ModNames` | кого затронет выключение или удаление; список модов ссылками |
 | `SafeModeDialog` | объяснение перед безопасным режимом. Сам поиск — экран `SafeMode` |
+| `OwnProxies`, `OwnProxyDialog` | «Свои proxy DLL» в Настройках: список, профили, изменения в хранилище; добавление и правка |
 | `IssueActions`, `AccountSelect` | кнопки исправления из ядра; выбор аккаунта |
 
 Готовые классы лежат в `base.css`: `card`, `row`, `stack`, `spread`, `grow`, `muted`, `small`, `clip` (одна строка), `clamp` (две строки).

@@ -41,7 +41,7 @@ type RawInstallation = Omit<Installation, 'gameVersion'> & { exeVersion: string 
 type RawRuntime = Omit<Runtime, 'version'> & { version: string | null };
 type RawProfile = Omit<Profile, 'template' | 'cover' | 'history'> & {
   template: Template | null;
-  history: Omit<Snapshot, 'reason'>[];
+  history: (Omit<Snapshot, 'reason' | 'current'> & { current?: boolean })[];
 };
 interface RawDependency extends Pick<Dependency, 'name' | 'relation' | 'evidence'> {
   mod_id: Id | null;
@@ -110,7 +110,7 @@ const toProfile = (raw: RawProfile): Profile => {
     ...raw,
     template,
     cover: templateCover[template],
-    history: raw.history.map((s) => ({ ...s, reason: null })),
+    history: raw.history.map((s) => ({ ...s, reason: null, current: s.current ?? false })),
   };
 };
 
@@ -233,6 +233,9 @@ export const createTauriBackend = (): Backend => ({
     withProgress(versionId, onprogress, () => call('plan_version_removal', { versionId })),
   removeModVersion: (planId, onprogress) =>
     withProgress(planId, onprogress, () => call('remove_mod_version', { planId })),
+  planSnapshotRemoval: (profileId, snapshotId) =>
+    call('plan_snapshot_removal', { profileId, snapshotId }),
+  removeSnapshot: (planId) => call('remove_snapshot', { planId }),
   async listLeftovers() {
     type Raw = Omit<Leftover, 'modified'> & { modified: number | null };
     const list = await call<Raw[]>('list_leftovers');
@@ -250,6 +253,8 @@ export const createTauriBackend = (): Backend => ({
   listSessions: () => call('list_sessions'),
   recoverSession: () => call('recover_session'),
   dismissSession: (id) => call('dismiss_session', { id }),
+  leaveSessionFiles: (id, digest) => call('leave_session_files', { id, digest }),
+  resetProxySettings: (profileId) => call('reset_proxy_settings', { profileId }),
   getSessionLog: (profileId) => call('get_session_log', { profileId }),
   async listAccounts(profileId) {
     type Raw = Omit<Accounts, 'accounts'> & {
@@ -302,6 +307,12 @@ export const createTauriBackend = (): Backend => ({
   rateSafeMode: (id, verdict) => call('rate_safe_mode', { id, verdict }),
   setSafeModeGroup: (id, modIds) => call('set_safe_mode_group', { id, modIds }),
   finishSafeMode: (id, leaveSave) => call('finish_safe_mode', { id, leaveSave }),
+  listOwnProxies: () => call('list_own_proxies'),
+  pickOwnProxy: (kind) => call('pick_own_proxy', { kind }),
+  saveOwnProxy: (input) => call('save_own_proxy', { input }),
+  resolveOwnProxy: (id, digest, accept) => call('resolve_own_proxy', { id, digest, accept }),
+  removeOwnProxy: (id) => call('remove_own_proxy', { id }),
+  setOwnProxy: (input) => call('set_own_proxy', { input }),
   // Загрузок приложение ещё не ведёт: список честно пуст.
   listDownloads: async () => [],
   onChanged: (listener) => void listen('installation/changed', listener),

@@ -75,7 +75,16 @@ beforeEach(async () => {
     get_app_info: () => ({
       version: '0.1.0',
       platform: 'Linux',
-      features: ['install', 'filePicker', 'launch', 'saves', 'engine', 'logs', 'folderImport'],
+      features: [
+        'install',
+        'filePicker',
+        'launch',
+        'saves',
+        'engine',
+        'logs',
+        'folderImport',
+        'snapshotRemoval',
+      ],
       recovered: 0,
       notices: [],
       finished: [],
@@ -312,7 +321,7 @@ const box = (label: string) =>
 test('proxy: предпросмотр отдельно от согласия, запуск с хешем проверенного плана', async () => {
   commands.analyze_profile = () => [{ id: 'game', severity: 'ok', value: null, issues: [] }];
   commands.preflight = ({ request }) => {
-    const preview = (request as Record<string, unknown>).proxy === '';
+    const preview = (request as Record<string, unknown>).modProxies === true;
     const proxy = {
       root: '/Game',
       confirmation: 'digest',
@@ -345,6 +354,117 @@ test('proxy: предпросмотр отдельно от согласия, з
     expect(calls).toContainEqual([
       'start_session',
       { request: expect.objectContaining({ profileId: 'p1', proxy: 'digest' }) },
+    ]),
+  );
+});
+
+test('чужая DLL: запуск только после «Всё равно запустить», новый состав спрашивается снова', async () => {
+  commands.analyze_profile = () => [{ id: 'game', severity: 'ok', value: null, issues: [] }];
+  let confirmation = 'первый';
+  commands.preflight = () => ({
+    checks: [{ ...issue('GAME_DIR_MODIFIED'), severity: 'warning' }],
+    plan: {
+      mode: 'modded',
+      program: '/me3',
+      argv: [],
+      saveName: 'rk.sl2',
+      proxy: null,
+      foreignDlls: { files: [['winmm.dll', '123']], confirmation, remembered: false },
+    },
+  });
+  commands.start_session = () => {
+    confirmation = 'второй';
+    throw failure('FOREIGN_DLL_CONFIRMATION', 'Состав изменился');
+  };
+  open();
+  await see(t.home.ready);
+  button(t.home.play).click();
+  await see('winmm.dll');
+  expect(text()).toContain(t.launch.foreignRisk);
+  expect(button(t.launch.run).disabled).toBe(true);
+  box(t.launch.foreignAccept)!.click();
+  box(t.launch.foreignRemember)!.click();
+  await vi.waitFor(() => expect(button(t.launch.run).disabled).toBe(false));
+  button(t.launch.run).click();
+  await see('Состав изменился');
+  expect(calls).toContainEqual([
+    'start_session',
+    { request: expect.objectContaining({ foreignDlls: 'первый', rememberForeignDlls: true }) },
+  ]);
+  await vi.waitFor(() => expect(box(t.launch.foreignAccept)!.checked).toBe(false));
+  expect(button(t.launch.run).disabled).toBe(true);
+});
+
+test('своя DLL: подсказка имени, согласие с риском, выбор одной из двух на одно имя', async () => {
+  const own = (id: string, title: string, profiles: string[]) => ({
+    id,
+    title,
+    target: 'dxgi.dll',
+    loadOrder: 'n,b',
+    files: [],
+    sizeBytes: 1,
+    sha256: null,
+    folder: '/data',
+    peX64: false,
+    profiles,
+    changes: null,
+    issue: null,
+  });
+  commands.list_own_proxies = () => [own('a', 'Первая', ['p1']), own('b', 'Вторая', [])];
+  commands.pick_own_proxy = () => ({
+    id: 'pick',
+    name: 'DXGI (1).dll',
+    folder: false,
+    files: 1,
+    sizeBytes: 1,
+    target: 'dxgi.dll',
+    peX64: false,
+  });
+  commands.save_own_proxy = () => 'c';
+  commands.set_own_proxy = () => null;
+  const info = commands.get_app_info({}) as { features: string[] };
+  commands.get_app_info = () => ({ ...info, features: [...info.features, 'ownProxy'] });
+  location.hash = '#/settings';
+  open();
+  await see('Вторая');
+
+  document
+    .querySelector<HTMLInputElement>(`[aria-label="${t.ownProxy.enable('Вторая', 'Основной')}"]`)!
+    .click();
+  await see(t.ownProxy.chooseTitle('dxgi.dll'));
+  expect(calls.some(([name]) => name === 'set_own_proxy')).toBe(false);
+  button(t.ownProxy.choose('Вторая')).click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      'set_own_proxy',
+      { input: { id: 'b', profileId: 'p1', enabled: true, replace: true } },
+    ]),
+  );
+
+  button(t.ownProxy.add).click();
+  await see(t.ownProxy.dialog.none);
+  button(t.ownProxy.dialog.pick).click();
+  // Неожиданный формат — предупреждение, а не запрет.
+  await see(t.ownProxy.notPe);
+  expect(button(t.ownProxy.dialog.save).disabled).toBe(true);
+  box(t.ownProxy.dialog.trust)!.click();
+  await vi.waitFor(() => expect(button(t.ownProxy.dialog.save).disabled).toBe(false));
+  button(t.ownProxy.dialog.save).click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      'save_own_proxy',
+      {
+        input: {
+          id: null,
+          title: 'DXGI (1)',
+          target: 'dxgi.dll',
+          loadOrder: 'n,b',
+          dll: 'pick',
+          add: [],
+          remove: [],
+          trusted: true,
+        },
+      },
     ]),
   );
 });
@@ -437,29 +557,59 @@ test('незавершённая сессия занимает Главную, �
   await see(t.home.blocked);
 });
 
-test('proxy-файлы в папке игры: честный текст, закрыть сессию можно только без папки', async () => {
-  const lost = (errorCode: string) =>
+test('восстановление честно называет файлы в папке игры и даёт выход из любого состояния', async () => {
+  const lost = (state: string, files: unknown[]) =>
     session('recovery_required', {
-      errorCode,
+      errorCode: 'PROXY_CHANGED',
       needsRecovery: true,
       proxyFiles: ['dxgi.dll'],
-      proxyRoot: '/игры/Game',
+      proxy: { folder: '/game/Game', state, files, digest: `seen-${state}` },
     });
-  commands.list_sessions = () => [lost('PROXY_CHANGED')];
-  commands.recover_session = () => {
-    commands.list_sessions = () => [lost('PROXY_FOLDER_MISSING')];
-    return { finished: [], issues: [] };
-  };
+  const changed = [{ path: 'dxgi.dll', state: 'changed' }];
+  commands.recover_session = () => ({ finished: [], issues: [] });
+  commands.list_sessions = () => [lost('found', changed)];
   open();
-  await see(t.recovery.proxyBody);
-  expect(text()).toContain('/игры/Game');
+  await see(t.recovery.states.found);
+  expect(text()).toContain('/game/Game');
+  expect(text()).toContain(t.recovery.files.changed);
+  // Прежний текст здесь был бы неправдой.
   expect(text()).not.toContain(t.recovery.body);
-  expect(button(t.recovery.dismiss).disabled).toBe(true);
+  expect(button(t.recovery.dismiss)).toBeUndefined();
+
+  for (const [state, files] of [
+    ['other', [{ path: 'dxgi.dll', state: 'unknown' }]],
+    ['unreadable', []],
+    ['journal_damaged', []],
+  ] as const) {
+    commands.list_sessions = () => [lost(state, [...files])];
+    button(t.recovery.retry).click();
+    await see(t.recovery.states[state]);
+    expect(button(t.recovery.leave)).toBeDefined();
+    expect(button(t.recovery.dismiss)).toBeUndefined();
+  }
+  commands.list_sessions = () => [lost('missing', [{ path: 'dxgi.dll', state: 'unknown' }])];
   button(t.recovery.retry).click();
-  await see(t.session.codes.PROXY_FOLDER_MISSING);
-  await vi.waitFor(() => expect(button(t.recovery.dismiss).disabled).toBe(false));
+  await see(t.recovery.states.missing);
+  expect(button(t.recovery.leave)).toBeUndefined();
   button(t.recovery.dismiss).click();
   await see(t.recovery.dismissMissing);
+  button(t.common.cancel).click();
+
+  commands.list_sessions = () => [lost('found', changed)];
+  button(t.recovery.retry).click();
+  await see(t.recovery.states.found);
+  commands.leave_session_files = () => {
+    commands.list_sessions = () => [];
+    return null;
+  };
+  button(t.recovery.leave).click();
+  await see(t.recovery.leaveBody('/game/Game'));
+  button(t.recovery.leaveAction).click();
+  await see(t.home.blocked);
+  expect(calls).toContainEqual([
+    'leave_session_files',
+    { id: lost('', []).id, digest: 'seen-found' },
+  ]);
 });
 
 test('ME3 ставится только по кнопке, ошибка хеша видна, отмена доходит до ядра', async () => {
@@ -1207,4 +1357,71 @@ test('во время проверочного запуска оценка, со
   location.hash = '#/mods/m1';
   await see(t.deps.lockedByCheck);
   expect(button(t.deps.add).disabled).toBe(true);
+});
+
+test('история профиля: текущий снимок закрыт, удаление старого показывает освободившиеся версии и размер', async () => {
+  const history = [
+    { id: 's-cur', createdAt: '2026-12-28T10:00:00Z', modCount: 1, current: true },
+    { id: 's-old', createdAt: '2026-12-27T10:00:00Z', modCount: 1, current: false },
+  ];
+  commands.list_profiles = () => ({
+    profiles: [{ ...profile, history }],
+    activeId: 'p1',
+  });
+  commands.plan_snapshot_removal = ({ snapshotId }) =>
+    snapshotId === 's-cur'
+      ? {
+          id: 'sp-cur',
+          removable: false,
+          blocker: issue('SNAPSHOT_IS_CURRENT', 'blocker'),
+          freedVersions: [],
+          freedBytes: 0,
+        }
+      : {
+          id: 'sp-old',
+          removable: true,
+          blocker: null,
+          freedVersions: [
+            { modId: 'm1', versionId: 'v0', name: 'Первый мод', label: '0.9', sizeBytes: 4096 },
+          ],
+          freedBytes: 4096,
+        };
+  commands.remove_snapshot = () => {
+    history.splice(1, 1);
+    return {
+      freedVersions: [
+        { modId: 'm1', versionId: 'v0', name: 'Первый мод', label: '0.9', sizeBytes: 4096 },
+      ],
+      freedBytes: 4096,
+      stuck: null,
+    };
+  };
+
+  location.hash = '#/profiles/p1';
+  open();
+  await see('Первый мод');
+  button(t.profiles.tabs.history).click();
+  await see(t.profiles.currentSnapshot);
+
+  const buttons = () => [...document.querySelectorAll<HTMLButtonElement>('.history button.danger')];
+  const confirmBtn = () =>
+    [...document.querySelectorAll<HTMLButtonElement>('dialog footer button')].at(-1)!;
+
+  // 1. Попытка удалить текущий снимок: объяснение и заблокированная кнопка.
+  buttons()[0].click();
+  await see(t.doctor.issues.SNAPSHOT_IS_CURRENT.title());
+  expect(confirmBtn().disabled).toBe(true);
+  button(t.common.cancel).click();
+  expect(calls.some(([c]) => c === 'remove_snapshot')).toBe(false);
+
+  // 2. Удаление старого снимка: до подтверждения видны версия, размер и сохранность файлов и сессий.
+  buttons()[1].click();
+  await see(t.profiles.removeSnapshotBody);
+  await see('0.9');
+  expect(text()).toContain(t.profiles.removeSnapshotKeepFiles);
+  expect(calls.some(([c]) => c === 'remove_snapshot')).toBe(false);
+  confirmBtn().click();
+  await see(t.profiles.snapshotFreedHint);
+  expect(calls).toContainEqual(['remove_snapshot', { planId: 'sp-old' }]);
+  expect(document.querySelector('.freed a')?.getAttribute('href')).toBe('#/mods/m1');
 });

@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 pub use preflight::{Action, Check, LaunchRequest, Preflight, SessionPlan};
 pub use process::{GameGuard, ProcessSource, SystemProcesses};
+pub use proxy::{FolderState, LeftFile, LeftState, ProxyReport};
 
 use crate::saves::{
     FsSyncChecker, GameProcessChecker, GameProcessState, SaveAccountCandidate, SaveLocation,
@@ -175,6 +176,7 @@ impl Launcher {
             game: None,
             backup_before: None,
             backup_after: None,
+            runtime_id: None,
         };
         // С этой записи профиль нельзя изменить: проверяется и запускается одно и то же.
         self.db.add_session(&record).await?;
@@ -238,7 +240,26 @@ impl Launcher {
                 "Сверьте файлы и подтвердите временное размещение ещё раз",
             ));
         }
+        if let Some(foreign) = &plan.foreign_dlls {
+            let shown = foreign.confirmation.to_string();
+            let agreed = request.foreign_dlls.as_ref() == Some(&shown);
+            if !agreed && !foreign.remembered {
+                return Err(Error::new(
+                    "FOREIGN_DLL_CONFIRMATION",
+                    "В папке игры посторонние DLL, и согласия на их нынешний состав нет",
+                    profile.id,
+                    "Сверьте список файлов и отметьте «Всё равно запустить» ещё раз",
+                ));
+            }
+            if agreed {
+                let run = self.db.safe_mode_by_copy(profile.id).await?;
+                let owner = run.and_then(|r| r.source_profile_id).unwrap_or(profile.id);
+                let keep = request.remember_foreign_dlls.then_some(shown.as_str());
+                self.db.accept_dlls(owner, keep).await?;
+            }
+        }
         record.snapshot_id = Some(self.snapshot(&profile).await?);
+        record.runtime_id = Some(profile.runtime_id);
         record.account_ref = account.as_ref().map(|a| a.account_ref.as_str().to_owned());
         record.status = Status::PlanReady;
         self.save(record, observe).await?;
@@ -331,6 +352,26 @@ impl Launcher {
     /// Закрывает сессию без копии сейва по явному решению пользователя, например когда prefix удалён
     /// и `recover` завершить её не может. Отказывает, если игра или ME3 ещё могут работать.
     pub async fn dismiss(&self, id: Uuid, observe: Observer<'_>) -> Result<SessionRecord> {
+        self.close(id, None, observe).await
+    }
+
+    /// Закрывает сессию, а временные файлы оставляет в папке игры. `digest` — из показанного
+    /// `proxy_report`: если с тех пор что-то изменилось, решение нужно принять заново.
+    pub async fn leave_files(
+        &self,
+        id: Uuid,
+        digest: &str,
+        observe: Observer<'_>,
+    ) -> Result<SessionRecord> {
+        self.close(id, Some(digest), observe).await
+    }
+
+    async fn close(
+        &self,
+        id: Uuid,
+        leave: Option<&str>,
+        observe: Observer<'_>,
+    ) -> Result<SessionRecord> {
         let installation_id = self.db.session(id).await?.installation_id;
         let lock = lock_session(&self.workspace, installation_id)?
             .ok_or_else(|| session_active(installation_id))?;
@@ -356,12 +397,25 @@ impl Launcher {
                 "Закройте Elden Ring и ME3 и повторите",
             ));
         }
-        // Папки с временными файлами больше нет, и человек решил закрыть сессию.
-        if let Err(e) = self.restore_proxy(&record).await
-            && e.code == proxy::FOLDER_MISSING
-        {
-            self.db.finish_proxy(id).await?;
+        if let Some(report) = proxy::inspect(&self.db, id, &game).await? {
+            if leave.is_some_and(|digest| digest != report.digest) {
+                return Err(Error::new(
+                    "PLAN_EXPIRED",
+                    "Папка игры изменилась",
+                    id,
+                    "Посмотрите новый список файлов и повторите",
+                ));
+            }
+            // Папки нет, убирать нечего. Это явное решение человека, а не вывод программы.
+            if leave.is_some() || report.state == proxy::FolderState::Missing {
+                self.db.finish_proxy(id).await?;
+            }
         }
+        let code = if leave.is_some() {
+            "FILES_LEFT"
+        } else {
+            "DISMISSED"
+        };
         let mut session = Session {
             launcher: self.clone(),
             record,
@@ -369,9 +423,7 @@ impl Launcher {
             child: None,
             _lock: lock,
         };
-        session
-            .end(Status::Failed, Some("DISMISSED"), observe)
-            .await?;
+        session.end(Status::Failed, Some(code), observe).await?;
         Ok(session.record)
     }
 
@@ -551,16 +603,12 @@ impl Launcher {
             .flatten()
             .any(is_alive)
         {
-            return Err(if record.game.is_some() {
-                Error::new(
-                    "LAUNCHER_STILL_RUNNING",
-                    "Игра закрыта, но ME3 или Proton ещё работает",
-                    record.id,
-                    "Закройте окна ME3 и Proton, затем повторите восстановление",
-                )
-            } else {
-                start_timeout_error(record.id)
-            });
+            return Err(Error::new(
+                "LAUNCHER_STILL_RUNNING",
+                "Игра закрыта, но ME3 или Proton ещё работает",
+                record.id,
+                "Дождитесь их завершения или закройте их окна, затем повторите восстановление",
+            ));
         }
         proxy::restore(&self.db, record.id, &game).await
     }
@@ -649,7 +697,7 @@ impl Session {
             }
             let gone = game_gone.get_or_insert_with(Instant::now).elapsed();
             if gone >= timing.settle {
-                // ME3 и Proton иногда завершаются позже игры. Раньше них файлы не убираем.
+                // ME3 и Proton могут дорабатывать после игры, а файлы убираются только после них.
                 if launcher_gone.is_none()
                     && gone < timing.start_timeout
                     && self

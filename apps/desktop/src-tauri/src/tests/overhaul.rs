@@ -76,7 +76,7 @@ fn confirm(mod_name: &str, profile_name: &str) -> ConfirmRequest {
 }
 
 /// Большой мод с профилем автора, как его ставит человек без правок.
-async fn duskfall(core: &Core, fixture: &Fixture, profile: &str) -> CreatedView {
+pub(super) async fn duskfall(core: &Core, fixture: &Fixture, profile: &str) -> CreatedView {
     let id = core.add_overhaul(zip(fixture, "duskfall.zip", DUSKFALL));
     core.inspect_overhaul(id, silent).await.unwrap();
     let review = core.review_overhaul(id, new_mod("1.0")).await.unwrap();

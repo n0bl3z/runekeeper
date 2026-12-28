@@ -91,9 +91,6 @@ pub fn is_link_or_reparse(m: &fs::Metadata) -> bool {
 }
 
 fn linked(m: &fs::Metadata) -> bool {
-    if is_link_or_reparse(m) {
-        return true;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -101,7 +98,7 @@ fn linked(m: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    is_link_or_reparse(m)
 }
 
 /// Настоящий каталог без симлинков и Windows junction/reparse point.

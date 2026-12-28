@@ -90,6 +90,8 @@ pub struct SessionRecord {
     pub game: Option<ProcessStamp>,
     pub backup_before: Option<Uuid>,
     pub backup_after: Option<Uuid>,
+    /// Среда из снимка. Хранится здесь, потому что снимок можно удалить.
+    pub runtime_id: Option<Uuid>,
 }
 
 impl Storage {
@@ -115,7 +117,7 @@ impl Storage {
         let done = sqlx::query(
             "UPDATE launch_sessions SET snapshot_id = ?, account_ref = ?, status = ?,
                 launched_at = ?, ended_at = ?, error_code = ?, exit_code = ?, launcher_json = ?,
-                game_json = ?, backup_before = ?, backup_after = ?
+                game_json = ?, backup_before = ?, backup_after = ?, runtime_id = ?
              WHERE id = ? AND status NOT IN ('completed', 'failed')",
         )
         .bind(item.snapshot_id)
@@ -129,6 +131,7 @@ impl Storage {
         .bind(item.game.as_ref().map(stamp_json))
         .bind(item.backup_before)
         .bind(item.backup_after)
+        .bind(item.runtime_id)
         .bind(item.id)
         .execute(&self.pool)
         .await
@@ -205,5 +208,6 @@ fn decode(row: &SqliteRow) -> Result<SessionRecord> {
         game: stamp(row, "game_json")?,
         backup_before: get(row, "backup_before")?,
         backup_after: get(row, "backup_after")?,
+        runtime_id: get(row, "runtime_id")?,
     })
 }

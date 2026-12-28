@@ -122,9 +122,11 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 
 ## C04 — временная установка proxy
 
-- Вход — `LaunchDialog.svelte` и `session/preflight.rs`. Поле `proxy` отсутствует по умолчанию, пустая строка запрашивает план, возвращённый хеш подтверждает его при запуске.
+- Вход — `LaunchDialog.svelte` и `session/preflight.rs`. `mod_proxies` включает рецепты модов, свои DLL берутся из профиля. План приходит в `plan.proxy`, его хеш в поле `proxy` подтверждает запуск. Чужие DLL приходят в `plan.foreign_dlls`, согласие — хеш в `foreign_dlls` и `remember_foreign_dlls`.
 - В `crates/er-launch/src/session/proxy.rs` описаны согласие и окружение. В `proxy/linux.rs` находятся проверка рецепта, публикация и восстановление. Журнал — `crates/er-storage/src/proxy.rs` и миграция 0009. Перед завершением любой сессии `Launcher::finish` проверяет журнал.
-- Прерывания — `proxy/linux/crash.rs`, проверки сессий — `tests/session/proxy.rs`, окно — `scenario_proxy` в gate.py. [Передача и сценарий](testing/C04.md).
+- Свои DLL — `crates/er-storage/src/own_proxy.rs` (миграция 0010, ревизии в `library/proxies`), команды `*_own_proxy` в `src-tauri/src/own_proxy.rs`, окна `OwnProxies.svelte` и `OwnProxyDialog.svelte`.
+- Настройки плагина — `proxy_settings` (миграция 0011), сохранение в `Cleanup::accept`, постановка в `plan` и `stage`. Отчёт о папке игры — `Launcher::proxy_report`, выход без уборки — `Launcher::leave_files`, экран — `Recovery.svelte`.
+- Прерывания — `proxy/linux/crash.rs`, проверки сессий — `tests/session/proxy.rs`, окно — `scenario_proxy` и `scenario_ownproxy` в gate.py. [Передача и сценарий](testing/C04.md).
 
 ## C02 — Wine
 
@@ -144,7 +146,7 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 ```rust
 let launcher = Launcher::new(workspace.clone(), db.clone());     // один на приложение
 let discovery = er_platform::refresh(&db, sources).await?;       // свежий перед проверкой и запуском
-let request = LaunchRequest { profile_id, account_ref, confirm_first_copy, proxy: None };
+let request = LaunchRequest { profile_id, account_ref, confirm_first_copy, ..Default::default() };
 let result = launcher.preflight(&discovery, &request).await?;    // checks и plan
 let session = launcher.start(&discovery, &request, &mut |s| emit(s)).await?;
 tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
@@ -232,6 +234,8 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 | `apply_version_change(profileId, planId)` | снимок, запись и проверка запуска; возвращает замечания новой сборки |
 | `verify_mod_version(versionId)` | `Integrity`: пропавшие, изменённые, посторонние файлы |
 | `repair_mod_version(versionId, sourceId, managed)` | `sourceId` — осмотренный архив (`pick_archive`) или источник мастера (`pick_overhaul`). Другой источник — `REPAIR_SOURCE_MISMATCH` |
+| `plan_snapshot_removal(profileId, snapshotId)` | `Profiles.svelte` → `RemoveSnapshotDialog.svelte` (функция `snapshotRemoval`). План содержит одноразовый `id`, `removable`, `blocker`, `freedVersions` и `freedBytes`. Признак `history[].current` не учитывает имя профиля. |
+| `remove_snapshot(planId)` | `er_providers::remove_snapshot` удерживает блокировки импорта и установки. `Storage::commit_snapshot_removal` повторно проверяет план в транзакции. Возвращаются версии и размер по индексу файлов, при задержке уборки настроек ещё и `stuck`. Файлы версий удаляет только `remove_version`. |
 | `plan_version_removal(versionId)` → `remove_mod_version(planId)` | ссылки, затем посторонние файлы; перед удалением папка сверяется ещё раз (`VERSION_FILES_CHANGED`). Ответ с замечанием `CLEANUP_STUCK` — версии уже нет, но папка не стёрлась |
 | `list_leftovers`, `remove_leftover(id)` | застрявшие папки (`stuck`, каждый показ повторяет уборку) и отложенные копии (`damaged`, `config`) |
 | `preview_report(profileId)` → `save_report(id)` | отчёт последней проверки; в файл попадает ровно показанный текст |
@@ -254,6 +258,7 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 | `diagnose_profile(request)` | `DiagnosticService::new(&launcher).diagnose(&discovery, &request)` возвращает `DiagnosticReport`: единый список проверок раздела 10 (`GAME_NOT_FOUND`, `RUNTIME_UNSUPPORTED`, `PREFIX_NOT_FOUND`, `ENGINE_MISSING`, `MISSING_DEPENDENCY`, `REGULATION_VERSION_MISMATCH`, `PROXY_COLLISION`, `SAVE_ISOLATION_UNVERIFIED`, `RECOVERY_REQUIRED`, `GAME_START_TIMEOUT`, `EXTERNAL_CHANGE` и остальные проверки `preflight`) с `code`, `severity`, `message`, `fix` и `actions`. `checks()` — только для локального UI. |
 | `export_diagnostic_report(reportId)` | `DiagnosticReport::export()` формирует JSON `{ schemaVersion: 1, os, arch, checks }` только из статических строк ядра и перечислений — без путей, аккаунтов, UUID, токенов, паролей и имён файлов. |
 
+- `0008_snapshot_removal.sql` сохраняет сессии и `account_ref` через `ON DELETE SET NULL`, а среду запуска — в `launch_sessions.runtime_id`: по ней и установке `Core::last_account` решает, подставлять ли аккаунт. Триггеры защищают незавершённые сессии и копии безопасного режима. `er-providers/src/import.rs` при восстановлении проверяет журнал `staging/snapshot-<профиль>_<снимок>` и ссылки на слот настроек. Проверки — `er-storage/tests/migration.rs`, `er-providers/tests/leftovers.rs`, `src-tauri/src/tests/versions.rs`, `gate.py versions`.
 - Миграция `0006_versions.sql` добавляет `profile_snapshots.game_version`, `profile_snapshots.regulation_hash` и служебную таблицу `base_transition` для атомарной смены версии той же основы внутри одной транзакции.
 - Код и тесты — `crates/er-storage/{migrations/0006_versions.sql,src/versions.rs,src/integrity.rs,tests/migration.rs,tests/integrity.rs}`, `crates/er-providers/{src/import.rs,src/managed/install.rs,tests/import.rs,tests/managed.rs}`, `crates/er-launch/src/session/{versions.rs,diagnostics.rs,preflight.rs}`, `crates/er-launch/tests/session.rs`.
 

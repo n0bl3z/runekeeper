@@ -58,6 +58,30 @@ const screens = [
   ['saves', '#/saves'],
   ['downloads', '#/downloads'],
   ['settings', '#/settings'],
+  [
+    'settings-own-proxies',
+    '#/settings',
+    (page) => page.getByRole('heading', { name: 'Свои proxy DLL' }).scrollIntoViewIfNeeded(),
+  ],
+  [
+    'dialog-own-proxy',
+    '#/settings',
+    async (page) => {
+      await click('Добавить DLL…')(page);
+      await click('Выбрать DLL…')(page);
+      await click('Добавить папку')(page);
+      await page.getByRole('checkbox', { name: /Я доверяю этой DLL/ }).click();
+    },
+  ],
+  [
+    'dialog-own-proxy-choose',
+    '#/settings',
+    (page) =>
+      page
+        .getByRole('switch', { name: /^Включить «Контраст»/ })
+        .first()
+        .click(),
+  ],
   ['mod-details', '#/mods/balance'],
   [
     'mod-damaged',
@@ -75,6 +99,30 @@ const screens = [
       await click('История', 'tab')(page);
       await page.getByRole('button', { name: 'Сравнить и откатить…' }).nth(1).click();
       await page.getByLabel('Что вернуть').waitFor();
+    },
+  ],
+  [
+    'dialog-remove-snapshot-current',
+    '#/profiles',
+    async (page) => {
+      await click('История', 'tab')(page);
+      await page
+        .getByRole('button', { name: /Удалить текущий снимок/ })
+        .first()
+        .click();
+      await page.getByText('Нельзя удалить снимок текущей сборки').waitFor();
+    },
+  ],
+  [
+    'dialog-remove-snapshot',
+    '#/profiles',
+    async (page) => {
+      await click('История', 'tab')(page);
+      await page
+        .getByRole('button', { name: /^Удалить снимок / })
+        .first()
+        .click();
+      await page.getByText('Большой ребаланс').waitFor();
     },
   ],
   ['dialog-remove-used', '#/mods/balance', click('Удалить версию 2.0.3…')],

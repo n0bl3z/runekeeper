@@ -1,10 +1,13 @@
-//! Имена в Game — один компонент. Все изменения относительно проверенного дескриптора.
+//! Пути в Game относительные, без ссылок внутри. Все изменения относительно проверенного дескриптора.
 //! O_TMPFILE исчезает при падении до linkat. linkat никогда не заменяет занятую цель.
-use er_core::{Error, FileRole, GameInstallation, ModFile, Result, Sha256};
-use er_storage::{Storage, ensure_space};
+use er_core::{Error, FileRole, GameInstallation, ModFile, Result, Sha256, normalized_key};
+use er_storage::{
+    OwnProxy, ProxySettings, Storage, Workspace, check_layout, ensure_space, inspect_own_proxy,
+    same_name,
+};
 use rustix::fs::{
     AtFlags, CWD, Mode, OFlags, RenameFlags, ResolveFlags, XattrFlags, fgetxattr, fsetxattr,
-    linkat, openat2, renameat_with, unlinkat,
+    linkat, mkdirat, openat2, renameat_with, unlinkat,
 };
 use serde::Deserialize;
 use std::{
@@ -16,13 +19,18 @@ use std::{
 };
 use uuid::Uuid;
 
-use super::{FOLDER_MISSING, Journal, Operation, Placement, ProxyPlan, invalid, read};
+use super::{
+    FolderState, Journal, LeftFile, LeftState, Operation, Placement, ProxyPlan, ProxyReport,
+    invalid, read,
+};
 
 #[cfg(test)]
 mod crash;
 const OWNER: &str = "user.runekeeper.session";
 const GRAPHICS: &[&str] = &["dxgi.dll", "d3d9.dll", "d3d11.dll", "d3d12.dll"];
 const CONFIG_LIMIT: u64 = 1024 * 1024;
+/// Больше — уже не настройки: решает человек.
+const SETTINGS_LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -64,15 +72,6 @@ fn changed(name: &str) -> Error {
     )
 }
 
-fn folder_missing() -> Error {
-    Error::new(
-        FOLDER_MISSING,
-        "Папка игры с временными файлами не найдена",
-        "Game",
-        "Подключите диск с игрой и повторите восстановление. Если игра удалена, закройте сессию",
-    )
-}
-
 fn open(path: &Path, flags: OFlags) -> Result<File> {
     openat2(
         CWD,
@@ -104,13 +103,28 @@ fn root(game: &GameInstallation) -> Result<(File, (u64, u64))> {
     Ok((dir, (meta.dev(), meta.ino())))
 }
 
+const INSIDE: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_XDEV);
+
+fn open_dir(dir: &File, path: &str) -> rustix::io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    openat2(dir, path, flags, Mode::empty(), INSIDE).map(File::from)
+}
+
+/// Папка файла и его имя в ней: изменения всегда идут через один компонент пути.
+fn parent<'a>(dir: &File, path: &'a str) -> rustix::io::Result<(File, &'a str)> {
+    let (folder, name) = path.rsplit_once('/').unwrap_or((".", path));
+    Ok((open_dir(dir, folder)?, name))
+}
+
 fn lookup(dir: &File, name: &str) -> Result<Option<File>> {
     match openat2(
         dir,
         name,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        INSIDE,
     ) {
         Ok(fd) => {
             let file = File::from(fd);
@@ -133,25 +147,65 @@ fn checked(dir: &File, file: &Placement) -> Result<File> {
     Ok(input)
 }
 
-fn check_destinations(dir: &File, files: &[Placement]) -> Result<()> {
-    let mut names = BTreeSet::new();
+fn occupied(name: &str) -> Error {
+    Error::new(
+        "PROXY_OCCUPIED",
+        "В папке игры уже есть чужой файл с таким именем",
+        name,
+        "Runekeeper его не заменит. Уберите этот файл сами или выключите DLL, которой нужно это место",
+    )
+}
+
+/// Имена на диске, которые Windows считает тем же именем.
+fn same_entries(dir: &File, name: &str) -> Result<Vec<String>> {
+    let key = name.to_lowercase();
+    let mut found = Vec::new();
     for entry in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(io_error)? {
-        names.insert(
-            entry
-                .map_err(io_error)?
-                .file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase(),
-        );
+        let other = entry.map_err(io_error)?.file_name();
+        let other = other.to_string_lossy();
+        if other.to_lowercase() == key {
+            found.push(other.into_owned());
+        }
     }
+    Ok(found)
+}
+
+/// Все места свободны. Возвращает папки, которых не хватает, родители раньше вложенных.
+fn check_destinations(dir: &File, files: &[Placement]) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    let mut checked_dirs = BTreeSet::new();
     for file in files {
         if file.keep_existing {
             checked(dir, file)?;
-        } else if names.contains(&file.name.to_ascii_lowercase()) {
-            return Err(changed(&file.name));
+            continue;
+        }
+        for (end, _) in file.name.match_indices('/') {
+            let folder = &file.name[..end];
+            if !checked_dirs.insert(folder) {
+                continue;
+            }
+            let (up, name) = folder.rsplit_once('/').unwrap_or((".", folder));
+            if missing.iter().any(|m| m == up) {
+                missing.push(folder.to_owned());
+                continue;
+            }
+            let up = open_dir(dir, up).map_err(|_| occupied(folder))?;
+            match &same_entries(&up, name)?[..] {
+                [] => missing.push(folder.to_owned()),
+                [same] if same == name && open_dir(&up, name).is_ok() => {}
+                _ => return Err(occupied(folder)),
+            }
+        }
+        let (up, name) = file.name.rsplit_once('/').unwrap_or((".", &file.name));
+        if missing.iter().any(|m| m == up) {
+            continue;
+        }
+        let up = open_dir(dir, up).map_err(|_| occupied(&file.name))?;
+        if !same_entries(&up, name)?.is_empty() {
+            return Err(occupied(&file.name));
         }
     }
-    Ok(())
+    Ok(missing)
 }
 
 type Environment = BTreeMap<String, String>;
@@ -188,13 +242,15 @@ fn add_env(env: &mut Environment, recipe: &Recipe) -> Result<()> {
 
 pub(super) fn plan(
     game: &GameInstallation,
-    versions: Vec<(PathBuf, Vec<ModFile>)>,
+    versions: Vec<(Uuid, PathBuf, Vec<ModFile>)>,
+    workspace: &Workspace,
+    own: &[OwnProxy],
+    settings: &[ProxySettings],
 ) -> Result<(Vec<Placement>, Environment)> {
     let (dir, _) = root(game)?;
     let mut result = Vec::new();
     let mut env = Environment::new();
-    let mut names = BTreeSet::new();
-    for (base, files) in versions {
+    for (owner, base, files) in versions {
         let recipe = files
             .iter()
             .find(|f| f.managed_path == "natives/runekeeper-proxy.json" && f.size <= 65536)
@@ -224,7 +280,7 @@ pub(super) fn plan(
         }
         add_env(&mut env, &recipe)?;
         for (name, sha256) in recipe.files {
-            if !valid_name(&name) || !names.insert(name.to_ascii_lowercase()) {
+            if !valid_name(&name) {
                 return Err(invalid(name));
             }
             let path = format!("natives/{name}");
@@ -247,14 +303,57 @@ pub(super) fn plan(
                 sha256,
                 size: f.size,
                 keep_existing,
+                owner,
+                base: None,
             });
+        }
+    }
+    for item in own {
+        let (changes, _) = inspect_own_proxy(workspace, item)?;
+        if changes != Default::default() {
+            return Err(Error::new(
+                "PROXY_STORAGE_CHANGED",
+                "Файлы своей DLL в хранилище изменились",
+                &item.title,
+                "Откройте Настройки, раздел «Свои proxy DLL»: примите новую версию или верните прежнюю",
+            ));
+        }
+        for file in &item.files {
+            result.push(Placement {
+                source: item.files_dir(workspace).join(&file.path),
+                name: file.path.clone(),
+                sha256: file.sha256,
+                size: file.size,
+                keep_existing: false,
+                owner: item.id,
+                base: None,
+            });
+        }
+        if let Some(order) = &item.load_order {
+            let key = "WINEDLLOVERRIDES";
+            let target = item.target.to_lowercase();
+            let rule = format!("{}={order}", target.trim_end_matches(".dll"));
+            let merged = super::merge(key, env.get(key).map(String::as_str), &rule)?;
+            env.insert(key.into(), merged);
         }
     }
     if result.is_empty() {
         return Err(invalid("proxy"));
     }
+    check_layout(result.iter().map(|f| f.name.as_str())).map_err(|e| same_name(e.detail))?;
+    // Настройки с прошлой игры действуют, пока сам файл мода не обновился.
+    for file in result.iter_mut().filter(|f| !f.keep_existing) {
+        let saved = |s: &&ProxySettings| {
+            s.owner == file.owner && s.name == file.name && s.base == file.sha256
+        };
+        if let Some(saved) = settings.iter().find(saved) {
+            file.base = Some(file.sha256);
+            file.sha256 = saved.sha256;
+            file.size = saved.size;
+        }
+    }
     // Сначала настройки, при восстановлении первыми убираются DLL.
-    result.sort_by_key(|f| f.name.ends_with(".dll"));
+    result.sort_by_key(|f| f.name.to_lowercase().ends_with(".dll"));
     check_destinations(&dir, &result)?;
     ensure_space(
         &game.game_root,
@@ -288,28 +387,33 @@ fn unnamed(dir: &File) -> Result<File> {
     .map_err(io_error)
 }
 
-fn publish(dir: &File, tmp: &File, name: &str) -> Result<()> {
+fn publish(dir: &File, tmp: &File, path: &str) -> Result<()> {
+    let (up, name) = parent(dir, path).map_err(|_| changed(path))?;
     linkat(
         CWD,
         format!("/proc/self/fd/{}", tmp.as_raw_fd()),
-        dir,
+        &up,
         name,
         AtFlags::SYMLINK_FOLLOW,
     )
     .map_err(|e| {
         if e == rustix::io::Errno::EXIST {
-            changed(name)
+            occupied(path)
         } else {
             io_error(e)
         }
     })?;
     #[cfg(test)]
     crash::checkpoint();
-    dir.sync_all().map_err(io_error)
+    up.sync_all().map_err(io_error)
 }
 
-fn stage(dir: &File, file: &Placement, id: Uuid) -> Result<File> {
-    let mut source = open(&file.source, OFlags::RDONLY)?;
+/// `saved` — настройки с прошлой игры вместо файла мода.
+fn stage(dir: &File, file: &Placement, id: Uuid, saved: Option<&[u8]>) -> Result<File> {
+    let mut source: Box<dyn Read> = match saved {
+        Some(bytes) => Box::new(bytes),
+        None => Box::new(open(&file.source, OFlags::RDONLY)?),
+    };
     let mut tmp = unnamed(dir)?;
     fsetxattr(&tmp, OWNER, id.as_bytes(), XattrFlags::CREATE).map_err(io_error)?;
     if io::copy(
@@ -329,20 +433,22 @@ fn stage(dir: &File, file: &Placement, id: Uuid) -> Result<File> {
     Ok(tmp)
 }
 
-fn owned(dir: &File, name: &str, id: Uuid, inode: u64, hash: Sha256) -> Result<bool> {
-    let Some(input) = lookup(dir, name)? else {
-        return Ok(false);
-    };
+fn tagged(file: &File, id: Uuid) -> bool {
     let mut tag = [0; 16];
-    let meta = input.metadata().map_err(io_error)?;
-    if meta.ino() != inode
-        || fgetxattr(&input, OWNER, &mut tag[..]) != Ok(16)
-        || tag != *id.as_bytes()
-        || Sha256::read(&input).map_err(io_error)? != hash
-    {
-        return Err(changed(name));
-    }
-    Ok(true)
+    fgetxattr(file, OWNER, &mut tag[..]) == Ok(16) && tag == *id.as_bytes()
+}
+
+/// Файл поставили мы, и он не изменился. Число жёстких ссылок не важно: снимаем только своё имя.
+fn ours(j: &Journal, index: usize, file: &File, id: Uuid) -> Result<bool> {
+    Ok(
+        Some(file.metadata().map_err(io_error)?.ino()) == j.inodes[index]
+            && (j.absorbed.contains(&index) || tagged(file, id))
+            && {
+                let mut file = file;
+                file.rewind().map_err(io_error)?;
+                Sha256::read(file).map_err(io_error)? == j.files[index].sha256
+            },
+    )
 }
 
 pub(in crate::session) async fn deploy(
@@ -355,14 +461,41 @@ pub(in crate::session) async fn deploy(
     if plan.root != game.game_root {
         return Err(invalid("Game"));
     }
-    check_destinations(&dir, &plan.files)?;
+    let missing = check_destinations(&dir, &plan.files)?;
+    let profile = db.session(id).await?.profile_id;
+    // Для восстановления исходники не нужны.
+    let files = plan.files.iter().cloned().map(|file| Placement {
+        source: PathBuf::new(),
+        ..file
+    });
     let mut j = Journal {
         root: plan.root.clone(),
         identity,
-        files: plan.files.clone(),
+        files: files.collect(),
+        dirs: vec![],
+        removed: BTreeSet::new(),
+        absorbed: BTreeSet::new(),
         inodes: vec![None; plan.files.len()],
         operation: Operation::Stage(0),
     };
+    for folder in missing {
+        let (up, name) = parent(&dir, &folder).map_err(|_| changed(&folder))?;
+        j.dirs.push(folder.clone());
+        j.save(db, id, Operation::Mkdir).await?;
+        if let Err(e) = mkdirat(&up, name, Mode::from_raw_mode(0o755)) {
+            // Папка не наша: убираем её из плана восстановления.
+            j.dirs.pop();
+            j.save(db, id, Operation::Mkdir).await?;
+            return Err(if e == rustix::io::Errno::EXIST {
+                changed(&folder)
+            } else {
+                io_error(e)
+            });
+        }
+        #[cfg(test)]
+        crash::checkpoint();
+        up.sync_all().map_err(io_error)?;
+    }
     for (index, file) in plan.files.iter().enumerate() {
         if file.keep_existing {
             j.save(db, id, Operation::Backup(index)).await?;
@@ -380,21 +513,29 @@ pub(in crate::session) async fn deploy(
             continue;
         }
         j.save(db, id, Operation::Stage(index)).await?;
-        let tmp = stage(&dir, file, id)?;
+        let saved = match file.base {
+            Some(_) => {
+                let found = db.proxy_settings_contents(profile, file.owner, &file.name);
+                Some(found.await?.ok_or_else(|| changed(&file.name))?)
+            }
+            None => None,
+        };
+        let tmp = stage(&dir, file, id, saved.as_deref())?;
         #[cfg(test)]
         crash::checkpoint();
         let inode = tmp.metadata().map_err(io_error)?.ino();
         j.inodes[index] = Some(inode);
         j.save(db, id, Operation::Publish(index)).await?;
         if let Err(e) = publish(&dir, &tmp, &file.name) {
-            // Место заняли раньше нас: файл там чужой, восстановлению нечего с ним делать.
-            if e.code == "PROXY_CHANGED" {
+            // Имя заняли в последний момент. Там чужой файл, а не наш изменённый.
+            if e.code == "PROXY_OCCUPIED" {
                 j.inodes[index] = None;
                 j.save(db, id, Operation::Stage(index)).await?;
             }
             return Err(e);
         }
-        if !owned(&dir, &file.name, id, inode, file.sha256)? {
+        let placed = lookup(&dir, &file.name)?.ok_or_else(|| changed(&file.name))?;
+        if !ours(&j, index, &placed, id)? {
             return Err(changed(&file.name));
         }
     }
@@ -409,44 +550,239 @@ pub(in crate::session) async fn verify(
 ) -> Result<()> {
     let j = read(db, id).await?.ok_or_else(|| invalid("journal"))?;
     let (dir, identity) = root(game)?;
-    if identity != j.identity
-        || game.game_root != j.root
-        || j.files.len() != j.inodes.len()
-        || !matches!(j.operation, Operation::Verified)
-    {
+    if identity != j.identity || game.game_root != j.root {
+        return Err(folder_changed(&game.game_root));
+    }
+    if j.files.len() != j.inodes.len() || !matches!(j.operation, Operation::Verified) {
         return Err(changed("Game"));
     }
-    for (file, inode) in j.files.iter().zip(j.inodes) {
-        if !valid_name(&file.name) {
+    for (index, file) in j.files.iter().enumerate() {
+        if normalized_key(&file.name).is_err() {
             return Err(invalid(&file.name));
         }
         if file.keep_existing {
             checked(&dir, file)?;
-        } else if !owned(
-            &dir,
-            &file.name,
-            id,
-            inode.ok_or_else(|| changed(&file.name))?,
-            file.sha256,
-        )? {
+            continue;
+        }
+        let placed = lookup(&dir, &file.name)?.ok_or_else(|| changed(&file.name))?;
+        if !ours(&j, index, &placed, id)? {
             return Err(changed(&file.name));
         }
     }
     Ok(())
 }
 
-/// Для уборки не нужен `eldenring.exe`: игру могли удалить, а наши файлы остаться.
-fn restore_root(path: &Path) -> Result<(File, u64)> {
-    use rustix::io::Errno;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let dir = openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
-        .map(File::from)
-        .map_err(|e| match e {
-            Errno::NOENT | Errno::NOTDIR => folder_missing(),
-            e => io_error(e),
-        })?;
-    let inode = dir.metadata().map_err(io_error)?.ino();
-    Ok((dir, inode))
+fn folder_changed(path: &Path) -> Error {
+    Error::new(
+        "PROXY_FOLDER_CHANGED",
+        "На месте папки игры другая папка",
+        path.display(),
+        "Верните папку, в которую Runekeeper положил файлы, или подключите её диск. Если её больше нет, оставьте файлы и закройте сессию",
+    )
+}
+
+/// Папка из журнала. Номер раздела меняется между загрузками, а путь — при переносе библиотеки,
+/// поэтому узнаём её по inode, а файлы — по метке сессии.
+fn folder(j: &Journal, game: &GameInstallation) -> Result<(File, PathBuf)> {
+    let mut failure = None;
+    for path in [&game.game_root, &j.root] {
+        if !path.is_absolute() {
+            continue;
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        match openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS) {
+            Ok(dir) => {
+                let dir = File::from(dir);
+                let meta = dir.metadata().map_err(io_error)?;
+                if meta.ino() == j.identity.1
+                    && (meta.dev() == j.identity.0 || !lost_files(&dir, j)?)
+                {
+                    return Ok((dir, path.clone()));
+                }
+                failure.get_or_insert_with(|| folder_changed(path));
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => {
+                failure.get_or_insert_with(|| io_error(e));
+            }
+        }
+    }
+    Err(failure.unwrap_or_else(|| {
+        Error::new(
+            "PROXY_GAME_MISSING",
+            "Папки игры нет на месте",
+            game.game_root.display(),
+            "Если диск отключён, подключите его и повторите. Если игра удалена, закройте сессию без копии",
+        )
+    }))
+}
+
+/// На другом разделе не нашлось ни одного нашего файла: inode мог совпасть случайно.
+fn lost_files(dir: &File, j: &Journal) -> Result<bool> {
+    let mut expected = false;
+    for (index, file) in j.files.iter().enumerate() {
+        if j.inodes.get(index).copied().flatten().is_none() || j.removed.contains(&index) {
+            continue;
+        }
+        expected = true;
+        if !matches!(lookup(dir, &file.name), Ok(None)) {
+            return Ok(false);
+        }
+    }
+    Ok(expected)
+}
+
+/// Временное имя на время уборки: сам компонент и путь от папки игры.
+fn quarantine(name: &str, index: usize, id: Uuid) -> (String, String) {
+    let mark = format!(".runekeeper-{id}-{}", index + 1);
+    let path = match name.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{mark}"),
+        None => mark.clone(),
+    };
+    (mark, path)
+}
+
+struct Cleanup<'a> {
+    db: &'a Storage,
+    id: Uuid,
+    profile: Uuid,
+    dir: File,
+    j: Journal,
+}
+
+impl Cleanup<'_> {
+    async fn save(&mut self, op: Operation) -> Result<()> {
+        self.j.save(self.db, self.id, op).await
+    }
+
+    /// Наш файл или настройки, которые изменил плагин: их содержимое сначала сохраняется.
+    /// Изменённая DLL и всё, что похоже на программу, остаётся человеку.
+    async fn accept(&mut self, index: usize, mut file: File) -> Result<()> {
+        if ours(&self.j, index, &file, self.id)? {
+            return Ok(());
+        }
+        let item = self.j.files[index].clone();
+        if item.owner.is_nil() || item.name.to_lowercase().ends_with(".dll") {
+            return Err(changed(&item.name));
+        }
+        let inode = file.metadata().map_err(io_error)?.ino();
+        let mut bytes = Vec::new();
+        file.rewind().map_err(io_error)?;
+        (&mut file)
+            .take(SETTINGS_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() as u64 > SETTINGS_LIMIT || bytes.starts_with(b"MZ") {
+            return Err(changed(&item.name));
+        }
+        let base = item.base.unwrap_or(item.sha256);
+        let hash = Sha256::of(&bytes);
+        if hash != item.sha256 {
+            self.db
+                .save_proxy_settings(self.profile, item.owner, &item.name, base, &bytes)
+                .await?;
+            #[cfg(test)]
+            crash::checkpoint();
+        }
+        // В журнал это попадёт вместе с намерением переименовать или удалить.
+        let file = &mut self.j.files[index];
+        file.sha256 = hash;
+        file.base = Some(base);
+        self.j.inodes[index] = Some(inode);
+        self.j.absorbed.insert(index);
+        Ok(())
+    }
+
+    async fn unlink(&mut self, index: usize) -> Result<()> {
+        let (mark, temp) = quarantine(&self.j.files[index].name, index, self.id);
+        let Some(file) = lookup(&self.dir, &temp)? else {
+            return Ok(());
+        };
+        self.accept(index, file).await?;
+        self.save(Operation::Remove).await?;
+        let file = lookup(&self.dir, &temp)?.ok_or_else(|| changed(&temp))?;
+        if !ours(&self.j, index, &file, self.id)? {
+            return Err(changed(&temp));
+        }
+        let (up, _) = parent(&self.dir, &temp).map_err(|_| changed(&temp))?;
+        unlinkat(&up, &mark, AtFlags::empty()).map_err(io_error)?;
+        #[cfg(test)]
+        crash::checkpoint();
+        up.sync_all().map_err(io_error)
+    }
+
+    async fn clear(&mut self, index: usize) -> Result<()> {
+        let item = self.j.files[index].clone();
+        if normalized_key(&item.name).is_err() {
+            return Err(invalid(&item.name));
+        }
+        if self.j.inodes[index].is_none() {
+            return if item.keep_existing {
+                self.return_kept(&item).await
+            } else {
+                Ok(())
+            };
+        }
+        // Прошлая уборка могла прерваться между переименованием и удалением.
+        self.unlink(index).await?;
+        if let Some(file) = lookup(&self.dir, &item.name)? {
+            self.accept(index, file).await?;
+            self.save(Operation::Quarantine).await?;
+            let (mark, _) = quarantine(&item.name, index, self.id);
+            let (up, name) = parent(&self.dir, &item.name).map_err(|_| changed(&item.name))?;
+            renameat_with(&up, name, &up, &mark, RenameFlags::NOREPLACE).map_err(io_error)?;
+            #[cfg(test)]
+            crash::checkpoint();
+            up.sync_all().map_err(io_error)?;
+            self.unlink(index).await?;
+        }
+        if lookup(&self.dir, &item.name)?.is_some() {
+            return Err(changed(&item.name));
+        }
+        Ok(())
+    }
+
+    async fn return_kept(&mut self, item: &Placement) -> Result<()> {
+        if lookup(&self.dir, &item.name)?.is_some() {
+            return checked(&self.dir, item).map(drop);
+        }
+        let Some(bytes) = self.db.proxy_config(self.id, &item.name).await? else {
+            return Ok(());
+        };
+        // Изменённый конфиг убрали вручную, место свободно: возвращаем оригинал.
+        if Sha256::of(&bytes) != item.sha256 {
+            return Err(changed(&item.name));
+        }
+        self.save(Operation::Return).await?;
+        let mut tmp = unnamed(&self.dir)?;
+        tmp.write_all(&bytes).map_err(io_error)?;
+        tmp.sync_all().map_err(io_error)?;
+        publish(&self.dir, &tmp, &item.name)?;
+        checked(&self.dir, item).map(drop)
+    }
+
+    /// Удаляется только пустая папка. С чужими файлами или подменённая остаётся как есть.
+    async fn remove_dirs(&mut self) -> Result<()> {
+        use rustix::io::Errno;
+        while let Some(folder) = self.j.dirs.last().cloned() {
+            if normalized_key(&folder).is_err() {
+                return Err(invalid(&folder));
+            }
+            if let Ok((up, name)) = parent(&self.dir, &folder) {
+                self.save(Operation::Rmdir).await?;
+                match unlinkat(&up, name, AtFlags::REMOVEDIR) {
+                    Ok(()) | Err(Errno::NOENT | Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR) => {
+                    }
+                    Err(e) => return Err(io_error(e)),
+                }
+                #[cfg(test)]
+                crash::checkpoint();
+                up.sync_all().map_err(io_error)?;
+            }
+            self.j.dirs.pop();
+        }
+        Ok(())
+    }
 }
 
 pub(in crate::session) async fn restore(
@@ -458,95 +794,127 @@ pub(in crate::session) async fn restore(
         return Ok(());
     };
     if j.files.len() != j.inodes.len() {
-        return Err(invalid("journal"));
+        return Err(super::damaged("files / inodes"));
     }
-    let (dir, inode) = restore_root(&game.game_root)?;
-    // Путь меняется при переносе библиотеки, st_dev — при каждом подключении раздела (btrfs).
-    // Удаляем всё равно только файлы с меткой этой сессии, их inode и SHA-256.
-    let same = inode == j.identity.1;
-    let mut failed: Option<Error> = None;
-    for index in (0..j.files.len()).rev() {
-        match restore_file(db, id, &dir, &mut j, index, same).await {
+    let (dir, _) = folder(&j, game)?;
+    disown_unpublished(&dir, &mut j, id);
+    let mut work = Cleanup {
+        db,
+        id,
+        profile: db.session(id).await?.profile_id,
+        dir,
+        j,
+    };
+    // Конфликт одного файла не оставляет в папке остальные.
+    let mut failed: Vec<Error> = Vec::new();
+    for index in (0..work.j.files.len()).rev() {
+        if work.j.removed.contains(&index) {
+            continue;
+        }
+        match work.clear(index).await {
             Ok(()) => {
-                j.files.remove(index);
-                j.inodes.remove(index);
+                work.j.removed.insert(index);
             }
-            // Спорный файл не мешает убрать остальные. Конфликт важнее пропажи папки.
-            Err(e) => {
-                if failed.as_ref().is_none_or(|f| f.code == FOLDER_MISSING) {
-                    failed = Some(e);
-                }
-            }
+            Err(e) => failed.push(e),
         }
     }
-    if let Some(e) = failed {
-        j.save(db, id, Operation::Remove).await?;
-        return Err(e);
+    if let Some(first) = failed.first().cloned() {
+        work.save(Operation::Conflict).await?;
+        let names: Vec<_> = failed.into_iter().map(|e| e.detail).collect();
+        return Err(Error {
+            detail: names.join(", "),
+            ..first
+        });
     }
+    work.remove_dirs().await?;
     #[cfg(test)]
     crash::checkpoint();
     db.finish_proxy(id).await
 }
 
-/// `same` — это та же папка Game. В другой пропажа файла ничего не доказывает.
-async fn restore_file(
+/// Обрыв между намерением и публикацией. Файл без нашей метки на этом месте — чужой.
+fn disown_unpublished(dir: &File, j: &mut Journal, id: Uuid) {
+    if let Operation::Publish(index) = j.operation
+        && let Some(file) = j.files.get(index)
+        && !matches!(lookup(dir, &file.name), Ok(Some(found)) if tagged(&found, id))
+    {
+        j.inodes[index] = None;
+    }
+}
+
+pub(in crate::session) async fn inspect(
     db: &Storage,
     id: Uuid,
-    dir: &File,
-    j: &mut Journal,
-    index: usize,
-    same: bool,
-) -> Result<()> {
-    let file = j.files[index].clone();
-    if !valid_name(&file.name) {
-        return Err(invalid(&file.name));
-    }
-    if let Some(inode) = j.inodes[index] {
-        // Имя не зависит от места в списке: он сокращается, пока спорные файлы ждут решения.
-        let temp = format!(".runekeeper-{id}-{inode}");
-        let mut found = false;
-        if owned(dir, &file.name, id, inode, file.sha256)? {
-            found = true;
-            j.save(db, id, Operation::Quarantine).await?;
-            renameat_with(dir, &file.name, dir, &temp, RenameFlags::NOREPLACE).map_err(io_error)?;
-            #[cfg(test)]
-            crash::checkpoint();
-            dir.sync_all().map_err(io_error)?;
-        }
-        // После падения между rename и unlink продолжаем с временного имени.
-        if owned(dir, &temp, id, inode, file.sha256)? {
-            found = true;
-            j.save(db, id, Operation::Remove).await?;
-            if owned(dir, &temp, id, inode, file.sha256)? {
-                unlinkat(dir, &temp, AtFlags::empty()).map_err(io_error)?;
-                #[cfg(test)]
-                crash::checkpoint();
+    game: &GameInstallation,
+) -> Result<Option<ProxyReport>> {
+    let Some(raw) = db.proxy_journal(id).await? else {
+        return Ok(None);
+    };
+    let mut report = ProxyReport {
+        folder: game.game_root.clone(),
+        state: FolderState::JournalDamaged,
+        files: vec![],
+        digest: String::new(),
+    };
+    let journal = read(db, id).await.ok().flatten();
+    if let Some(mut j) = journal.filter(|j| j.files.len() == j.inodes.len()) {
+        let found = folder(&j, game);
+        report.state = match &found {
+            Ok(_) => FolderState::Found,
+            Err(e) if e.code == "PROXY_GAME_MISSING" => FolderState::Missing,
+            Err(e) if e.code == "PROXY_FOLDER_CHANGED" => FolderState::Other,
+            Err(_) => FolderState::Unreadable,
+        };
+        if let Ok((dir, path)) = found {
+            report.folder = path;
+            disown_unpublished(&dir, &mut j, id);
+            for index in 0..j.files.len() {
+                if !j.removed.contains(&index) {
+                    report.files.extend(left(&dir, &j, index, id));
+                }
+            }
+        } else {
+            for (index, file) in j.files.iter().enumerate() {
+                if !j.removed.contains(&index) && j.inodes[index].is_some() {
+                    report.files.push(LeftFile {
+                        path: file.name.clone(),
+                        state: LeftState::Unknown,
+                    });
+                }
             }
         }
-        dir.sync_all().map_err(io_error)?;
-        if lookup(dir, &file.name)?.is_some() || lookup(dir, &temp)?.is_some() {
-            return Err(changed(&file.name));
-        }
-        if !found && !same {
-            return Err(folder_missing());
-        }
-    } else if file.keep_existing {
-        if lookup(dir, &file.name)?.is_some() {
-            checked(dir, &file)?;
-        } else if !same {
-            return Err(folder_missing());
-        } else if let Some(bytes) = db.proxy_config(id, &file.name).await? {
-            // Изменённый конфиг убрали вручную, место свободно: возвращаем оригинал.
-            if Sha256::of(&bytes) != file.sha256 {
-                return Err(changed(&file.name));
-            }
-            j.save(db, id, Operation::Return).await?;
-            let mut tmp = unnamed(dir)?;
-            tmp.write_all(&bytes).map_err(io_error)?;
-            tmp.sync_all().map_err(io_error)?;
-            publish(dir, &tmp, &file.name)?;
-            checked(dir, &file)?;
-        }
     }
-    Ok(())
+    let seen = serde_json::to_vec(&(&report, raw)).map_err(invalid)?;
+    report.digest = Sha256::of(&seen).to_string();
+    Ok(Some(report))
+}
+
+fn left(dir: &File, j: &Journal, index: usize, id: Uuid) -> Vec<LeftFile> {
+    let item = &j.files[index];
+    if item.keep_existing {
+        let state = LeftState::KeptChanged;
+        let path = item.name.clone();
+        let intact = checked(dir, item).is_ok();
+        return (!intact)
+            .then_some(LeftFile { path, state })
+            .into_iter()
+            .collect();
+    }
+    if j.inodes[index].is_none() {
+        return vec![];
+    }
+    let (_, temp) = quarantine(&item.name, index, id);
+    [item.name.clone(), temp]
+        .into_iter()
+        .filter_map(|path| {
+            let state = match lookup(dir, &path) {
+                Ok(None) => return None,
+                Ok(Some(file)) if matches!(ours(j, index, &file, id), Ok(true)) => {
+                    LeftState::Placed
+                }
+                _ => LeftState::Changed,
+            };
+            Some(LeftFile { path, state })
+        })
+        .collect()
 }

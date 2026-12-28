@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::{
     core::{Core, InstallRequest, NewProfile, ProfilePatch},
     overhaul::*,
+    own_proxy::*,
     play::Emit,
     recipes::RecipePreview,
     safe_mode::*,
@@ -97,6 +98,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         repair_mod_version,
         plan_version_removal,
         remove_mod_version,
+        plan_snapshot_removal,
+        remove_snapshot,
         list_leftovers,
         remove_leftover,
         preview_report,
@@ -115,6 +118,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         list_sessions,
         recover_session,
         dismiss_session,
+        leave_session_files,
+        reset_proxy_settings,
         get_session_log,
         list_accounts,
         list_backups,
@@ -148,6 +153,12 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         rate_safe_mode,
         set_safe_mode_group,
         finish_safe_mode,
+        list_own_proxies,
+        pick_own_proxy,
+        save_own_proxy,
+        resolve_own_proxy,
+        remove_own_proxy,
+        set_own_proxy,
     ]
 }
 
@@ -186,9 +197,13 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
             "engine",
             "logs",
             "rollback",
+            "snapshotRemoval",
             "report",
             "folderImport",
             "safeMode",
+            // На Windows размещения в папке игры пока нет.
+            #[cfg(target_os = "linux")]
+            "ownProxy",
         ],
         recovered,
         notices,
@@ -441,6 +456,23 @@ async fn remove_mod_version<R: Runtime>(
 }
 
 #[tauri::command]
+async fn plan_snapshot_removal(
+    app: State<'_, App>,
+    profile_id: Uuid,
+    snapshot_id: Uuid,
+) -> Result<SnapshotRemovalView> {
+    app.core()
+        .await?
+        .plan_snapshot_removal(profile_id, snapshot_id)
+        .await
+}
+
+#[tauri::command]
+async fn remove_snapshot(app: State<'_, App>, plan_id: Uuid) -> Result<SnapshotRemovedView> {
+    app.core().await?.remove_snapshot(plan_id).await
+}
+
+#[tauri::command]
 async fn list_leftovers(app: State<'_, App>) -> Result<Vec<LeftoverView>> {
     app.core().await?.leftovers().await
 }
@@ -606,6 +638,23 @@ async fn dismiss_session<R: Runtime>(
     id: Uuid,
 ) -> Result<()> {
     app.core().await?.dismiss_session(id, emitter(handle)).await
+}
+
+/// `digest` — из показанного отчёта о папке игры.
+#[tauri::command]
+async fn leave_session_files<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    id: Uuid,
+    digest: String,
+) -> Result<()> {
+    let core = app.core().await?;
+    core.leave_session_files(id, &digest, emitter(handle)).await
+}
+
+#[tauri::command]
+async fn reset_proxy_settings(app: State<'_, App>, profile_id: Uuid) -> Result<()> {
+    app.core().await?.reset_proxy_settings(profile_id).await
 }
 
 #[tauri::command]
@@ -848,6 +897,60 @@ async fn set_safe_mode_group(
 #[tauri::command]
 async fn finish_safe_mode(app: State<'_, App>, id: Uuid, leave_save: bool) -> Result<()> {
     app.core().await?.finish_safe_mode(id, leave_save).await
+}
+
+#[tauri::command]
+async fn list_own_proxies(app: State<'_, App>) -> Result<Vec<OwnProxyView>> {
+    app.core().await?.own_proxies().await
+}
+
+/// `None` — пользователь передумал.
+#[tauri::command]
+async fn pick_own_proxy<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+    kind: PickKind,
+) -> Result<Option<PickedView>> {
+    let core = app.core().await?;
+    let path = ask(&window, |dialog, done| match kind {
+        PickKind::Dll => dialog
+            .add_filter("DLL", &["dll", "DLL"])
+            .add_filter("Все файлы", &["*"])
+            .pick_file(done),
+        PickKind::File => dialog.pick_file(done),
+        PickKind::Folder => dialog.pick_folder(done),
+    })
+    .await?;
+    match path {
+        Some(path) => core.pick_own_proxy(kind, path).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+async fn save_own_proxy(app: State<'_, App>, input: OwnProxyInput) -> Result<Uuid> {
+    app.core().await?.save_own_proxy(input).await
+}
+
+#[tauri::command]
+async fn resolve_own_proxy(
+    app: State<'_, App>,
+    id: Uuid,
+    digest: String,
+    accept: bool,
+) -> Result<()> {
+    let core = app.core().await?;
+    core.resolve_own_proxy(id, digest, accept).await
+}
+
+#[tauri::command]
+async fn remove_own_proxy(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.remove_own_proxy(id).await
+}
+
+#[tauri::command]
+async fn set_own_proxy(app: State<'_, App>, input: OwnProxySwitch) -> Result<()> {
+    app.core().await?.set_own_proxy(input).await
 }
 
 /// Состояния сессии для окна. О необходимости восстановления сообщает отдельное событие.
