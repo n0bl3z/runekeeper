@@ -196,3 +196,94 @@ async fn setup(path: &Path) -> (Storage, Uuid, GameInstallation, ProxyPlan) {
     };
     (db, id, game, plan)
 }
+
+/// C04-REVIEW, пункт 2: восстановление само обрывается на каждом шаге, затем ещё раз.
+#[test]
+fn aborted_recovery_is_aborted_again() {
+    let run = |name: &str, at: usize, path: &Path, removed: bool| {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored"])
+            .current_dir(path)
+            .env("RK_PROXY_CRASH_AT", at.to_string())
+            .env("RK_PROXY_TEST_ROOT", path)
+            .env("RK_PROXY_REMOVE", removed.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    // Пары не зависят друг от друга, поэтому идут в четыре потока.
+    let next = AtomicUsize::new(0);
+    let crashes = AtomicUsize::new(0);
+    let work = || {
+        loop {
+            let n = next.fetch_add(1, Ordering::SeqCst);
+            if n >= 44 {
+                break;
+            }
+            let (removed, first) = (n >= 22, n % 22 + 1);
+            for second in 1..=14 {
+                let folder = tempfile::tempdir().unwrap();
+                let path = folder.path();
+                if run("session::proxy::linux::crash::helper", first, path, removed) {
+                    break;
+                }
+                let restore_helper = "session::proxy::linux::crash::restore_helper";
+                let last = run(restore_helper, second, path, removed);
+                crashes.fetch_add(usize::from(!last), Ordering::SeqCst);
+                assert!(run(restore_helper, 99, path, removed), "{first}+{second}");
+                let game = path.join("Game");
+                assert_eq!(fs::read_dir(&game).unwrap().count(), 2, "{first}+{second}");
+                for name in ["keep.ini", "eldenring.exe"] {
+                    assert_eq!(fs::read_to_string(game.join(name)).unwrap(), name);
+                }
+                if last {
+                    break;
+                }
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(work);
+        }
+    });
+    let crashes = crashes.into_inner();
+    assert!(crashes > 100, "{crashes}");
+    println!("двойных обрывов: {crashes}");
+}
+
+#[tokio::test]
+#[ignore = "дочерний процесс повторного восстановления"]
+async fn restore_helper() {
+    let Some(path) = std::env::var_os("RK_PROXY_TEST_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let db = Storage::open(&path.join("db")).await.unwrap();
+    let game = db.installations().await.unwrap().remove(0);
+    if let Some(open) = db.unfinished_sessions().await.unwrap().first() {
+        restore(&db, open.id, &game).await.unwrap();
+        assert!(db.proxy_journal(open.id).await.unwrap().is_none());
+    }
+}
+
+/// C04-REVIEW, пункт 8: чужие правила сохраняются, спорные останавливают запуск.
+#[test]
+fn user_wine_rules_are_never_replaced() {
+    let merge = |old| super::super::merge("WINEDLLOVERRIDES", Some(old), "dxgi=n,b").ok();
+    for (old, new) in [
+        ("", Some("dxgi=n,b")),
+        ("d3d11=b;", Some("d3d11=b;dxgi=n,b")),
+        (" DXGI.dll = n,b ", Some(" DXGI.dll = n,b ")),
+        ("dxgi=b", None),
+        ("dxgi=n,b;*dxgi=b", None),
+        ("*=b", None),
+        ("dxgi=", None),
+        ("dxgi", None),
+        // R10: то же самое правило в полной записи Wine тоже отклоняется.
+        ("dxgi=native,builtin", None),
+    ] {
+        assert_eq!(merge(old).as_deref(), new, "{old:?}");
+    }
+}
