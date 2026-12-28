@@ -1834,18 +1834,31 @@ def with_window(g):
     """Игра с окном, которая не реагирует на мягкое закрытие."""
     (g.ctl / "window.py").write_text(GAME_WINDOW)
     script = g.ctl / "game.sh"
-    script.write_text("trap '' TERM\n" + 'python3 -I "$1/window.py" $$ "$1" &\n' + script.read_text())
+    # Копия процесса между fork и exec недолго видна под именем игры. Наблюдение она сбивать не должна.
+    loop = "sleep 0.05; done"
+    text = script.read_text()
+    assert text.count(loop) == 1
+    text = text.replace(loop, "sleep 0.05; [ $((i % 20)) = 0 ] && (sleep 0.3; :); done")
+    script.write_text("trap '' TERM\n" + 'python3 -I "$1/window.py" $$ "$1" &\n' + text)
+
+
+def states(g):
+    last = max((g.data / "logs").glob("session-*.jsonl"), key=lambda p: p.stat().st_mtime)
+    rows = [json.loads(x) for x in last.read_text().splitlines()]
+    return [(x["time"], x["session"]) for x in rows if x["event"] == "state"]
 
 
 def last_state(g):
-    last = max((g.data / "logs").glob("session-*.jsonl"), key=lambda p: p.stat().st_mtime)
-    rows = [json.loads(x) for x in last.read_text().splitlines()]
-    return [x["session"] for x in rows if x["event"] == "state"][-1]
+    return states(g)[-1][1]
 
 
 def closed(g, code):
     """Обычная очистка прошла, итог — закрытие из лаунчера, а не сбой."""
-    g.until("сессия не завершилась", lambda: last_state(g)["status"] in ("completed", "failed"), 60)
+    try:
+        g.until("сессия не завершилась", lambda: last_state(g)["status"] in ("completed", "failed"), 60)
+    except AssertionError:
+        print([(at, s["status"], s["errorCode"], s["closing"]) for at, s in states(g)], int(time.time()))
+        raise
     end = last_state(g)
     assert (end["status"], end["errorCode"], end["exitCode"]) == ("completed", "CLOSED_BY_LAUNCHER", code), end
     assert end["backupAfter"], end
@@ -1937,7 +1950,8 @@ def inside(root, scenario):
     screen = subprocess.Popen(["Xvfb", ":7", "-screen", "0", "1280x800x24", "-nolisten", "tcp",
                                "-extension", "GLX"], stderr=log)
     for _ in range(50):
-        if Path("/tmp/.X11-unix/X7").exists():
+        # Файл сокета появляется раньше, чем сервер начинает отвечать.
+        if subprocess.run(["xdotool", "getdisplaygeometry"], capture_output=True).returncode == 0:
             break
         time.sleep(0.1)
     else:

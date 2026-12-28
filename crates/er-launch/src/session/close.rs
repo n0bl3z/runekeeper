@@ -61,6 +61,8 @@ pub(super) struct Hang {
     watch: Option<WindowWatch>,
     /// Часы процесса рядом со временем в БД: сон компьютера не должен съесть видимый отсчёт.
     since: Option<Instant>,
+    /// С какого времени рядом есть ещё один процесс игры.
+    crowded: Option<Instant>,
 }
 
 impl Launcher {
@@ -175,9 +177,15 @@ impl Session {
         let Some(game) = &self.record.game else {
             return Ok(());
         };
-        // Процессов несколько: окно может принадлежать другому.
-        let alone = !seen.uncertain && seen.owned.iter().eq([game]);
-        if !alone || !self.launcher.auto_close.load(Ordering::Relaxed) {
+        // Процессов несколько: окно может принадлежать другому. Мелькнувший не считается: копия игры
+        // между fork и exec недолго видна под её именем.
+        let crowded = if seen.uncertain || !seen.owned.iter().eq([game]) {
+            hang.crowded.get_or_insert_with(Instant::now).elapsed() >= self.launcher.timing.settle
+        } else {
+            hang.crowded = None;
+            false
+        };
+        if crowded || !self.launcher.auto_close.load(Ordering::Relaxed) {
             hang.watch = None;
         } else if hang.watch.is_none() {
             hang.watch = Some(WindowWatch::start(game.clone()));

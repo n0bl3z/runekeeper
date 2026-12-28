@@ -2,9 +2,12 @@
 //! записывает PID в `_NET_WM_PID`. Свёрнутое окно и окно на другом рабочем столе остаются на
 //! сервере X, исчезает только уничтоженное, поэтому композитор спрашивать не нужно.
 //! Игра без окон X11 (драйвер Wayland, виртуальный рабочий стол Wine) признака не даёт.
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 /// Что известно об окнах процесса.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Track {
     /// Видимого окна ещё не было, или связь с X прервалась.
@@ -14,6 +17,7 @@ enum Track {
     Gone(Instant),
 }
 
+#[cfg(target_os = "linux")]
 impl Track {
     /// `windows` — видно ли каждое из окон процесса. `None`, если узнать не удалось.
     fn next(self, windows: Option<&[bool]>, now: Instant) -> Self {
@@ -189,7 +193,7 @@ mod imp {
 
 pub(crate) use imp::WindowWatch;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
