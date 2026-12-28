@@ -25,6 +25,7 @@
     FolderOpen,
     Gamepad,
     Info,
+    Layers,
     Monitor,
     Power,
     Puzzle,
@@ -35,9 +36,10 @@
     Wrench,
   } from '../lib/icons';
   import { go, href, router } from '../lib/router.svelte';
-  import { issueText } from '../lib/text';
+  import { detailText, issueText } from '../lib/text';
 
   const icons = {
+    overhaul: Layers,
     game: Gamepad,
     engine: Boxes,
     runtime: Monitor,
@@ -49,6 +51,11 @@
   const severityIcons = { ok: CircleCheck, info: Info, warning: TriangleAlert, blocker: CircleX };
 
   const profile = $derived(app.profiles.find((p) => p.id === router.route.id) ?? app.active);
+  /** Отключить можно мод из списка профиля, но не основу. */
+  const listed = (ids: string[]) => ids.filter((id) => profile?.mods.some((m) => m.modId === id));
+  /** О самой основе и её дополнениях: подробности здесь — не файл, который меняют моды. */
+  const aboutBase = (check: Check, code: string) =>
+    check.id === 'overhaul' || code.startsWith('OVERHAUL_');
   let picked = $state<CheckId | null>(null);
 
   const rank: Severity[] = ['blocker', 'warning', 'info', 'ok'];
@@ -166,17 +173,26 @@
                             <strong class="clip">{mod.name}</strong>
                             <span class="small muted clamp">{mod.summary}</span>
                           </a>
-                          <span class="touches small">
-                            {issue.code === 'MISSING_DEPENDENCY'
-                              ? t.doctor.needs
-                              : t.doctor.changes}
-                            <code>{issue.subject}</code>
-                          </span>
+                          {#if !aboutBase(check, issue.code)}
+                            <span class="touches small">
+                              {issue.code === 'MISSING_DEPENDENCY'
+                                ? t.doctor.needs
+                                : t.doctor.changes}
+                              <code>{issue.subject}</code>
+                            </span>
+                          {/if}
                         </li>
                       {/each}
                     </ul>
                   {/if}
-                  {#if (issue.fileCount ?? 0) > 1}
+                  {#if aboutBase(check, issue.code) && issue.files?.length}
+                    <p class="small muted pad">
+                      {t.doctor.details}:
+                      {#each issue.files as file (file)}<code class="detail">
+                          {detailText(file)}
+                        </code>{/each}
+                    </p>
+                  {:else if (issue.fileCount ?? 0) > 1}
                     <p class="small muted pad">{t.doctor.moreFiles(issue.fileCount!)}</p>
                   {/if}
                   {#if text.problem}
@@ -229,14 +245,14 @@
                     {:else}
                       <IssueActions {issue} profileId={profile.id} primary />
                     {/if}
-                    {#if issue.modIds.length}
+                    {#if listed(issue.modIds).length}
                       <Locked profileId={profile.id} quiet>
                         <Menu
                           text={t.doctor.disable}
                           primary={issue.code === 'MERGE_REQUIRED'}
                           icon={Power}
                           label={t.doctor.disableWhich}
-                          items={issue.modIds.map((id) => {
+                          items={listed(issue.modIds).map((id) => {
                             const name = app.mod(id)?.name ?? id;
                             return {
                               label: name,
@@ -279,6 +295,9 @@
 {/if}
 
 <style>
+  .detail {
+    display: block;
+  }
   .pad {
     padding: 0 var(--s5);
   }

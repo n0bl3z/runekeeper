@@ -10,4 +10,4 @@ pub use import::{
     ImportPreview, ImportRequest, Outcome, Target, import, preview, recover, remove_version,
     verify_version,
 };
-pub use layout::{Layout, LayoutChoice, Notice, PlannedFile};
+pub use layout::{Layout, LayoutChoice, Notice, PlannedFile, role as file_role};

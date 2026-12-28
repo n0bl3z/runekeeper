@@ -7,6 +7,7 @@
   import Loader from '../components/Loader.svelte';
   import Locked from '../components/Locked.svelte';
   import Select from '../components/Select.svelte';
+  import ModPurpose from '../components/ModPurpose.svelte';
   import InstallDialog from '../components/InstallDialog.svelte';
   import Toggle from '../components/Toggle.svelte';
   import { backend } from '../lib/api';
@@ -23,6 +24,7 @@
 
   const mod = $derived(app.mod(id));
   const users = $derived(app.profiles.filter((p) => p.mods.some((m) => m.modId === id)));
+  const builds = $derived(app.profiles.filter((p) => p.overhaul?.modId === id));
 </script>
 
 {#if !mod}
@@ -46,6 +48,7 @@
           >
             {t.compatibility[mod.compatibility]}
           </Badge>
+          {#if mod.kind !== 'unknown'}<Badge>{t.kinds[mod.kind]}</Badge>{/if}
           {#each mod.categories as c (c)}<Badge>{t.categories[c]}</Badge>{/each}
         </div>
       </div>
@@ -103,6 +106,7 @@
             <dd>{formatDate(mod.updatedAt)}</dd>
           </dl>
         </section>
+        {#if mod.installed}{#key mod.id}<ModPurpose {mod} />{/key}{/if}
         <section class="card pad stack">
           <h2>{t.mod.dependencies}</h2>
           {#each mod.dependencies as d (d.name)}
@@ -118,6 +122,15 @@
         </section>
         <section class="card pad stack">
           <h2>{t.mod.usedIn}</h2>
+          {#each builds as profile (profile.id)}
+            <div class="row wrap">
+              <a class="grow clip link" href={href('profiles', profile.id)}>{profile.name}</a>
+              <Badge>{t.overhaul.base}</Badge>
+              <span class="small muted">
+                {mod.versions.find((v) => v.id === profile.overhaul?.versionId)?.label}
+              </span>
+            </div>
+          {/each}
           {#each users as profile (profile.id)}
             <Locked profileId={profile.id}>
               <div class="row">
@@ -151,7 +164,7 @@
                 />
               {/if}
             </Locked>
-          {:else}<p class="muted">{t.mod.unused}</p>{/each}
+          {:else}{#if !builds.length}<p class="muted">{t.mod.unused}</p>{/if}{/each}
         </section>
       </div>
     </div>

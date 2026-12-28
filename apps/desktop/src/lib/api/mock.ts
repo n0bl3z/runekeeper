@@ -5,7 +5,12 @@ import {
   BackendError,
   type Archive,
   type Backend,
+  type Base,
+  type BuildManifest,
+  type BuildSetting,
+  type BuildRequest,
   type Check,
+  type ContentKind,
   type Download,
   type Feature,
   type Id,
@@ -20,6 +25,9 @@ import {
   type Session,
   type Settings,
   type Snapshot,
+  type SourceFolder,
+  type SourceInventory,
+  type SourceReview,
   type TaskProgress,
 } from './types';
 
@@ -90,8 +98,8 @@ const versionId = (id: Id, label: string) => `${id}@${label}`;
 const catalog: DemoMod[] = (
   [
     {
-      id: 'seamless-coop',
-      name: 'Seamless Co-op',
+      id: 'party',
+      name: 'Общий поход',
       summary: 'Бесшовный кооператив в открытом мире без ограничений и разрывов.',
       description:
         'Позволяет пройти игру вместе от начала до конца: отряд не распадается после боссов и туманных врат. Использует отдельное сохранение и не работает с официальным онлайном.',
@@ -103,15 +111,15 @@ const catalog: DemoMod[] = (
       categories: ['gameplay'],
       cover: 'pilgrims',
       dependencies: [],
-      files: ['SeamlessCoop/ersc.dll', 'SeamlessCoop/ersc_settings.ini'],
+      files: ['party/party.dll', 'party/party_settings.ini'],
       sizeBytes: 18.4 * MB,
       downloads: 4_200_000,
       updatedAt: ago(24 * 20),
       installed: true,
     },
     {
-      id: 'reforged',
-      name: 'Elden Ring Reforged',
+      id: 'balance',
+      name: 'Большой ребаланс',
       summary: 'Комплексный ребаланс с переработанными врагами, боссами и снаряжением.',
       description:
         'Меняет баланс оружия, врагов и прогрессии. Правит общие таблицы параметров, поэтому почти всегда пересекается с другими крупными модами.',
@@ -122,7 +130,7 @@ const catalog: DemoMod[] = (
       compatibility: 'compatible',
       categories: ['balance', 'content'],
       cover: 'citadel',
-      dependencies: [{ name: 'Reforged Audio Pack', modId: null, relation: 'optional' }],
+      dependencies: [{ name: 'Звуки большого ребаланса', modId: null, relation: 'optional' }],
       files: ['regulation.bin', 'event/common.emevd.dcx', 'msg/engus/item.msgbnd.dcx'],
       sizeBytes: 1331 * MB,
       downloads: 2_100_000,
@@ -130,11 +138,11 @@ const catalog: DemoMod[] = (
       installed: true,
     },
     {
-      id: 'convergence',
-      name: 'The Convergence',
-      summary: 'Крупный контент-мод: новые классы, магия, локации и боссы.',
+      id: 'arsenal',
+      name: 'Новые школы магии',
+      summary: 'Новые классы, заклинания и оружие для обычной игры.',
       description:
-        'Полная переработка классов, оружия и заклинаний. Рассчитан на отдельный профиль и новое прохождение.',
+        'Добавляет классы, оружие и заклинания. Правит те же таблицы параметров, что и моды на баланс.',
       author: 'Автор-пример В',
       source: 'nexus',
       version: '2.2.1',
@@ -144,15 +152,15 @@ const catalog: DemoMod[] = (
       cover: 'moonlit',
       dependencies: [],
       files: ['regulation.bin', 'chr/c0000.anibnd.dcx', 'map/m60/m60_42_36_00.msb.dcx'],
-      sizeBytes: 4915 * MB,
+      sizeBytes: 915 * MB,
       downloads: 1_600_000,
       updatedAt: ago(24 * 35),
       installed: true,
     },
     {
-      id: 'optiscaler',
-      name: 'OptiScaler',
-      summary: 'Апскейлинг DLSS, FSR и XeSS, генерация кадров и настройки графики.',
+      id: 'upscaler',
+      name: 'Резкий взгляд',
+      summary: 'Масштабирование кадра, генерация кадров и настройки графики.',
       description:
         'Подменяет графическую библиотеку игры. Такие моды требуют файлов в папке игры, поэтому их установка появится отдельно и только с восстановлением после выхода.',
       author: 'Автор-пример Г',
@@ -163,15 +171,15 @@ const catalog: DemoMod[] = (
       categories: ['graphics', 'tools'],
       cover: 'radiance',
       dependencies: [],
-      files: ['dxgi.dll', 'OptiScaler.ini'],
+      files: ['dxgi.dll', 'upscaler.ini'],
       sizeBytes: 12.7 * MB,
       downloads: 1_300_000,
       updatedAt: ago(24 * 22),
       installed: false,
     },
     {
-      id: 'randomizer',
-      name: 'Item and Enemy Randomizer',
+      id: 'shuffle',
+      name: 'Случайные находки',
       summary: 'Меняет расположение предметов, снаряжения и врагов.',
       description:
         'Создаёт новый расклад предметов и врагов. Работает через собственную программу, её запуск из Runekeeper пока не поддерживается.',
@@ -209,8 +217,8 @@ const catalog: DemoMod[] = (
       installed: true,
     },
     {
-      id: 'goblin-map',
-      name: 'Map for Goblins',
+      id: 'map-marks',
+      name: 'Карта старьёвщика',
       summary: 'Отмечает на карте предметы, боссов и квестовых персонажей.',
       description: 'Добавляет значки на карту мира. Заменяет файл карты в интерфейсе.',
       author: 'Автор-пример Ж',
@@ -221,7 +229,7 @@ const catalog: DemoMod[] = (
       categories: ['interface', 'tools'],
       cover: 'wanderer',
       dependencies: [],
-      files: ['menu/02_120_worldmap.gfx', 'map/goblin_icons.param'],
+      files: ['menu/02_120_worldmap.gfx', 'map/mark_icons.param'],
       sizeBytes: 6.3 * MB,
       downloads: 530_000,
       updatedAt: ago(24 * 18),
@@ -265,11 +273,85 @@ const catalog: DemoMod[] = (
       updatedAt: ago(24 * 48),
       installed: true,
     },
-  ] satisfies Omit<DemoMod, 'versions'>[]
-).map((mod) => ({
-  ...mod,
-  versions: [{ id: versionId(mod.id, mod.version), label: mod.version }],
-}));
+    {
+      id: 'duskfall',
+      name: 'Сумеречный предел',
+      summary: 'Большой мод: другая карта, боссы и развитие персонажа.',
+      description:
+        'Вымышленный большой мод для демо. Автор приложил профиль ME3, поэтому состав определяется сам. Играют в него отдельной сборкой.',
+      author: 'Автор-пример К',
+      source: 'local',
+      kind: 'overhaul',
+      version: '1.4.0',
+      gameVersion: GAME,
+      compatibility: 'unknown',
+      categories: ['content', 'gameplay'],
+      cover: 'moonlit',
+      dependencies: [],
+      files: ['regulation.bin', 'map/m60/m60_42_36_00.msb.dcx', 'bin/dusk.dll'],
+      sizeBytes: 6350 * MB,
+      downloads: null,
+      updatedAt: ago(24 * 4),
+      installed: true,
+    },
+    {
+      id: 'hollow-crown',
+      name: 'Полая корона',
+      summary: 'Большой мод: новая кампания, фракции и правила боя.',
+      description:
+        'Вымышленный большой мод для демо. Структура незнакомая, состав размечен вручную и сохранён рецептом.',
+      author: 'Автор-пример Л',
+      source: 'local',
+      kind: 'overhaul',
+      version: 'r7',
+      gameVersion: null,
+      compatibility: 'unknown',
+      categories: ['content'],
+      cover: 'ember',
+      dependencies: [],
+      files: ['regulation.bin', 'msg/item.msgbnd.dcx'],
+      sizeBytes: 3120 * MB,
+      downloads: null,
+      updatedAt: ago(24 * 2),
+      installed: true,
+    },
+    {
+      id: 'dusk-voices',
+      name: 'Голоса предела',
+      summary: 'Дополнение к «Сумеречному пределу»: озвучка новых персонажей.',
+      description: 'Вымышленное дополнение для демо. Подходит только к своей основе.',
+      author: 'Автор-пример К',
+      source: 'local',
+      kind: 'overhaul_addon',
+      version: '1.1',
+      gameVersion: null,
+      compatibility: 'unknown',
+      categories: ['content'],
+      cover: 'vigil',
+      dependencies: [],
+      files: ['sound/dusk_voices.bnk'],
+      sizeBytes: 420 * MB,
+      downloads: null,
+      updatedAt: ago(24 * 3),
+      installed: true,
+    },
+  ] satisfies (Omit<DemoMod, 'versions' | 'kind'> & Partial<Pick<DemoMod, 'kind'>>)[]
+).map((mod) => {
+  const kind: ContentKind = ('kind' in mod && mod.kind) || 'ordinary';
+  const target = { modId: 'duskfall', versionIds: [versionId('duskfall', '1.4.0')] };
+  return {
+    ...mod,
+    kind: mod.id === 'community-fixes' ? 'unknown' : kind,
+    versions: [
+      {
+        id: versionId(mod.id, mod.version),
+        label: mod.version,
+        managed: kind === 'overhaul',
+        addonTarget: kind === 'overhaul_addon' ? target : null,
+      },
+    ],
+  };
+});
 
 /** Архив, который демо «выбирает» вместо системного диалога. */
 const sample: Archive = {
@@ -297,18 +379,28 @@ const entry = (modId: Id, enabled: boolean) => ({
 });
 
 function demoProfiles(): Profile[] {
-  const base = { installationId: 'inst-steam', runtimeId: 'rt-proton', engineVersion: ENGINE };
+  const base = {
+    installationId: 'inst-steam',
+    runtimeId: 'rt-proton',
+    engineVersion: ENGINE,
+    overhaul: null as Base | null,
+  };
+  const built = (modId: Id, launchStrategy: Base['launchStrategy']): Base => ({
+    modId,
+    versionId: entry(modId, true).versionId,
+    launchStrategy,
+  });
   const on = (...ids: Id[]) => ids.map((modId) => entry(modId, true));
   return [
     {
       ...base,
-      id: 'seamless',
-      name: 'Seamless Adventure',
+      id: 'friends',
+      name: 'Поход с друзьями',
       template: 'coop',
       cover: 'radiance',
       separateSave: true,
       mods: [
-        ...on('seamless-coop', 'reforged', 'goblin-map', 'ui-tweaks', 'performance'),
+        ...on('party', 'balance', 'map-marks', 'ui-tweaks', 'performance'),
         entry('community-fixes', false),
       ],
       updatedAt: ago(1),
@@ -342,23 +434,47 @@ function demoProfiles(): Profile[] {
     },
     {
       ...base,
-      id: 'overhaul',
-      name: 'Overhaul',
-      template: 'overhaul',
-      cover: 'ember',
+      id: 'heavy',
+      name: 'Всё сразу',
+      template: 'empty',
+      cover: 'wanderer',
       separateSave: true,
-      mods: on('convergence', 'reforged', 'goblin-map', 'ui-tweaks'),
+      mods: on('arsenal', 'balance', 'map-marks', 'ui-tweaks'),
       updatedAt: ago(200),
       history: [snap('s6', 200, 'created', 4)],
+    },
+    {
+      ...base,
+      id: 'dusk',
+      name: 'Сумеречный предел',
+      template: 'overhaul',
+      cover: 'moonlit',
+      separateSave: false,
+      overhaul: built('duskfall', 'me3_managed'),
+      mods: [...on('dusk-voices', 'ui-tweaks'), entry('performance', false)],
+      updatedAt: ago(30),
+      history: [snap('s7', 90, 'created', 1)],
+    },
+    {
+      ...base,
+      id: 'crown',
+      name: 'Полая корона',
+      template: 'overhaul',
+      cover: 'ember',
+      separateSave: false,
+      overhaul: built('hollow-crown', 'import_only'),
+      mods: [],
+      updatedAt: ago(40),
+      history: [],
     },
   ];
 }
 
 const demoBackups = (): SaveBackup[] =>
   [
-    ['b1', 'seamless', 2, 27.4, false, null],
-    ['b2', 'seamless', 26, 27.4, true, 'Перед Маленией'],
-    ['b3', 'seamless', 74, 27.3, false, null],
+    ['b1', 'friends', 2, 27.4, false, null],
+    ['b2', 'friends', 26, 27.4, true, 'Перед Маленией'],
+    ['b3', 'friends', 74, 27.3, false, null],
     ['b4', 'vanilla', 61, 26.9, false, null],
     ['b5', 'удалён', 121, 26.9, false, null],
   ].map(([id, profileId, hours, size, pinned, label]) => ({
@@ -376,7 +492,7 @@ const demoBackups = (): SaveBackup[] =>
 const downloads: Download[] = [
   {
     id: 'd1',
-    modId: 'optiscaler',
+    modId: 'upscaler',
     status: 'active',
     receivedBytes: 8.1 * MB,
     totalBytes: 12.7 * MB,
@@ -384,7 +500,7 @@ const downloads: Download[] = [
   },
   {
     id: 'd2',
-    modId: 'randomizer',
+    modId: 'shuffle',
     status: 'queued',
     receivedBytes: 0,
     totalBytes: 36.1 * MB,
@@ -392,10 +508,10 @@ const downloads: Download[] = [
   },
   {
     id: 'd3',
-    modId: 'convergence',
+    modId: 'arsenal',
     status: 'failed',
-    receivedBytes: 1210 * MB,
-    totalBytes: 4915 * MB,
+    receivedBytes: 210 * MB,
+    totalBytes: 915 * MB,
     error: 'NETWORK_TIMEOUT',
   },
   {
@@ -433,6 +549,191 @@ function collisions(active: DemoMod[]): Issue[] {
     }));
 }
 
+/** Большой мод, который демо «выбирает» вместо системного диалога. */
+const source: SourceInventory = {
+  id: 'demo-source',
+  suggestedName: 'Стеклянная пустошь',
+  hash: 'a41f0c7be25d9380b6c1f4e7702d95ab3ce8f61d07b4295ea8d3160fc97be254',
+  sizeBytes: 4280 * MB,
+  freeBytes: 96_400 * MB,
+  fileCount: 1846,
+  excluded: ['Glasswaste/start.exe', 'Glasswaste/update.bat'],
+  variants: [
+    {
+      path: 'Glasswaste/profiles/normal.me3',
+      method: 'me3',
+      components: 3,
+      blockers: [],
+      usable: true,
+    },
+    {
+      path: 'Glasswaste/profiles/hard.me3',
+      method: 'me3',
+      components: 3,
+      blockers: [],
+      usable: true,
+    },
+  ],
+  recipes: [],
+  installed: [],
+};
+const branch = (path: string, files: number, size: number) => ({
+  path,
+  files,
+  sizeBytes: size * MB,
+  role: 'package' as const,
+  excluded: false,
+});
+const leaf = (path: string, size: number, role: 'native' | 'config' | null, excluded = false) => ({
+  path,
+  files: 1,
+  sizeBytes: size * MB,
+  role,
+  excluded,
+});
+const sourceTree: Record<string, SourceFolder> = {
+  '': { folders: [branch('Glasswaste', 1846, 4280)], files: [], total: 1 },
+  Glasswaste: {
+    folders: [
+      branch('Glasswaste/bin', 3, 6),
+      branch('Glasswaste/data', 1790, 4100),
+      branch('Glasswaste/hard', 48, 172),
+      branch('Glasswaste/profiles', 2, 0.01),
+    ],
+    files: [
+      leaf('Glasswaste/readme.txt', 0.02, null),
+      leaf('Glasswaste/start.exe', 1.8, null, true),
+      leaf('Glasswaste/update.bat', 0.01, null, true),
+    ],
+    total: 7,
+  },
+  'Glasswaste/bin': {
+    folders: [],
+    files: [
+      leaf('Glasswaste/bin/glass.dll', 5.9, 'native'),
+      leaf('Glasswaste/bin/glass.ini', 0.01, 'config'),
+      leaf('Glasswaste/bin/license.txt', 0.01, null),
+    ],
+    total: 3,
+  },
+  'Glasswaste/data': {
+    folders: [branch('Glasswaste/data/map', 1200, 3400), branch('Glasswaste/data/msg', 14, 60)],
+    files: [leaf('Glasswaste/data/regulation.bin', 2.1, null)],
+    total: 3,
+  },
+};
+const sourceSettings: BuildSetting[] = [
+  {
+    file: 'Glasswaste/bin/glass.ini',
+    key: 'combat.damage_scale',
+    author: 1.5,
+    effective: 1.5,
+    layer: 'author',
+    allowed: [1, 1.5, 2],
+  },
+  {
+    file: 'Glasswaste/bin/glass.ini',
+    key: 'online.enabled',
+    author: true,
+    effective: false,
+    layer: 'mandatory',
+    allowed: null,
+  },
+  {
+    file: 'Glasswaste/bin/glass.ini',
+    key: 'ui.hints',
+    author: true,
+    effective: true,
+    layer: 'author',
+    allowed: null,
+  },
+];
+const sourceReview: SourceReview = {
+  classification: 'probable_overhaul',
+  confidence: 65,
+  evidence: ['Профиль автора: Glasswaste/profiles/normal.me3', 'Несколько пакетов'],
+  method: 'me3',
+  source: 'Glasswaste/profiles/normal.me3',
+  lookup: 'missing',
+  differences: [],
+  components: [
+    ['Glasswaste/data', 'package', true, true],
+    ['Glasswaste/bin/glass.dll', 'native', true, true],
+    ['Glasswaste/bin/glass.ini', 'config', false, false],
+  ].map(([path, role, required, locked]) => ({
+    path: path as string,
+    role: role as 'package' | 'native' | 'config',
+    required: required as boolean,
+    evidence: locked ? 'Glasswaste/profiles/normal.me3' : 'Соседний конфиг выбранного компонента',
+    locked: locked as boolean,
+  })),
+  needs: {
+    gameVersions: [],
+    gamePatches: [],
+    dlc: [],
+    me3Versions: [],
+    runtimes: [],
+    unsupportedStep: null,
+    savePolicy: 'unknown',
+    sourceUrl: null,
+  },
+  saveHint: { file_name: 'GLASS.sl2', extensions: [], evidence: 'Glasswaste/profiles/normal.me3' },
+};
+
+/** Замечания основы: код, уровень и подробность. Текст даёт словарь. */
+const baseIssues = (modIds: Id[], step: string | null): Issue[] =>
+  (
+    [
+      ['OVERHAUL_SAVE_ISOLATION_UNVERIFIED', 'blocker', ''],
+      ...(step ? [['OVERHAUL_MANAGED_LAUNCH_UNSUPPORTED', 'blocker', step] as const] : []),
+      ['OVERHAUL_RECIPE_MISSING', 'warning', ''],
+      ['OVERHAUL_RUNTIME_UNSUPPORTED', 'warning', 'steam_proton'],
+      ['GAME_VERSION_UNCONFIRMED', 'warning', GAME],
+    ] as const
+  ).map(([code, severity, subject]) => ({
+    id: code,
+    code,
+    severity,
+    modIds,
+    subject,
+    files: subject ? [subject] : [],
+  }));
+
+function demoManifest(request: BuildRequest, version: string, modIds: Id[]): BuildManifest {
+  const settings = sourceSettings.map((row): BuildSetting => {
+    const own = request.overrides[row.file]?.[row.key];
+    if (own === undefined || own === row.effective) return row;
+    if (row.layer === 'mandatory')
+      throw new BackendError(
+        'OVERHAUL_SETTING_CONFLICT',
+        `${row.file} / ${row.key}`,
+        'Настройка противоречит требованию релиза',
+        'Измените или снимите пользовательскую настройку',
+      );
+    return { ...row, effective: own, layer: 'user' };
+  });
+  return {
+    version,
+    hash: source.hash,
+    recipeVersion: 1,
+    launch: 'import_only',
+    support: ['importable', 'configured', 'import_only'],
+    issues: baseIssues(modIds, request.needs.unsupportedStep),
+    components: request.components.map((c) => ({
+      ...c,
+      evidence: sourceReview.components.find((x) => x.path === c.path)?.evidence ?? 'Выбрано вами',
+      locked: true,
+    })),
+    collisions: [],
+    collisionCount: 0,
+    excluded: [...source.excluded, 'Glasswaste/readme.txt'],
+    excludedCount: 3,
+    settings,
+    needs: request.needs,
+    saveHint: sourceReview.saveHint,
+  };
+}
+
 export function createMockBackend(scenario: Scenario = 'default', delayMs = 120): Backend {
   const blank = scenario === 'first-run' || scenario === 'empty';
   let profiles = blank ? [] : demoProfiles();
@@ -445,7 +746,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       ? [
           {
             id: 'session-1',
-            profileId: 'seamless',
+            profileId: 'friends',
             installationId: 'inst-steam',
             status: scenario === 'session' ? 'running' : 'recovery_required',
             errorCode: scenario === 'session' ? null : 'GAME_STATE_UNKNOWN',
@@ -455,6 +756,9 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       : [];
   let known = scenario === 'first-run' ? [] : installations;
   let nextId = 1;
+  let draftPlan: BuildManifest | null = null;
+  let sourceVersion = '';
+  const manifests: Record<Id, BuildManifest> = {};
   let settings: Settings = {
     libraryPath: '/demo/runekeeper',
     engineVersion: ENGINE,
@@ -517,7 +821,8 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       author: null,
       source: 'local',
       version: label,
-      versions: [{ id: versionId(id, label), label }],
+      kind: 'unknown',
+      versions: [{ id: versionId(id, label), label, managed: false, addonTarget: null }],
       gameVersion: null,
       compatibility: 'unknown',
       categories: [],
@@ -538,6 +843,23 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       if (cancelled) throw new BackendError('CANCELLED', 'demo');
     }
   }
+  const manifestOf = (profile: Profile): BuildManifest | null => {
+    if (!profile.overhaul) return null;
+    if (manifests[profile.id]) return manifests[profile.id];
+    const { modId } = profile.overhaul;
+    const { version } = mods.find((m) => m.id === modId)!;
+    const step = modId === 'hollow-crown' ? 'Программа автора собирает файлы карты' : null;
+    const overrides = { 'Glasswaste/bin/glass.ini': { 'combat.damage_scale': 2 } };
+    const { components, needs } = sourceReview;
+    const request = {
+      components,
+      overrides,
+      needs: { ...needs, unsupportedStep: step },
+      installationId: profile.installationId,
+      runtimeId: profile.runtimeId,
+    };
+    return demoManifest(request, version, [modId]);
+  };
   const modsOf = (profile: Profile, enabledOnly: boolean) =>
     profile.mods
       .filter((m) => m.enabled || !enabledOnly)
@@ -582,6 +904,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           id: `profile-${nextId++}`,
           cover: templateCover[input.template],
           engineVersion: ENGINE,
+          overhaul: null,
           mods: [],
           updatedAt: '',
           history: [],
@@ -633,6 +956,8 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
     setProfileMod: (profileId, modId, version) =>
       reply(() => {
         const profile = find(profileId);
+        if (mods.find((m) => m.id === modId)?.kind === 'overhaul')
+          throw new BackendError('OVERHAUL_BASE_CONFLICT', modId);
         const found = profile.mods.find((m) => m.modId === modId);
         if (found) found.versionId = version;
         else profile.mods.push({ modId, versionId: version, enabled: true });
@@ -698,9 +1023,25 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
               subject: d.name,
             })),
         );
+        for (const mod of active) {
+          const target = mod.versions[0].addonTarget;
+          const fits = target && profile.overhaul?.modId === target.modId;
+          if (mod.kind !== 'overhaul_addon' && !profile.overhaul) continue;
+          if (fits) continue;
+          missing.push({
+            id: `addon:${mod.id}`,
+            code: target ? 'OVERHAUL_ADDON_INCOMPATIBLE' : 'OVERHAUL_ADDON_UNKNOWN',
+            severity: target ? 'blocker' : 'warning',
+            modIds: [...(profile.overhaul ? [profile.overhaul.modId] : []), mod.id],
+            subject: mod.name,
+          });
+        }
+        const base = manifestOf(profile);
+        const own = base?.issues.filter((i) => i.code !== 'OVERHAUL_SAVE_ISOLATION_UNVERIFIED');
         const files = collisions(active);
-        const saves: Issue[] =
-          profile.separateSave || !active.length
+        const saves: Issue[] = base
+          ? base.issues.filter((i) => i.code === 'OVERHAUL_SAVE_ISOLATION_UNVERIFIED')
+          : profile.separateSave || !active.length
             ? []
             : [
                 {
@@ -711,7 +1052,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
                   subject: profile.name,
                 },
               ];
-        const worst = (issues: Issue[]) =>
+        const worst = (issues: Issue[]): Check['severity'] =>
           issues.some((i) => i.severity === 'blocker')
             ? 'blocker'
             : issues.length
@@ -724,7 +1065,18 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           issues: [],
         });
         const runtime = runtimes.find((r) => r.id === profile.runtimeId);
+        const about = mods.find((m) => m.id === profile.overhaul?.modId);
         return [
+          ...(own && about
+            ? [
+                {
+                  id: 'overhaul' as const,
+                  severity: worst(own),
+                  value: `${about.name}, ${about.version}`,
+                  issues: own,
+                },
+              ]
+            : []),
           ok('game', installations.find((i) => i.id === profile.installationId)?.gameVersion),
           ok('engine', profile.engineVersion),
           ok('runtime', runtime ? `${runtime.name} ${runtime.version}` : null),
@@ -756,6 +1108,8 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           modIds: [],
           subject: '',
         });
+        const base = manifestOf(profile);
+        if (base) return { checks: base.issues, plan: null };
         const checks: Issue[] = [
           {
             id: 'steam',
@@ -850,6 +1204,102 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         const removed = backups.length - left.length;
         backups = left;
         return removed;
+      }),
+    pickOverhaul: () => reply(() => source.id),
+    async inspectOverhaul(_, onprogress) {
+      await work('hashing', onprogress);
+      await work('extracting', onprogress);
+      return reply(() => source);
+    },
+    listOverhaulFolder: (_, folder) =>
+      reply(() => sourceTree[folder] ?? { folders: [], files: [], total: 0 }),
+    reviewOverhaul: (_, choice) =>
+      reply(() => {
+        sourceVersion = choice.version;
+        draftPlan = null;
+        return sourceReview;
+      }),
+    planOverhaul: (_, request) =>
+      reply(() => (draftPlan = demoManifest(request, sourceVersion, []))),
+    confirmOverhaul: (_, { modName, profileName, saveRecipe }) =>
+      reply(() => {
+        if (!draftPlan) throw new BackendError('OVERHAUL_PLAN_REQUIRED', 'demo');
+        const modId = `overhaul-${nextId++}`;
+        const base = picked(modId, modName, sourceVersion, { package_root: '', native_root: null });
+        base.kind = 'overhaul';
+        base.versions[0].managed = true;
+        mods = [...mods, { ...base, sizeBytes: source.sizeBytes, files: ['regulation.bin'] }];
+        const id = `profile-${nextId++}`;
+        const profile: Profile = {
+          id,
+          name: profileName,
+          template: 'overhaul',
+          cover: templateCover.overhaul,
+          installationId: 'inst-steam',
+          runtimeId: 'rt-proton',
+          engineVersion: ENGINE,
+          separateSave: false,
+          overhaul: { modId, versionId: base.versions[0].id, launchStrategy: 'import_only' },
+          mods: [],
+          updatedAt: '',
+          history: [],
+        };
+        touch(profile, 'created');
+        profiles.push(profile);
+        manifests[id] = draftPlan;
+        activeId ??= id;
+        return {
+          profileId: id,
+          modId,
+          versionId: base.versions[0].id,
+          reused: false,
+          recipeSaved: saveRecipe,
+          notices: [],
+        };
+      }),
+    discardOverhaul: async () => {
+      cancelled = true;
+    },
+    createOverhaulProfile: ({ modId, versionId, ...input }) =>
+      reply(() => {
+        const profile: Profile = {
+          ...input,
+          id: `profile-${nextId++}`,
+          template: 'overhaul',
+          cover: templateCover.overhaul,
+          engineVersion: ENGINE,
+          separateSave: false,
+          overhaul: { modId, versionId, launchStrategy: 'import_only' },
+          mods: [],
+          updatedAt: '',
+          history: [],
+        };
+        touch(profile, 'created');
+        profiles.push(profile);
+        activeId ??= profile.id;
+        return profile.id;
+      }),
+    getOverhaul: (profileId) => reply(() => manifestOf(find(profileId))),
+    compareBases: (profileId, version) =>
+      reply(() => {
+        const ours = mods.filter((m) => m.id === find(profileId).overhaul?.modId);
+        const other = mods.filter((m) => m.versions.some((v) => v.id === version));
+        return collisions([...ours, ...other]);
+      }),
+    classifyMod: (modId, kind) =>
+      reply(() => {
+        const old = mods.find((m) => m.id === modId)?.kind;
+        const used = profiles.some((p) => p.mods.some((m) => m.modId === modId));
+        if (old === 'overhaul' || (kind === 'overhaul' && used))
+          throw new BackendError('OVERHAUL_BASE_CONFLICT', modId);
+        mods = mods.map((m) => (m.id === modId ? { ...m, kind } : m));
+      }),
+    setAddonTarget: (version, addonTarget) =>
+      reply(() => {
+        mods = mods.map((m) => ({
+          ...m,
+          versions: m.versions.map((v) => (v.id === version ? { ...v, addonTarget } : v)),
+        }));
       }),
     listDownloads: () => reply(() => (blank ? [] : downloads)),
     onChanged: () => {},

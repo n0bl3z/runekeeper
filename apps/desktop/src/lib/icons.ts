@@ -1,6 +1,8 @@
 /** Набор иконок приложения: Lucide (ISC), линия 1.6, размер задаёт место использования. */
 export { default as Activity } from '@lucide/svelte/icons/activity';
+export { default as ArrowDown } from '@lucide/svelte/icons/arrow-down';
 export { default as ArrowRight } from '@lucide/svelte/icons/arrow-right';
+export { default as ArrowUp } from '@lucide/svelte/icons/arrow-up';
 export { default as ArrowUpDown } from '@lucide/svelte/icons/arrow-up-down';
 export { default as Boxes } from '@lucide/svelte/icons/boxes';
 export { default as Calendar } from '@lucide/svelte/icons/calendar';

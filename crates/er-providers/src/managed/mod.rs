@@ -12,6 +12,7 @@ use er_storage::Workspace;
 use serde::Serialize;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::{
     ArchiveEntry, Limits, Progress,
@@ -42,9 +43,11 @@ fn executable(path: &str) -> bool {
         )
 }
 
+/// Копия делит тот же снимок: после ошибки или правки настроек источник не распаковывается заново.
+#[derive(Clone)]
 pub struct Inspection {
     ws: Workspace,
-    stage: Staged,
+    stage: Arc<Staged>,
     candidates: Vec<Discovery>,
 }
 
@@ -69,7 +72,7 @@ pub fn inspect(
     let candidates = discover::inspect(&stage)?;
     Ok(Inspection {
         ws: ws.clone(),
-        stage,
+        stage: Arc::new(stage),
         candidates,
     })
 }

@@ -18,6 +18,10 @@ export function errorText({ code, title, fix }: BackendError): ErrorText {
   return known[code] ?? (title ? { title, body: fix ?? '' } : t.errors.known.UNKNOWN);
 }
 
+/** Подробность замечания: коды сред — словами, остальное как есть. */
+export const detailText = (detail: string) =>
+  (t.overhaul.runtimes as Record<string, string>)[detail] ?? detail;
+
 export function issueText({ code, message, fix }: Issue): IssueText {
   const known: Record<string, IssueText | undefined> = t.doctor.issues;
   return known[code] ?? { title: () => message ?? code, fix: fix ?? '' };

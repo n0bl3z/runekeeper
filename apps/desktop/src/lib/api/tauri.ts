@@ -5,10 +5,12 @@ import { coverOf, templateCover } from './covers';
 import {
   BackendError,
   type Accounts,
+  type AddonTarget,
   type AppInfo,
   type Backend,
   type Check,
   type Compatibility,
+  type ContentKind,
   type Dependency,
   type Feature,
   type Id,
@@ -44,12 +46,15 @@ interface RawMod {
   name: string;
   author: string | null;
   source: ModSource;
+  kind: ContentKind;
   versions: {
     id: Id;
     label: string;
     sourceFile: string | null;
     installedAt: number;
     compatibility: Compatibility;
+    managed: boolean;
+    addonTarget: AddonTarget | null;
     dependencies: { name: string; mod_id: Id | null; relation: Dependency['relation'] }[];
   }[];
 }
@@ -91,7 +96,7 @@ const toInstallation = ({ exeVersion, ...raw }: RawInstallation): Installation =
 });
 
 const toProfile = (raw: RawProfile): Profile => {
-  const template = raw.template ?? 'empty';
+  const template = raw.template ?? (raw.overhaul ? 'overhaul' : 'empty');
   return {
     ...raw,
     template,
@@ -108,7 +113,12 @@ function toMod({ versions, ...raw }: RawMod): Mod {
     summary: from,
     description: from,
     version: latest.label,
-    versions: versions.map(({ id, label }) => ({ id, label })),
+    versions: versions.map(({ id, label, managed, addonTarget }) => ({
+      id,
+      label,
+      managed,
+      addonTarget,
+    })),
     gameVersion: null,
     compatibility: latest.compatibility,
     categories: [],
@@ -220,6 +230,19 @@ export const createTauriBackend = (): Backend => ({
   restoreBackup: (id, profileId) => call('restore_backup', { id, profileId }),
   planRetention: () => call('plan_retention'),
   removeBackups: (ids) => call('remove_backups', { ids }),
+  pickOverhaul: (folder) => call('pick_overhaul', { folder }),
+  inspectOverhaul: (id, onprogress) =>
+    withProgress(id, onprogress, () => call('inspect_overhaul', { id })),
+  listOverhaulFolder: (id, folder) => call('list_overhaul_folder', { id, folder }),
+  reviewOverhaul: (id, choice) => call('review_overhaul', { id, choice }),
+  planOverhaul: (id, request) => call('plan_overhaul', { id, request }),
+  confirmOverhaul: (id, request) => call('confirm_overhaul', { id, request }),
+  discardOverhaul: (id) => call('discard_overhaul', { id }),
+  createOverhaulProfile: (input) => call('create_overhaul_profile', { input }),
+  getOverhaul: (profileId) => call('get_overhaul', { profileId }),
+  compareBases: (profileId, versionId) => call('compare_bases', { profileId, versionId }),
+  classifyMod: (modId, kind) => call('classify_mod', { modId, kind }),
+  setAddonTarget: (versionId, target) => call('set_addon_target', { versionId, target }),
   // Загрузок приложение ещё не ведёт: список честно пуст.
   listDownloads: async () => [],
   onChanged: (listener) => void listen('installation/changed', listener),

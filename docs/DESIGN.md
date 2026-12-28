@@ -65,6 +65,11 @@
 | `EngineDialog`, `LogDialog` | установка ME3, лог последнего запуска. Открываются через `app.engineOpen` и `app.logOf` |
 | `CreateBackupDialog`, `RestoreDialog`, `PinDialog` | копии сохранений |
 | `Locked`, `SessionNotice` | поля, закрытые на время сессии; строка о сессии над экраном |
+| `OverhaulDialog` | мастер большого мода: источник, состав, требования, предпросмотр. Открывается через `app.pickOverhaul()` |
+| `SourceTree`, `ManifestView`, `SettingsLayers` | дерево источника; манифест сборки; слои настроек с замком у обязательных |
+| `BaseRow`, `StrategyBadges` | «Основа сборки» без ручки и флажка; ME3 Managed, Experimental, Import Only |
+| `BaseConflictDialog`, `BuildDialog` | вторая основа; профиль из установленного. Открываются через `app.baseConflict` и `app.building` |
+| `ModPurpose` | назначение мода и цель дополнения |
 | `IssueActions`, `AccountSelect` | кнопки исправления из ядра; выбор аккаунта |
 
 Готовые классы лежат в `base.css`: `card`, `row`, `stack`, `spread`, `grow`, `muted`, `small`, `clip` (одна строка), `clamp` (две строки).
@@ -80,7 +85,7 @@
 
 ## Данные
 
-Экраны не знают, откуда данные:
+Моды в демо вымышленные, названия настоящих модов в код не попадают. Экраны не знают, откуда данные:
 
 ```
 экран → app (src/lib/app.svelte.ts) → backend (src/lib/api/index.ts) → tauri.ts, в браузере mock.ts

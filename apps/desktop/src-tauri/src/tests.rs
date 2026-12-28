@@ -32,6 +32,7 @@ use crate::{
 mod common;
 use common::Fixture;
 
+mod overhaul;
 #[cfg(target_os = "linux")]
 mod play;
 
@@ -69,6 +70,10 @@ fn write_fixture() {
         ("parts/am_m_1010.partsbnd.dcx", "b"),
     ];
     write_zip(&root, "second.zip", &second);
+    write_zip(&root, "duskfall.zip", overhaul::DUSKFALL);
+    for (path, text) in overhaul::HOLLOW {
+        common::write(root.join("hollow-crown").join(path), text);
+    }
 }
 
 async fn open(fixture: &Fixture) -> Result<Core> {

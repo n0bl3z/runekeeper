@@ -24,6 +24,26 @@ const click =
   (page) =>
     page.getByRole(role, { name }).first().click();
 
+/** Мастер большого мода до нужного шага: 1 — состав, 2 — требования, 3 — предпросмотр. */
+const wizard = (steps) => async (page) => {
+  await click('Импортировать большой мод')(page);
+  await click('Выбрать ZIP', 'menuitem')(page);
+  await page.getByLabel('Точная версия релиза').fill('2.0');
+  await page.getByLabel('Вариант автора').selectOption({ index: 1 });
+  const next = click('Далее');
+  if (steps > 0) {
+    await next(page);
+    await page.getByText('glass.dll').first().waitFor();
+    await page.getByText('Glasswaste').last().waitFor();
+  }
+  if (steps > 1) await next(page);
+  if (steps > 2) {
+    await next(page);
+    await page.getByLabel('Значение combat.damage_scale').selectOption({ index: 2 });
+    await page.getByRole('button', { name: 'Вернуть значение автора' }).waitFor();
+  }
+};
+
 /** [имя файла, адрес, что сделать перед снимком] */
 const screens = [
   ['home', '#/home'],
@@ -33,12 +53,12 @@ const screens = [
   ['profiles', '#/profiles'],
   ['profile-settings', '#/profiles/vanilla', click('Настройки', 'tab')],
   ['profile-history', '#/profiles', click('История', 'tab')],
-  ['doctor', '#/doctor/overhaul'],
+  ['doctor', '#/doctor/heavy'],
   ['doctor-warnings', '#/doctor'],
   ['saves', '#/saves'],
   ['downloads', '#/downloads'],
   ['settings', '#/settings'],
-  ['mod-details', '#/mods/reforged'],
+  ['mod-details', '#/mods/balance'],
   ['mod-long-name', '#/mods/community-fixes'],
   ['dialog-install', '#/browse', click('Установить…')],
   ['dialog-launch', '#/home', click('Играть')],
@@ -75,6 +95,40 @@ const screens = [
       await page.getByText('Пересечения с профилем').waitFor();
     },
   ],
+  ['overhaul-source', '#/mods', wizard(0)],
+  ['overhaul-parts', '#/mods', wizard(1)],
+  ['overhaul-needs', '#/mods', wizard(2)],
+  ['overhaul-preview', '#/mods', wizard(3)],
+  [
+    'overhaul-settings',
+    '#/mods',
+    async (page) => {
+      await wizard(3)(page);
+      await page.getByRole('heading', { name: 'Настройки сборки' }).scrollIntoViewIfNeeded();
+      await page.getByRole('checkbox', { name: /Это большой мод/ }).scrollIntoViewIfNeeded();
+    },
+  ],
+  ['mods-overhaul', '#/mods', (page) => page.getByLabel('Показать').selectOption('overhaul')],
+  ['mod-overhaul-addon', '#/mods/dusk-voices'],
+  ['profile-overhaul', '#/profiles/dusk'],
+  ['profile-overhaul-import-only', '#/profiles/crown'],
+  ['profile-overhaul-settings', '#/profiles/dusk', click('Настройки', 'tab')],
+  ['doctor-overhaul', '#/doctor/crown'],
+  ['dialog-launch-overhaul', '#/profiles/crown', click('Играть')],
+  [
+    'dialog-base-conflict',
+    '#/mods',
+    async (page) => {
+      await page.locator('.bar select').nth(1).selectOption('dusk');
+      await page
+        .locator('.outside li', { hasText: 'Полая корона' })
+        .getByRole('button', { name: 'Добавить в профиль' })
+        .click();
+      await click('Посмотреть конфликты')(page);
+      await page.getByText('regulation.bin').waitFor();
+    },
+  ],
+  ['dialog-build', '#/mods/hollow-crown', click('Создать профиль из установленного')],
   ['dialog-create-profile', '#/profiles', click('Создать профиль')],
   [
     'dialog-delete',
