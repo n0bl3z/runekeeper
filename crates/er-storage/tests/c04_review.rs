@@ -17,13 +17,16 @@ async fn raw(path: &Path) -> SqliteConnection {
     SqliteConnection::connect_with(&options).await.unwrap()
 }
 
-/// База прошлой версии приложения: миграции до 0007 и незавершённая сессия.
-async fn old_database(dir: &Path) -> (PathBuf, Uuid) {
+/// База прошлой версии приложения без указанных миграций и незавершённая сессия.
+async fn old_database(dir: &Path, without: &[&str]) -> (PathBuf, Uuid) {
     let migrations = dir.join("migrations");
     std::fs::create_dir(&migrations).unwrap();
     for item in std::fs::read_dir("migrations").unwrap() {
         let item = item.unwrap();
-        if item.file_name() != "0009_proxy.sql" {
+        if !without
+            .iter()
+            .any(|v| item.file_name().to_str().unwrap().starts_with(v))
+        {
             std::fs::copy(item.path(), migrations.join(item.file_name())).unwrap();
         }
     }
@@ -81,9 +84,9 @@ async fn old_database(dir: &Path) -> (PathBuf, Uuid) {
 #[tokio::test]
 async fn migration_keeps_data_and_guards_the_journal() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, id) = old_database(dir.path()).await;
+    let (path, id) = old_database(dir.path(), &["0008", "0009", "0010", "0011"]).await;
     let db = Storage::open(&path).await.unwrap();
-    assert!(dir.path().join("db.before-0009.bak").is_file());
+    assert!(dir.path().join("db.before-0008.bak").is_file());
     assert_eq!(db.profiles().await.unwrap().len(), 1);
     let mut open = db.unfinished_sessions().await.unwrap();
     assert_eq!((open.len(), open[0].id), (1, id));
@@ -108,43 +111,58 @@ async fn migration_keeps_data_and_guards_the_journal() {
     assert!(bad.is_empty());
 }
 
-/// R9. База уже с 0009, затем приходит 0008 из ветки history-delete (её SQL передаётся путём).
+/// R9. База открывалась сборкой, где 0009 уже была, а 0008 ещё нет.
 #[tokio::test]
-#[ignore = "C04-REVIEW R9, нужен RK_0008=<путь к 0008_snapshot_removal.sql>"]
 async fn r9_late_0008_erases_the_journal() {
-    let dir = tempfile::tempdir().unwrap();
-    let (path, id) = old_database(dir.path()).await;
-    let db = Storage::open(&path).await.unwrap();
-    db.record_proxy(id, "{}").await.unwrap();
-    db.close().await;
+    for without in [&["0008", "0010", "0011"][..], &["0008", "0011"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, id) = old_database(dir.path(), without).await;
+        let mut old = raw(&path).await;
+        for sql in [
+            "INSERT INTO proxy_journal SELECT id, '{}' FROM launch_sessions WHERE status='running'",
+            "INSERT INTO proxy_backups SELECT id, 'a.ini', 'h', x'01' FROM launch_sessions WHERE status='running'",
+        ] {
+            old.execute(sql).await.unwrap();
+        }
+        old.close().await.unwrap();
 
-    let all = dir.path().join("all");
-    std::fs::create_dir(&all).unwrap();
-    for item in std::fs::read_dir("migrations").unwrap() {
-        let item = item.unwrap();
-        std::fs::copy(item.path(), all.join(item.file_name())).unwrap();
-    }
-    let late = std::env::var_os("RK_0008").expect("RK_0008");
-    std::fs::copy(late, all.join("0008_snapshot_removal.sql")).unwrap();
-    // Как в Storage::open: внешние ключи включены.
-    let options = SqliteConnectOptions::new()
-        .filename(&path)
-        .foreign_keys(true);
-    let mut next = SqliteConnection::connect_with(&options).await.unwrap();
-    Migrator::new(all)
-        .await
-        .unwrap()
-        .run(&mut next)
-        .await
-        .unwrap();
-    let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM proxy_journal")
-        .fetch_one(&mut next)
-        .await
-        .unwrap();
-    let trigger: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name = 'proxy_pending'")
-            .fetch_one(&mut next)
+        let db = Storage::open(&path).await.unwrap();
+        assert_eq!(db.proxy_journal(id).await.unwrap().as_deref(), Some("{}"));
+        assert_eq!(db.proxy_config(id, "a.ini").await.unwrap().unwrap(), [1]);
+        let mut open = db.unfinished_sessions().await.unwrap();
+        open[0].status = SessionStatus::Completed;
+        assert!(db.update_session(&open[0]).await.is_err(), "триггер");
+        // Внешние ключи снова работают: журнал уходит вместе с сессией.
+        db.finish_proxy(id).await.unwrap();
+        db.update_session(&open[0]).await.unwrap();
+        db.delete_profile(open[0].profile_id).await.unwrap();
+        assert!(db.proxy_config(id, "a.ini").await.unwrap().is_none());
+        db.close().await;
+
+        let mut next = raw(&path).await;
+        let bad: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(&mut next)
             .await
             .unwrap();
-    assert_eq!((journal, trigger), (1, 1), "записей журнала и триггеров");
+        assert!(bad.is_empty());
+        let trigger: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name = 'proxy_pending'")
+                .fetch_one(&mut next)
+                .await
+                .unwrap();
+        assert_eq!(trigger, 1);
+    }
+}
+
+/// 0008 → 0009 → 0010 → 0011 на базе night-build с данными.
+#[tokio::test]
+async fn night_build_database_is_upgraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, id) = old_database(dir.path(), &["0009", "0010", "0011"]).await;
+    let db = Storage::open(&path).await.unwrap();
+    assert!(dir.path().join("db.before-0009.bak").is_file());
+    db.record_proxy(id, "{}").await.unwrap();
+    let mut open = db.unfinished_sessions().await.unwrap();
+    open[0].status = SessionStatus::Failed;
+    assert!(db.update_session(&open[0]).await.is_err());
 }

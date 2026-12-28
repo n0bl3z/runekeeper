@@ -656,7 +656,14 @@ export interface LaunchPlan {
   proxy?: {
     root: string;
     confirmation: string;
-    files: { source: string; name: string; sha256: string; keepExisting: boolean }[];
+    files: {
+      source: string;
+      name: string;
+      sha256: string;
+      keepExisting: boolean;
+      /** Хеш файла мода, вместо которого ставятся настройки с прошлой игры. */
+      base?: string | null;
+    }[];
   } | null;
   /** Чужие DLL в папке игры: имя и SHA-256. remembered — на этот состав уже согласились. */
   foreignDlls?: { files: [string, string][]; confirmation: string; remembered: boolean } | null;
@@ -693,6 +700,15 @@ export interface Session {
   /** Сессия не завершена, и за ней никто не следит. */
   needsRecovery: boolean;
   proxyFiles?: string[];
+  /** Что с папкой игры, пока сессия требует восстановления. null — в ней ничего нашего нет. */
+  proxy?: ProxyReport | null;
+}
+
+export interface ProxyReport {
+  folder: string;
+  state: 'found' | 'missing' | 'other' | 'unreadable' | 'journal_damaged';
+  files: { path: string; state: 'placed' | 'changed' | 'kept_changed' | 'unknown' }[];
+  digest: string;
 }
 
 export type Verdict = 'works' | 'broken' | 'unclear';
@@ -903,6 +919,10 @@ export interface Backend {
   recoverSession(): Promise<{ finished: Session[]; issues: Issue[] }>;
   /** Закрывает сессию без копии сохранения. Только после подтверждения. */
   dismissSession(id: Id): Promise<void>;
+  /** Закрывает сессию, оставив в папке игры файлы из показанного отчёта. */
+  leaveSessionFiles(id: Id, digest: string): Promise<void>;
+  /** Забыть настройки, которые плагины изменили в этом профиле. */
+  resetProxySettings(profileId: Id): Promise<void>;
   getSessionLog(profileId: Id): Promise<SessionLog | null>;
   listAccounts(profileId: Id): Promise<Accounts>;
   listBackups(): Promise<SaveBackup[]>;

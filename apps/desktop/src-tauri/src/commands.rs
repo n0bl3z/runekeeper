@@ -118,6 +118,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         list_sessions,
         recover_session,
         dismiss_session,
+        leave_session_files,
+        reset_proxy_settings,
         get_session_log,
         list_accounts,
         list_backups,
@@ -636,6 +638,23 @@ async fn dismiss_session<R: Runtime>(
     id: Uuid,
 ) -> Result<()> {
     app.core().await?.dismiss_session(id, emitter(handle)).await
+}
+
+/// `digest` — из показанного отчёта о папке игры.
+#[tauri::command]
+async fn leave_session_files<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    id: Uuid,
+    digest: String,
+) -> Result<()> {
+    let core = app.core().await?;
+    core.leave_session_files(id, &digest, emitter(handle)).await
+}
+
+#[tauri::command]
+async fn reset_proxy_settings(app: State<'_, App>, profile_id: Uuid) -> Result<()> {
+    app.core().await?.reset_proxy_settings(profile_id).await
 }
 
 #[tauri::command]

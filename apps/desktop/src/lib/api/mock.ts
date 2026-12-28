@@ -1026,8 +1026,17 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
             profileId: 'friends',
             installationId: 'inst-steam',
             status: scenario === 'session' ? 'running' : 'recovery_required',
-            errorCode: scenario === 'session' ? null : 'GAME_STATE_UNKNOWN',
+            errorCode: scenario === 'session' ? null : 'PROXY_CHANGED',
             needsRecovery: scenario === 'recovery',
+            proxy:
+              scenario === 'recovery'
+                ? {
+                    folder: '/demo/SteamLibrary/steamapps/common/ELDEN RING/Game',
+                    state: 'found',
+                    files: [{ path: 'dxgi.dll', state: 'changed' }],
+                    digest: 'demo',
+                  }
+                : null,
           },
         ]
       : [];
@@ -1769,6 +1778,11 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       }),
     listSessions: () => reply(() => sessions),
     recoverSession: () => reply(() => ({ finished: [], issues: [] })),
+    leaveSessionFiles: (id) =>
+      reply(() => {
+        sessions = sessions.filter((s) => s.id !== id);
+      }),
+    resetProxySettings: () => reply(() => {}),
     dismissSession: (id) =>
       reply(() => {
         sessions = sessions.filter((s) => s.id !== id);

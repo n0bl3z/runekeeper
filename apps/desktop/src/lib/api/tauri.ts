@@ -253,6 +253,8 @@ export const createTauriBackend = (): Backend => ({
   listSessions: () => call('list_sessions'),
   recoverSession: () => call('recover_session'),
   dismissSession: (id) => call('dismiss_session', { id }),
+  leaveSessionFiles: (id, digest) => call('leave_session_files', { id, digest }),
+  resetProxySettings: (profileId) => call('reset_proxy_settings', { profileId }),
   getSessionLog: (profileId) => call('get_session_log', { profileId }),
   async listAccounts(profileId) {
     type Raw = Omit<Accounts, 'accounts'> & {

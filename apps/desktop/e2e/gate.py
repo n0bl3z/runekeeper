@@ -676,6 +676,44 @@ def scenario_proxy(g):
     assert tree(game) == before
     g.ok("proxy: согласие, рецепт, окружение, перезапуск при живой игре, восстановление по хешам")
 
+    def play(saved):
+        (g.ctl / "stop").unlink(missing_ok=True)
+        win.click("Главная")
+        win.click("Играть")
+        win.see("Команда запуска")
+        win.check("Временно разместить proxy-DLL")
+        win.see("Временные файлы в папке игры")
+        assert ("Ваши настройки с прошлой игры" in win.text()) == saved
+        win.check("Я прочитал предупреждения")
+        win.click("Запустить игру")
+        g.running()
+
+    # Плагин сохранил настройки: папка чистая без вопросов, следующий запуск ставит их снова.
+    play(saved=False)
+    (game / "screen.ini").write_bytes(b"quality=9")
+    g.stop()
+    g.finished()
+    assert tree(game) == before
+    play(saved=True)
+    assert (game / "screen.ini").read_bytes() == b"quality=9"
+    g.ok("proxy: настройки, изменённые во время игры, сохранены для профиля и поставлены снова")
+
+    # Изменённая DLL ждёт решения человека. Остальное убрано, экран называет папку и файл.
+    (game / "dxgi.dll").write_bytes(b"changed")
+    g.stop()
+    win.see("В папке игры остались временные файлы", 40)
+    assert str(game) in win.text() and "Файлы игры не затронуты" not in win.text()
+    assert not (game / "screen.ini").exists()
+    win.shot("proxy-recovery")
+    win.click("Оставить файлы и закрыть…")
+    win.see("Оставить файлы в папке игры?")
+    win.click("Оставить и закрыть сессию")
+    win.see("Активный профиль", 40)
+    assert (game / "dxgi.dll").read_bytes() == b"changed"
+    (game / "dxgi.dll").unlink()
+    assert tree(game) == before
+    g.ok("proxy: изменённая DLL не тронута, сессия закрыта по решению человека")
+
 
 def scenario_ownproxy(g):
     win = g.win

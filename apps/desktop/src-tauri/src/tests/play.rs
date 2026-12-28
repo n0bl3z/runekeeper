@@ -12,7 +12,7 @@ use std::{
 };
 
 use er_core::{EngineStatus, EngineVersion, Relation, Sha256, search::Verdict};
-use er_launch::{LaunchRequest, Launcher, Timing};
+use er_launch::{FolderState, LaunchRequest, Launcher, Timing};
 use flate2::{Compression, write::GzEncoder};
 use uuid::Uuid;
 
@@ -798,4 +798,30 @@ async fn own_proxy_is_added_switched_updated_and_removed() {
     assert!(!place.exists());
     let found = core.preflight(&request, quiet).await.unwrap();
     assert!(found.plan.unwrap().proxy.is_none());
+}
+
+/// Одна нечитаемая запись не прячет список сессий, и закрыть её можно из окна.
+#[tokio::test]
+async fn damaged_journal_is_reported_and_can_be_closed() {
+    let env = Env::new().await;
+    let core = &env.core;
+    core.start_session(&env.request(env.modded), env.emit())
+        .await
+        .unwrap();
+    env.until("running").await;
+    let id = core.sessions().await.unwrap()[0].id;
+    core.db.record_proxy(id, "{}").await.unwrap();
+    env.stop();
+    env.until("recovery_required").await;
+    let found = core.sessions().await.unwrap();
+    assert!(found[0].needs_recovery && found[0].proxy_files.is_empty());
+    assert_eq!(found[0].error_code.as_deref(), Some("PROXY_JOURNAL"));
+    let report = found[0].proxy.as_ref().unwrap();
+    assert_eq!(report.state, FolderState::JournalDamaged);
+    let stale = core.leave_session_files(id, "нет", env.emit()).await;
+    assert_eq!(stale.unwrap_err().code, "PLAN_EXPIRED");
+    core.leave_session_files(id, &report.digest, env.emit())
+        .await
+        .unwrap();
+    assert!(core.sessions().await.unwrap().is_empty());
 }

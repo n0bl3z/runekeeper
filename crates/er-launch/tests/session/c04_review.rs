@@ -1,6 +1,5 @@
 //! Независимая проверка C04 (docs/testing/C04-REVIEW.md).
-//! Тесты с #[ignore] описывают нужное поведение и на ffd2ae9 падают: это найденные ошибки.
-//! `cargo test --locked -p er-launch --test session c04_review -- --ignored`
+//! На ffd2ae9 тесты r1–r8 падали: это найденные ошибки. Двум с #[ignore] нужен `unshare -Urm`.
 use super::*;
 
 const DLL: &str = "dxgi.dll";
@@ -19,7 +18,7 @@ async fn fixture(files: &[(&str, &str)], keep: &[&str]) -> (Env, LaunchRequest) 
     let recipe = json!({"requiresGameRoot": true, "files": hashes, "keepExisting": keep});
     add(&env, files, &recipe.to_string()).await;
     let mut req = env.request(&env.profile);
-    req.proxy = Some(String::new());
+    req.mod_proxies = true;
     let preview = env.launcher.preflight(&env.found, &req).await.unwrap();
     let plan = preview
         .plan
@@ -64,7 +63,7 @@ async fn pair() -> (Env, LaunchRequest) {
 }
 
 /// Игра запущена и замечена, затем лаунчер «упал», а игра закрылась. Файлы ещё в Game.
-async fn abandoned(env: &Env, req: &LaunchRequest) -> SessionRecord {
+pub(super) async fn abandoned(env: &Env, req: &LaunchRequest) -> SessionRecord {
     let session = env
         .launcher
         .start(&env.found, req, &mut |_| {})
@@ -88,6 +87,10 @@ async fn abandoned(env: &Env, req: &LaunchRequest) -> SessionRecord {
 
 /// Всё, что человек может нажать: восстановление и закрытие сессии.
 async fn stuck(env: &Env, id: Uuid) -> String {
+    // Уже закрыта прошлым вызовом: повторять нечего.
+    if env.db.session(id).await.unwrap().status.is_finished() {
+        return String::new();
+    }
     let retry = match env.recover().await {
         Recovered::Finished(_) => return String::new(),
         other => format!("{other:?}"),
@@ -106,7 +109,6 @@ fn wipe(root: &Path) {
 
 // R1. st_dev не постоянен: на btrfs, overlayfs, LVM и внешних дисках меняется между загрузками.
 #[tokio::test]
-#[ignore = "C04-REVIEW R1"]
 async fn r1_device_number_after_reboot() {
     let (env, req) = pair().await;
     let id = abandoned(&env, &req).await.id;
@@ -168,7 +170,7 @@ async fn r1_remount() {
     };
     let before = mount();
     let mut req = env.request(&env.profile);
-    req.proxy = Some(String::new());
+    req.mod_proxies = true;
     let plan = env.launcher.preflight(&env.found, &req).await.unwrap();
     let plan = plan.plan.unwrap_or_else(|| panic!("{:?}", plan.checks));
     req.proxy = Some(plan.proxy.unwrap().confirmation.to_string());
@@ -187,7 +189,6 @@ async fn r1_remount() {
 
 // R2. Игру удалили: возвращать нечего, но сессия не закрывается никогда.
 #[tokio::test]
-#[ignore = "C04-REVIEW R2"]
 async fn r2_game_removed() {
     let (env, req) = pair().await;
     let id = abandoned(&env, &req).await.id;
@@ -198,7 +199,6 @@ async fn r2_game_removed() {
 
 // R2. Steam удалил свои файлы, а чужие ему DLL оставил.
 #[tokio::test]
-#[ignore = "C04-REVIEW R2"]
 async fn r2_exe_removed_but_our_files_left() {
     let (env, req) = pair().await;
     let id = abandoned(&env, &req).await.id;
@@ -213,7 +213,6 @@ async fn r2_exe_removed_but_our_files_left() {
 
 // R3. Библиотеку перенесли в соседнюю папку и оставили ссылку. Поиск это поддерживает.
 #[tokio::test]
-#[ignore = "C04-REVIEW R3"]
 async fn r3_library_moved_with_link() {
     let (env, req) = pair().await;
     let id = abandoned(&env, &req).await.id;
@@ -232,7 +231,7 @@ async fn r3_library_moved_with_link() {
     assert!(first.is_empty(), "{first}\nпосле ручной уборки: {second}");
 }
 
-fn replace_engine(env: &Env, text: &str) {
+pub(super) fn replace_engine(env: &Env, text: &str) {
     let engine = env.workspace.tools_dir().join("me3/bin/me3");
     let script = env.fx.root.join("script");
     fs::write(&script, text).unwrap();
@@ -272,7 +271,6 @@ async fn r4_launcher_lingers_without_proxy() {
 }
 
 #[tokio::test]
-#[ignore = "C04-REVIEW R4"]
 async fn r4_launcher_lingers_with_proxy() {
     let end = lingering(true).await;
     assert_eq!((end.status, end.error_code), (Status::Completed, None));
@@ -281,7 +279,6 @@ async fn r4_launcher_lingers_with_proxy() {
 // R5. Чужой файл появился между проверкой и публикацией. Он цел, но считается нашей изменённой
 // DLL: сессия требует убрать его, а уже размещённый screen.ini остаётся в Game.
 #[tokio::test]
-#[ignore = "C04-REVIEW R5"]
 async fn r5_foreign_file_wins_the_race() {
     for attempt in 0..30 {
         let (env, req) = pair().await;
@@ -322,7 +319,6 @@ async fn r5_foreign_file_wins_the_race() {
 
 // R6. Конфликт одной DLL не должен оставлять в Game остальные.
 #[tokio::test]
-#[ignore = "C04-REVIEW R6"]
 async fn r6_one_conflict_keeps_other_dlls() {
     let (env, req) = fixture(&[("d3d11.dll", "one"), (DLL, "two")], &[]).await;
     let id = abandoned(&env, &req).await.id;
@@ -333,7 +329,6 @@ async fn r6_one_conflict_keeps_other_dlls() {
 
 // R7. Плагин сам переписал свой конфиг, как делает это с настройками при выходе.
 #[tokio::test]
-#[ignore = "C04-REVIEW R7"]
 async fn r7_plugin_saves_its_settings() {
     let (env, req) = pair().await;
     let ini = env.game.game_root.join("screen.ini");
@@ -345,13 +340,29 @@ async fn r7_plugin_saves_its_settings() {
         .await
         .unwrap();
     let end = env.play(session).await.0;
-    assert_eq!(fs::read(&ini).unwrap(), b"changed");
     assert_eq!((end.status, end.error_code), (Status::Completed, None));
+    // Решение владельца: настройки уходят в хранилище профиля, папка игры чистая, а следующий
+    // запуск ставит их снова.
+    assert!(!ini.exists() && !env.game.game_root.join(DLL).exists());
+    env.set("game.sh", GAME);
+    let _ = fs::remove_file(env.ctl.join("stop"));
+    let mut req = env.request(&env.profile);
+    req.mod_proxies = true;
+    let found = env.launcher.preflight(&env.found, &req).await.unwrap();
+    let plan = found.plan.unwrap().proxy.unwrap();
+    req.proxy = Some(plan.confirmation.to_string());
+    let session = env
+        .launcher
+        .start(&env.found, &req, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&ini).unwrap(), b"changed");
+    assert_eq!(env.play(session).await.0.status, Status::Completed);
+    assert!(!ini.exists());
 }
 
 // R8. Жёсткая ссылка от программы копирования: содержимое и владелец те же.
 #[tokio::test]
-#[ignore = "C04-REVIEW R8"]
 async fn r8_hard_link() {
     let (env, req) = pair().await;
     let id = abandoned(&env, &req).await.id;
@@ -595,7 +606,7 @@ async fn ok_hostile_recipe_names() {
         let recipe = json!({"requiresGameRoot": true, "files": {DLL: hash, name: hash}});
         add(&env, &[(DLL, "x")], &recipe.to_string()).await;
         let mut req = env.request(&env.profile);
-        req.proxy = Some(String::new());
+        req.mod_proxies = true;
         assert!(
             env.blockers(&req).await.contains(&"PROXY_RECIPE"),
             "{name:?}"
@@ -618,7 +629,7 @@ async fn ok_child_environment() {
     replace_engine(&env, &FAKE.replace(r#"mode="$(cat"#, line));
     let before = std::env::var("WINEDLLOVERRIDES").ok();
     let mut req = env.request(&env.profile);
-    req.proxy = Some(String::new());
+    req.mod_proxies = true;
     let plan = env.launcher.preflight(&env.found, &req).await.unwrap();
     let plan = plan.plan.unwrap_or_else(|| panic!("{:?}", plan.checks));
     req.proxy = Some(plan.proxy.unwrap().confirmation.to_string());
@@ -687,7 +698,7 @@ async fn ok_disk_full_while_copying() {
         root.to_str().unwrap(),
     ]);
     let mut req = env.request(&env.profile);
-    req.proxy = Some(String::new());
+    req.mod_proxies = true;
     let plan = env.launcher.preflight(&env.found, &req).await.unwrap();
     let plan = plan.plan.unwrap_or_else(|| panic!("{:?}", plan.checks));
     req.proxy = Some(plan.proxy.unwrap().confirmation.to_string());

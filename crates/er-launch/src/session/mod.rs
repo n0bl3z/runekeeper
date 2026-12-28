@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 pub use preflight::{Action, Check, LaunchRequest, Preflight, SessionPlan};
 pub use process::{GameGuard, ProcessSource, SystemProcesses};
+pub use proxy::{FolderState, LeftFile, LeftState, ProxyReport};
 
 use crate::saves::{
     FsSyncChecker, GameProcessChecker, GameProcessState, SaveAccountCandidate, SaveLocation,
@@ -351,6 +352,26 @@ impl Launcher {
     /// Закрывает сессию без копии сейва по явному решению пользователя, например когда prefix удалён
     /// и `recover` завершить её не может. Отказывает, если игра или ME3 ещё могут работать.
     pub async fn dismiss(&self, id: Uuid, observe: Observer<'_>) -> Result<SessionRecord> {
+        self.close(id, None, observe).await
+    }
+
+    /// Закрывает сессию, а временные файлы оставляет в папке игры. `digest` — из показанного
+    /// `proxy_report`: если с тех пор что-то изменилось, решение нужно принять заново.
+    pub async fn leave_files(
+        &self,
+        id: Uuid,
+        digest: &str,
+        observe: Observer<'_>,
+    ) -> Result<SessionRecord> {
+        self.close(id, Some(digest), observe).await
+    }
+
+    async fn close(
+        &self,
+        id: Uuid,
+        leave: Option<&str>,
+        observe: Observer<'_>,
+    ) -> Result<SessionRecord> {
         let installation_id = self.db.session(id).await?.installation_id;
         let lock = lock_session(&self.workspace, installation_id)?
             .ok_or_else(|| session_active(installation_id))?;
@@ -376,6 +397,25 @@ impl Launcher {
                 "Закройте Elden Ring и ME3 и повторите",
             ));
         }
+        if let Some(report) = proxy::inspect(&self.db, id, &game).await? {
+            if leave.is_some_and(|digest| digest != report.digest) {
+                return Err(Error::new(
+                    "PLAN_EXPIRED",
+                    "Папка игры изменилась",
+                    id,
+                    "Посмотрите новый список файлов и повторите",
+                ));
+            }
+            // Папки нет, убирать нечего. Это явное решение человека, а не вывод программы.
+            if leave.is_some() || report.state == proxy::FolderState::Missing {
+                self.db.finish_proxy(id).await?;
+            }
+        }
+        let code = if leave.is_some() {
+            "FILES_LEFT"
+        } else {
+            "DISMISSED"
+        };
         let mut session = Session {
             launcher: self.clone(),
             record,
@@ -383,9 +423,7 @@ impl Launcher {
             child: None,
             _lock: lock,
         };
-        session
-            .end(Status::Failed, Some("DISMISSED"), observe)
-            .await?;
+        session.end(Status::Failed, Some(code), observe).await?;
         Ok(session.record)
     }
 
@@ -565,7 +603,12 @@ impl Launcher {
             .flatten()
             .any(is_alive)
         {
-            return Err(start_timeout_error(record.id));
+            return Err(Error::new(
+                "LAUNCHER_STILL_RUNNING",
+                "Игра закрыта, но ME3 или Proton ещё работает",
+                record.id,
+                "Дождитесь их завершения или закройте их окна, затем повторите восстановление",
+            ));
         }
         proxy::restore(&self.db, record.id, &game).await
     }
@@ -652,7 +695,20 @@ impl Session {
                 game_gone = None;
                 continue;
             }
-            if game_gone.get_or_insert_with(Instant::now).elapsed() >= timing.settle {
+            let gone = game_gone.get_or_insert_with(Instant::now).elapsed();
+            if gone >= timing.settle {
+                // ME3 и Proton могут дорабатывать после игры, а файлы убираются только после них.
+                if launcher_gone.is_none()
+                    && gone < timing.start_timeout
+                    && self
+                        .launcher
+                        .db
+                        .proxy_journal(self.record.id)
+                        .await?
+                        .is_some()
+                {
+                    continue;
+                }
                 self.clean(observe).await?;
                 return Ok(self.record);
             }

@@ -557,6 +557,61 @@ test('незавершённая сессия занимает Главную, �
   await see(t.home.blocked);
 });
 
+test('восстановление честно называет файлы в папке игры и даёт выход из любого состояния', async () => {
+  const lost = (state: string, files: unknown[]) =>
+    session('recovery_required', {
+      errorCode: 'PROXY_CHANGED',
+      needsRecovery: true,
+      proxyFiles: ['dxgi.dll'],
+      proxy: { folder: '/game/Game', state, files, digest: `seen-${state}` },
+    });
+  const changed = [{ path: 'dxgi.dll', state: 'changed' }];
+  commands.recover_session = () => ({ finished: [], issues: [] });
+  commands.list_sessions = () => [lost('found', changed)];
+  open();
+  await see(t.recovery.states.found);
+  expect(text()).toContain('/game/Game');
+  expect(text()).toContain(t.recovery.files.changed);
+  // Прежний текст здесь был бы неправдой.
+  expect(text()).not.toContain(t.recovery.body);
+  expect(button(t.recovery.dismiss)).toBeUndefined();
+
+  for (const [state, files] of [
+    ['other', [{ path: 'dxgi.dll', state: 'unknown' }]],
+    ['unreadable', []],
+    ['journal_damaged', []],
+  ] as const) {
+    commands.list_sessions = () => [lost(state, [...files])];
+    button(t.recovery.retry).click();
+    await see(t.recovery.states[state]);
+    expect(button(t.recovery.leave)).toBeDefined();
+    expect(button(t.recovery.dismiss)).toBeUndefined();
+  }
+  commands.list_sessions = () => [lost('missing', [{ path: 'dxgi.dll', state: 'unknown' }])];
+  button(t.recovery.retry).click();
+  await see(t.recovery.states.missing);
+  expect(button(t.recovery.leave)).toBeUndefined();
+  button(t.recovery.dismiss).click();
+  await see(t.recovery.dismissMissing);
+  button(t.common.cancel).click();
+
+  commands.list_sessions = () => [lost('found', changed)];
+  button(t.recovery.retry).click();
+  await see(t.recovery.states.found);
+  commands.leave_session_files = () => {
+    commands.list_sessions = () => [];
+    return null;
+  };
+  button(t.recovery.leave).click();
+  await see(t.recovery.leaveBody('/game/Game'));
+  button(t.recovery.leaveAction).click();
+  await see(t.home.blocked);
+  expect(calls).toContainEqual([
+    'leave_session_files',
+    { id: lost('', []).id, digest: 'seen-found' },
+  ]);
+});
+
 test('ME3 ставится только по кнопке, ошибка хеша видна, отмена доходит до ядра', async () => {
   commands.analyze_profile = () => [
     {

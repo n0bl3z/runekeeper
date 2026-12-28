@@ -11,6 +11,8 @@ use super::*;
 #[path = "../../../../../er-storage/tests/common/mod.rs"]
 mod fixture;
 
+const OWNER_ID: Uuid = Uuid::from_u128(1);
+
 pub(super) fn checkpoint() {
     static STEP: AtomicUsize = AtomicUsize::new(0);
     if let Ok(wanted) = std::env::var("RK_PROXY_CRASH_AT")
@@ -61,15 +63,23 @@ fn restrictive_recipe_and_root() {
 #[test]
 fn every_journal_transition_survives_abort() {
     // Две папки, копия конфига, три публикации, проверка, три уборки, две папки и закрытие.
-    assert_eq!(abort_everywhere(false), 4 + 2 + 3 * 4 + 1 + 3 * 4 + 4 + 1);
+    assert_eq!(
+        abort_everywhere(false, false),
+        4 + 2 + 3 * 4 + 1 + 3 * 4 + 4 + 1
+    );
     // Плюс намерение и публикация при возврате убранного конфига.
     assert_eq!(
-        abort_everywhere(true),
+        abort_everywhere(true, false),
+        4 + 2 + 3 * 4 + 1 + 3 * 4 + 2 + 4 + 1
+    );
+    // Плюс запись каждой из двух изменённых настроек.
+    assert_eq!(
+        abort_everywhere(false, true),
         4 + 2 + 3 * 4 + 1 + 3 * 4 + 2 + 4 + 1
     );
 }
 
-fn abort_everywhere(config_removed: bool) -> usize {
+fn abort_everywhere(config_removed: bool, settings: bool) -> usize {
     let mut steps = 0;
     for n in 1..=64 {
         let folder = tempfile::tempdir().unwrap();
@@ -84,6 +94,7 @@ fn abort_everywhere(config_removed: bool) -> usize {
             .env("RK_PROXY_CRASH_AT", n.to_string())
             .env("RK_PROXY_TEST_ROOT", path)
             .env("RK_PROXY_REMOVE", config_removed.to_string())
+            .env("RK_PROXY_SETTINGS", settings.to_string())
             .stdout(std::process::Stdio::null())
             .status()
             .unwrap();
@@ -109,6 +120,15 @@ fn abort_everywhere(config_removed: bool) -> usize {
                 for name in ["keep.ini", "eldenring.exe"] {
                     assert_eq!(fs::read_to_string(game.game_root.join(name)).unwrap(), name);
                 }
+                if path.join("changed").exists() {
+                    // Сессия закрыта, значит, изменённые настройки уже в хранилище.
+                    let profile = db.profiles().await.unwrap()[0].id;
+                    assert_eq!(db.proxy_settings(profile).await.unwrap().len(), 2, "{n}");
+                    for name in ["new.ini", "fx/sub/a.fx"] {
+                        let saved = db.proxy_settings_contents(profile, OWNER_ID, name).await;
+                        assert_eq!(saved.unwrap().unwrap(), b"tuned", "{n}");
+                    }
+                }
                 db.close().await;
             });
     }
@@ -126,7 +146,30 @@ async fn helper() {
     if std::env::var("RK_PROXY_REMOVE").is_ok_and(|v| v == "true") {
         fs::remove_file(game.game_root.join("keep.ini")).unwrap();
     }
+    if std::env::var("RK_PROXY_SETTINGS").is_ok_and(|v| v == "true") {
+        // Один файл переписан на месте, другой заменён новым, как при сохранении через rename.
+        fs::write(game.game_root.join("new.ini"), "tuned").unwrap();
+        fs::write(path.join("tuned"), "tuned").unwrap();
+        fs::rename(path.join("tuned"), game.game_root.join("fx/sub/a.fx")).unwrap();
+        fs::write(path.join("changed"), "").unwrap();
+    }
     restore(&db, id, &game).await.unwrap();
+}
+
+/// Имя заняли между проверкой и публикацией: чужой файл остаётся, наш не появляется.
+#[test]
+fn publish_never_replaces_a_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("dxgi.dll");
+    fs::write(&path, "foreign").unwrap();
+    let inode = path.metadata().unwrap().ino();
+    let dir = open(folder.path(), OFlags::RDONLY | OFlags::DIRECTORY).unwrap();
+    let mut tmp = unnamed(&dir).unwrap();
+    tmp.write_all(b"ours").unwrap();
+    let error = publish(&dir, &tmp, "dxgi.dll").unwrap_err();
+    assert_eq!(error.code, "PROXY_OCCUPIED");
+    assert_eq!(fs::read(&path).unwrap(), b"foreign");
+    assert_eq!(path.metadata().unwrap().ino(), inode);
 }
 
 /// Изменённый конфиг не трогаем. Когда его убрали, возвращаем оригинал из копии.
@@ -190,6 +233,8 @@ async fn setup(path: &Path) -> (Storage, Uuid, GameInstallation, ProxyPlan) {
                 size: name.len() as u64,
                 sha256: Sha256::of(name.as_bytes()),
                 keep_existing: name == "keep.ini",
+                owner: OWNER_ID,
+                base: None,
             }
         })
         .collect();
@@ -200,6 +245,9 @@ async fn setup(path: &Path) -> (Storage, Uuid, GameInstallation, ProxyPlan) {
     };
     (db, id, game, plan)
 }
+
+/// Точек обрыва у `helper` вместе с возвратом конфига.
+const STEPS: usize = 38;
 
 /// C04-REVIEW, пункт 2: восстановление само обрывается на каждом шаге, затем ещё раз.
 #[test]
@@ -223,11 +271,12 @@ fn aborted_recovery_is_aborted_again() {
     let work = || {
         loop {
             let n = next.fetch_add(1, Ordering::SeqCst);
-            if n >= 44 {
+            // Больше точек, чем у автора на момент проверки: добавились вложенные папки.
+            if n >= 2 * STEPS {
                 break;
             }
-            let (removed, first) = (n >= 22, n % 22 + 1);
-            for second in 1..=14 {
+            let (removed, first) = (n >= STEPS, n % STEPS + 1);
+            for second in 1..=40 {
                 let folder = tempfile::tempdir().unwrap();
                 let path = folder.path();
                 if run("session::proxy::linux::crash::helper", first, path, removed) {
@@ -285,9 +334,14 @@ fn user_wine_rules_are_never_replaced() {
         ("*=b", None),
         ("dxgi=", None),
         ("dxgi", None),
-        // R10: то же самое правило в полной записи Wine тоже отклоняется.
-        ("dxgi=native,builtin", None),
+        // R10: то же правило в полной записи Wine принимается без изменений.
+        ("dxgi=native,builtin", Some("dxgi=native,builtin")),
+        ("dxgi=Native , Builtin", Some("dxgi=Native , Builtin")),
+        ("dxgi=builtin,native", None),
     ] {
         assert_eq!(merge(old).as_deref(), new, "{old:?}");
     }
+    // Ошибка в среде человека не выдаётся за ошибку рецепта.
+    let error = super::super::merge("WINEDLLOVERRIDES", Some("dxgi"), "dxgi=n,b");
+    assert_eq!(error.unwrap_err().code, "PROXY_ENV_CONFLICT");
 }

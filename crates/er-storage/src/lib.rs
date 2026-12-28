@@ -22,6 +22,7 @@ pub use own_proxy::{
     remove_own_files, remove_revision, same_name,
 };
 pub use profiles::{LoadPoints, ProfileModView, ProfileView, SnapshotView};
+pub use proxy::ProxySettings;
 pub use safe_mode::{SafeModeRun, closing_error};
 pub use save_backups::{SaveBackupRecord, SaveOrigin};
 pub use sessions::{ProcessStamp, SessionRecord, SessionStatus};

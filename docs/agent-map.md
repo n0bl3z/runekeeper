@@ -125,6 +125,7 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 - Вход — `LaunchDialog.svelte` и `session/preflight.rs`. `mod_proxies` включает рецепты модов, свои DLL берутся из профиля. План приходит в `plan.proxy`, его хеш в поле `proxy` подтверждает запуск. Чужие DLL приходят в `plan.foreign_dlls`, согласие — хеш в `foreign_dlls` и `remember_foreign_dlls`.
 - В `crates/er-launch/src/session/proxy.rs` описаны согласие и окружение. В `proxy/linux.rs` находятся проверка рецепта, публикация и восстановление. Журнал — `crates/er-storage/src/proxy.rs` и миграция 0009. Перед завершением любой сессии `Launcher::finish` проверяет журнал.
 - Свои DLL — `crates/er-storage/src/own_proxy.rs` (миграция 0010, ревизии в `library/proxies`), команды `*_own_proxy` в `src-tauri/src/own_proxy.rs`, окна `OwnProxies.svelte` и `OwnProxyDialog.svelte`.
+- Настройки плагина — `proxy_settings` (миграция 0011), сохранение в `Cleanup::accept`, постановка в `plan` и `stage`. Отчёт о папке игры — `Launcher::proxy_report`, выход без уборки — `Launcher::leave_files`, экран — `Recovery.svelte`.
 - Прерывания — `proxy/linux/crash.rs`, проверки сессий — `tests/session/proxy.rs`, окно — `scenario_proxy` и `scenario_ownproxy` в gate.py. [Передача и сценарий](testing/C04.md).
 
 ## C02 — Wine

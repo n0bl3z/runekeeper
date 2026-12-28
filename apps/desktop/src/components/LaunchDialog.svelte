@@ -99,6 +99,14 @@
     return result.checks;
   }
 
+  async function resetSettings() {
+    const done = await app.act(
+      () => backend.resetProxySettings(profile.id),
+      t.launch.proxyResetDone,
+    );
+    if (done) attempt++;
+  }
+
   async function start() {
     starting = true;
     error = null;
@@ -222,13 +230,25 @@
               names={{ paths: nested.map((f) => f.name), total: nested.length }}
             />
             {#each plan.proxy.files.filter((f) => !f.name.includes('/')) as file (file.name)}
-              <p>{file.name} · {file.keepExisting ? t.launch.proxyKeep : t.launch.proxyRemove}</p>
+              <p>
+                {file.name} · {file.keepExisting
+                  ? t.launch.proxyKeep
+                  : /\.dll$/i.test(file.name)
+                    ? t.launch.proxyRemove
+                    : t.launch.proxySettings}
+              </p>
+              {#if file.base}<p><strong>{t.launch.proxySaved}</strong></p>{/if}
               <details class="small">
                 <summary>SHA-256 · {file.name}</summary>
                 <code>{file.source} → {plan.proxy.root}/{file.name}</code>
                 <code>{file.sha256}</code>
               </details>
             {/each}
+            {#if plan.proxy.files.some((f) => f.base)}
+              <div>
+                <Button small onclick={resetSettings}>{t.launch.proxyReset}</Button>
+              </div>
+            {/if}
           </Notice>
         {/if}
         {#if plan}

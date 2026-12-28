@@ -54,6 +54,7 @@ fn session(record: &SessionRecord, watched: bool) -> SessionView {
         error_code: record.error_code.clone(),
         needs_recovery: !record.status.is_finished() && !watched,
         proxy_files: vec![],
+        proxy: None,
     }
 }
 
@@ -303,7 +304,11 @@ impl Core {
         let mut views = Vec::new();
         for record in found {
             let mut view = session(&record, lock(&self.watched).contains(&record.id));
-            view.proxy_files = self.launcher.pending_proxy(record.id).await?;
+            // Нечитаемая запись одной сессии не прячет остальные: о ней скажет отчёт.
+            view.proxy_files = (self.launcher.pending_proxy(record.id).await).unwrap_or_default();
+            if view.needs_recovery {
+                view.proxy = self.launcher.proxy_report(record.id).await?;
+            }
             views.push(view);
         }
         Ok(views)
@@ -344,6 +349,19 @@ impl Core {
         let watched = self.watched.clone();
         let mut observe = |record: &SessionRecord| track(&watched, &emit, record);
         self.launcher.dismiss(id, &mut observe).await.map(drop)
+    }
+
+    /// Закрывает сессию, оставив показанные файлы в папке игры.
+    pub async fn leave_session_files(&self, id: Uuid, digest: &str, emit: Emit) -> Result<()> {
+        let watched = self.watched.clone();
+        let mut observe = |record: &SessionRecord| track(&watched, &emit, record);
+        let done = self.launcher.leave_files(id, digest, &mut observe).await;
+        done.map(drop)
+    }
+
+    /// Следующий запуск возьмёт файлы модов вместо настроек, которые изменил плагин.
+    pub async fn reset_proxy_settings(&self, profile_id: Uuid) -> Result<()> {
+        self.db.reset_proxy_settings(profile_id).await
     }
 
     /// Журнал последней сессии профиля. Личные данные из него убраны ещё при записи.
