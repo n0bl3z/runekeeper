@@ -468,31 +468,7 @@ impl Storage {
     pub async fn create_snapshot(&self, profile_id: Uuid) -> Result<Snapshot> {
         let mut tx = self.write().await?;
         let profile = find_profile(&mut tx, profile_id).await?;
-        let snapshot = Snapshot::new(&profile)?;
-        sqlx::query(
-            "INSERT INTO profile_snapshots (id, profile_id, engine_version_id, manifest_hash,
-                manifest_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(snapshot.id)
-        .bind(profile_id)
-        .bind(profile.engine_version_id)
-        .bind(snapshot.manifest_hash.0.to_vec())
-        .bind(&snapshot.manifest_json)
-        .bind(snapshot.created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-        sqlx::query(
-            "INSERT INTO snapshot_mods (snapshot_id, mod_id, version_id)
-             SELECT ?1, mod_id, version_id FROM profile_mods WHERE profile_id = ?2
-             UNION ALL SELECT ?1, v.mod_id, v.id FROM profiles p
-             JOIN mod_versions v ON v.id = p.overhaul_base_version_id WHERE p.id = ?2",
-        )
-        .bind(snapshot.id)
-        .bind(profile_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+        let snapshot = insert_snapshot(&mut tx, &profile).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(snapshot)
     }
@@ -830,4 +806,39 @@ pub(crate) fn db_error(error: sqlx::Error) -> Error {
             "Повторите действие или перезапустите приложение",
         ),
     }
+}
+
+pub(crate) async fn insert_snapshot(
+    tx: &mut Transaction<'_, Sqlite>,
+    profile: &Profile,
+) -> Result<Snapshot> {
+    let profile_id = profile.id;
+    let snapshot = Snapshot::new(profile)?;
+    sqlx::query(
+        "INSERT INTO profile_snapshots (id, profile_id, engine_version_id, manifest_hash,
+                manifest_json, created_at, game_version, regulation_hash)
+                SELECT ?, ?, ?, ?, ?, ?, version, regulation_hash FROM installations WHERE id=?",
+    )
+    .bind(snapshot.id)
+    .bind(profile_id)
+    .bind(profile.engine_version_id)
+    .bind(snapshot.manifest_hash.0.to_vec())
+    .bind(&snapshot.manifest_json)
+    .bind(snapshot.created_at)
+    .bind(profile.installation_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    sqlx::query(
+        "INSERT INTO snapshot_mods (snapshot_id, mod_id, version_id)
+             SELECT ?1, mod_id, version_id FROM profile_mods WHERE profile_id = ?2
+             UNION ALL SELECT ?1, v.mod_id, v.id FROM profiles p
+             JOIN mod_versions v ON v.id = p.overhaul_base_version_id WHERE p.id = ?2",
+    )
+    .bind(snapshot.id)
+    .bind(profile_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(snapshot)
 }

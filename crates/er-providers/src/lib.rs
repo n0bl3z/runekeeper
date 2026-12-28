@@ -6,5 +6,8 @@ mod layout;
 pub mod managed;
 
 pub use archive::{ArchiveEntry, Limits, Progress, Stage};
-pub use import::{ImportPreview, ImportRequest, Outcome, Target, import, preview, recover};
+pub use import::{
+    ImportPreview, ImportRequest, Outcome, Target, import, preview, recover, remove_version,
+    verify_version,
+};
 pub use layout::{Layout, LayoutChoice, Notice, PlannedFile};

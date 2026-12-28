@@ -665,3 +665,187 @@ async fn recovers_after_crash_at_each_step() {
     env.assert_clean(1).await;
     assert!(env.version_dir(&kept).join("package/parts/a").is_file());
 }
+
+#[path = "../../er-storage/tests/common/mod.rs"]
+mod records;
+
+#[tokio::test]
+async fn integrity_repair_removal_and_stale_references() {
+    let env = env().await;
+    let db = &env.db;
+    let ws = &env.workspace;
+    let zip = env.archive("mod.zip", &zip(&[("parts/a", b"abc"), ("parts/b", b"123")]));
+    let v = env.install(&zip, new_mod("mod"), "1").await;
+    let plan = db.plan_removal(v.id).await.unwrap();
+    assert!(plan.removable());
+    let root = env.version_dir(&v);
+    fs::write(root.join("package/parts/a"), "xyz").unwrap();
+    fs::remove_file(root.join("package/parts/b")).unwrap();
+    fs::write(root.join("extra"), "personal").unwrap();
+    let report = verify_version(ws, db, v.id).await.unwrap();
+    assert_eq!(report.changed, ["package/parts/a"]);
+    assert_eq!(report.missing, ["package/parts/b"]);
+    assert_eq!(report.extra, ["extra"]);
+    let p = records::profile(db, env.dir.path(), vec![records::enabled(&v)]).await;
+    let snapshot = db.create_snapshot(p.id).await.unwrap();
+    let mut session = er_storage::SessionRecord {
+        id: Uuid::new_v4(),
+        profile_id: p.id,
+        installation_id: p.installation_id,
+        snapshot_id: None,
+        status: er_storage::SessionStatus::Preflight,
+        started_at: now(),
+        ended_at: None,
+        error_code: None,
+        account_ref: None,
+        exit_code: None,
+        launched_at: None,
+        launcher: None,
+        game: None,
+        backup_before: None,
+        backup_after: None,
+    };
+    db.add_session(&session).await.unwrap();
+    let refs = db.plan_removal(v.id).await.unwrap();
+    assert_eq!(refs.profiles, [p.id]);
+    assert_eq!(refs.snapshots, [snapshot.id]);
+    assert_eq!(refs.sessions, [session.id]);
+    assert_eq!(
+        remove_version(ws, db, &plan).await.unwrap_err().code,
+        "REFERENCE_VIOLATION"
+    );
+    let req = env.request(&zip, new_mod("new"), "1").await;
+    assert_eq!(
+        env.import(req).await.unwrap_err().code,
+        "PROFILE_IN_SESSION"
+    );
+    assert_eq!(verify_version(ws, db, v.id).await.unwrap(), report);
+    session.status = er_storage::SessionStatus::Failed;
+    db.update_session(&session).await.unwrap();
+    let req = env.request(&zip, new_mod("new"), "1").await;
+    assert_eq!(
+        env.import(req).await.unwrap(),
+        Outcome::AlreadyInstalled(v.clone())
+    );
+    assert!(verify_version(ws, db, v.id).await.unwrap().intact());
+    let old = names(&ws.staging_dir())
+        .into_iter()
+        .find(|n| n.starts_with("damaged-"))
+        .unwrap();
+    assert_eq!(
+        fs::read(ws.staging_dir().join(old).join("extra")).unwrap(),
+        b"personal"
+    );
+    db.edit_profile(p.id, |p| p.remove_mod(v.mod_id))
+        .await
+        .unwrap();
+    let refs = db.plan_removal(v.id).await.unwrap();
+    assert!(refs.profiles.is_empty() && refs.sessions.is_empty());
+    assert_eq!(refs.snapshots, [snapshot.id]);
+    assert!(remove_version(ws, db, &refs).await.is_err());
+    db.delete_profile(p.id).await.unwrap();
+    remove_version(ws, db, &db.plan_removal(v.id).await.unwrap())
+        .await
+        .unwrap();
+    assert!(!root.exists());
+    assert!(db.mod_versions(v.mod_id).await.unwrap().is_empty());
+    assert_eq!(recover(ws, db).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn restart_after_every_removal_and_repair_boundary() {
+    for step in 0..=5 {
+        let env = env().await;
+        let ws = &env.workspace;
+        let zip = env.archive("a.zip", &zip(&[("parts/a", b"abc"), ("parts/b", b"123")]));
+        let v = env.install(&zip, new_mod("a"), "1").await;
+        let root = env.version_dir(&v);
+        let job = ws
+            .staging_dir()
+            .join(format!("import-{}_{}", v.mod_id, v.id));
+        let plan = env.db.plan_removal(v.id).await.unwrap();
+        if step >= 1 {
+            fs::create_dir(&job).unwrap();
+        }
+        if step >= 2 {
+            env.db.commit_removal(&plan).await.unwrap();
+        }
+        if step >= 3 {
+            fs::rename(&root, job.join("removed")).unwrap();
+        }
+        if step >= 4 {
+            fs::remove_file(job.join("removed/package/parts/a")).unwrap();
+        }
+        if step >= 5 {
+            fs::remove_dir_all(&job).unwrap();
+        }
+        env.db.close().await;
+        let db = Storage::open(&ws.db_path()).await.unwrap();
+        recover(ws, &db).await.unwrap();
+        assert_eq!(recover(ws, &db).await.unwrap(), 0);
+        assert_eq!(root.exists(), step < 2);
+        assert_eq!(
+            db.mod_versions(v.mod_id).await.unwrap().len(),
+            usize::from(step < 2)
+        );
+        if step < 2 {
+            assert!(verify_version(ws, &db, v.id).await.unwrap().intact());
+        }
+        assert!(!job.exists());
+    }
+    for step in 0..=4 {
+        let env = env().await;
+        let ws = &env.workspace;
+        let zip = env.archive("a.zip", &zip(&[("parts/a", b"abc")]));
+        let v = env.install(&zip, new_mod("a"), "1").await;
+        let root = env.version_dir(&v);
+        let job = ws
+            .staging_dir()
+            .join(format!("import-{}_{}", v.mod_id, v.id));
+        fs::write(root.join("package/parts/a"), "bad").unwrap();
+        fs::create_dir_all(job.join("content/package/parts")).unwrap();
+        if step >= 1 {
+            fs::write(job.join("content/package/parts/a"), "abc").unwrap();
+        }
+        if step >= 2 {
+            fs::rename(&root, job.join("previous")).unwrap();
+        }
+        if step >= 3 {
+            fs::rename(job.join("content"), &root).unwrap();
+        }
+        if step >= 4 {
+            fs::rename(job.join("previous"), ws.staging_dir().join("damaged-test")).unwrap();
+        }
+        env.db.close().await;
+        let db = Storage::open(&ws.db_path()).await.unwrap();
+        recover(ws, &db).await.unwrap();
+        assert_eq!(recover(ws, &db).await.unwrap(), 0);
+        assert_eq!(
+            fs::read(root.join("package/parts/a")).unwrap(),
+            if step < 3 { b"bad" } else { b"abc" }
+        );
+        assert!(!job.exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn integrity_does_not_follow_external_links() {
+    let env = env().await;
+    let ws = &env.workspace;
+    let zip = env.archive("mod.zip", &zip(&[("parts/a", b"abc")]));
+    let v = env.install(&zip, new_mod("mod"), "1").await;
+    let path = env.version_dir(&v).join("package/parts/a");
+    let external = env.dir.path().join("personal");
+    fs::write(&external, "abc").unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&external, &path).unwrap();
+    assert_eq!(
+        verify_version(ws, &env.db, v.id).await.unwrap().changed,
+        ["package/parts/a"]
+    );
+    remove_version(ws, &env.db, &env.db.plan_removal(v.id).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(external).unwrap(), b"abc");
+}

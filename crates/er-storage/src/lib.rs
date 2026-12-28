@@ -1,6 +1,10 @@
 //! Локальное рабочее пространство и SQLite. Правила данных — в `er-core`.
 mod backup;
 mod db;
+mod integrity;
+mod versions;
+pub use integrity::{Integrity, check_library_parent, verify_files};
+pub use versions::{GameRevision, RemovalPlan};
 mod overhaul;
 mod path_blob;
 mod profiles;

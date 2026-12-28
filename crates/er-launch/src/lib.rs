@@ -12,8 +12,9 @@ use uuid::Uuid;
 
 pub use input::{Preparation, prepare_launch};
 pub use session::{
-    Action, Check, GameGuard, LaunchRequest, Launcher, Observer, Preflight, Recovered, Session,
-    SessionPlan, Timing,
+    Action, AppliedChange, Check, DiagnosticReport, DiagnosticService, FileDiff, GameGuard,
+    LaunchRequest, Launcher, Observer, Preflight, Recovered, Session, SessionPlan, Timing,
+    VersionChange, VersionEntry, VersionPlan,
 };
 
 pub const ME3_VERSION: &str = "0.14.0";

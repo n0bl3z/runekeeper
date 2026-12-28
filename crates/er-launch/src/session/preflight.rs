@@ -75,6 +75,8 @@ pub enum Action {
     CloseGame,
     RecoverSession,
     CleanGameFolder,
+    ViewLog,
+    InstallDependency,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -108,7 +110,13 @@ impl From<Issue> for Check {
             "SAVE_ONLY_BAK" => &[RestoreBackup],
             "DISK_FULL" => &[FreeSpace, Retry],
             "GAME_RUNNING" | "GAME_STATE_UNKNOWN" | "SESSION_ACTIVE" => &[CloseGame, Retry],
-            "SESSION_UNFINISHED" => &[RecoverSession],
+            "SESSION_UNFINISHED" | "RECOVERY_REQUIRED" => &[RecoverSession],
+            "GAME_START_TIMEOUT" | "LAST_SESSION_FAILED" => &[ViewLog, CreateSeparateProfile],
+            "MISSING_DEPENDENCY" => &[InstallDependency, EditProfile],
+            "PROXY_COLLISION" | "REGULATION_VERSION_MISMATCH" | "SAVE_ISOLATION_UNVERIFIED" => {
+                &[EditProfile]
+            }
+            "EXTERNAL_CHANGE" => &[RefreshInstallations, EditProfile],
             "GAME_DIR_MODIFIED" => &[CleanGameFolder, Retry],
             "EXTERNAL_SYNC_CONFLICT" => &[Retry],
             _ if issue.error.severity == Severity::Blocker => &[EditProfile, Retry],
@@ -282,21 +290,7 @@ impl Launcher {
         runtime: &Runtime,
         issues: &mut Issues,
     ) -> Result<Option<(SaveAccountCandidate, IsolationReport)>> {
-        match ProcessChecker.check_game_process(game)? {
-            GameProcessState::NotRunning => {}
-            GameProcessState::Running => issues.push(Error::new(
-                "GAME_RUNNING",
-                "Игра уже запущена",
-                game.id,
-                "Закройте Elden Ring и повторите",
-            )),
-            GameProcessState::Unknown => issues.push(Error::new(
-                "GAME_STATE_UNKNOWN",
-                "Не удалось подтвердить, что игра закрыта",
-                game.id,
-                "Закройте все копии Elden Ring и повторите",
-            )),
-        }
+        check_process(game, issues)?;
         let manager = SaveManager::new(&self.workspace, &self.db, ProcessChecker);
         let found =
             SaveLocation::from_runtime(runtime, None).and_then(|place| manager.discover(&place));
@@ -457,6 +451,32 @@ fn check_support(
     }
 }
 
+fn check_process(game: &GameInstallation, issues: &mut Issues) -> Result<()> {
+    match ProcessChecker.check_game_process(game)? {
+        GameProcessState::NotRunning => {}
+        GameProcessState::Running => issues.push(Error::new(
+            "GAME_RUNNING",
+            "Игра уже запущена",
+            game.id,
+            "Закройте Elden Ring и повторите",
+        )),
+        GameProcessState::Unknown => issues.push(Error::new(
+            "GAME_STATE_UNKNOWN",
+            "Не удалось подтвердить, что игра закрыта",
+            game.id,
+            "Закройте все копии Elden Ring и повторите",
+        )),
+    }
+    Ok(())
+}
+
+pub(super) fn update_checks(game: &GameInstallation) -> Result<Vec<Issue>> {
+    let mut issues = Issues::default();
+    check_game(game, &mut issues);
+    check_process(game, &mut issues)?;
+    Ok(issues.0)
+}
+
 fn check_game(game: &GameInstallation, issues: &mut Issues) {
     if !game.exe_path.is_file() {
         issues.push(Error::new(
@@ -466,10 +486,21 @@ fn check_game(game: &GameInstallation, issues: &mut Issues) {
             "Подключите диск с игрой или выберите в профиле другую установку",
         ));
     }
-    let foreign: Vec<String> = fs::read_dir(&game.game_root)
+    let entries =
+        fs::read_dir(&game.game_root).and_then(|it| it.collect::<std::io::Result<Vec<_>>>());
+    let Ok(entries) = entries else {
+        if game.exe_path.is_file() {
+            issues.push(Error::new(
+                "GAME_UNREADABLE",
+                "Не удалось проверить папку игры",
+                game.id,
+                "Проверьте права чтения",
+            ));
+        }
+        return;
+    };
+    let foreign: Vec<String> = entries
         .into_iter()
-        .flatten()
-        .flatten()
         .filter_map(|f| f.file_name().into_string().ok())
         .filter(|name| PROXY_DLLS.contains(&name.to_lowercase().as_str()))
         .collect();
@@ -533,31 +564,9 @@ async fn modded_plan(
     for (mod_id, version_id) in profile.active_versions() {
         let dir = workspace.mod_version_dir(mod_id, version_id);
         let files = db.mod_files(version_id).await?;
-        let detail = dir.display().to_string();
-        // shortcut: сверяется размер, а не SHA-256; хеш всех файлов добавить, если сборки
-        // начнут портиться без изменения размера.
-        let damaged = blocking(move || {
-            Ok(files
-                .into_iter()
-                .filter(|f| {
-                    fs::metadata(dir.join(&f.managed_path))
-                        .map_or(true, |m| !m.is_file() || m.len() != f.size)
-                })
-                .map(|f| f.managed_path)
-                .collect::<Vec<_>>())
-        })
-        .await?;
-        if !damaged.is_empty() {
-            issues.push(Issue {
-                error: Error::new(
-                    "MOD_FILES_DAMAGED",
-                    "Файлы мода изменены или пропали",
-                    detail,
-                    "Установите мод заново",
-                ),
-                mod_ids: vec![mod_id],
-                files: damaged,
-            });
+        let report = blocking(move || er_storage::verify_files(&dir, &files)).await?;
+        if let Some(issue) = report.issue(mod_id) {
+            issues.push(issue);
         }
     }
     let Some(input) = ready.input else {

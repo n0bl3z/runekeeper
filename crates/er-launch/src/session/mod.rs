@@ -2,9 +2,13 @@
 //!
 //! Правило журнала: состояние записывается в БД до действия. Поэтому после падения лаунчера
 //! `Preparing` означает «игра точно не запускалась», а `Starting` — «могла запуститься».
+mod diagnostics;
 mod log;
+pub use diagnostics::{DiagnosticReport, DiagnosticService};
 mod preflight;
 mod process;
+mod versions;
+pub use versions::{AppliedChange, FileDiff, VersionChange, VersionEntry, VersionPlan};
 
 use std::{
     fs::{self, File, TryLockError},

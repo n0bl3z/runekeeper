@@ -94,7 +94,7 @@ pub async fn prepare_launch(
         if let Some(base) = profile.overhaul.filter(|b| b.version_id == version_id)
             && let Some(manifest) = profile.settings.get("managed")
         {
-            let private = workspace.profile_dir(profile.id).join("runtime-workspace");
+            let private = config_dir(workspace, profile)?;
             let input: ManagedFiles =
                 serde_json::from_value(manifest.clone()).map_err(er_core::managed::invalid)?;
             issues.extend(
@@ -222,7 +222,19 @@ impl ManagedFiles {
     }
 }
 
-fn private_matches(root: &Path, name: &str, expected: er_core::Sha256) -> bool {
+pub(crate) fn config_dir(ws: &Workspace, profile: &Profile) -> Result<std::path::PathBuf> {
+    let root = ws.profile_dir(profile.id);
+    match profile.settings.get("config_slot") {
+        None => Ok(root.join("runtime-workspace")),
+        Some(slot) => {
+            let hash: er_core::Sha256 =
+                serde_json::from_value(slot.clone()).map_err(er_core::managed::invalid)?;
+            Ok(root.join(format!("runtime-{hash}")))
+        }
+    }
+}
+
+pub(crate) fn private_matches(root: &Path, name: &str, expected: er_core::Sha256) -> bool {
     use std::io::Read;
     let mut path = root.to_owned();
     for part in name.split('/') {

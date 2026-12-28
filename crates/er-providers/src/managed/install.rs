@@ -102,6 +102,39 @@ pub(crate) async fn recover(ws: &Workspace, db: &Storage) -> Result<usize> {
 }
 
 impl InstallPlan {
+    /// Только по явному решению. Восстановить payload без создания или правки профиля.
+    pub async fn repair(self, db: &Storage, id: Uuid) -> Result<()> {
+        let ws = &self.inspection.ws;
+        let _guard = import::lock(ws)?;
+        import::recover_locked(ws, db).await?;
+        let release = &self.manifest.recipe.release;
+        let version = db
+            .versions_by_archive(release.hash)
+            .await?
+            .into_iter()
+            .find(|v| v.id == id && v.manifest["managed_release"] == json!(release))
+            .ok_or_else(crate::archive::changed)?;
+        let stage = self.inspection.stage;
+        let stage = tokio::task::spawn_blocking(move || {
+            let payload = stage.dir.join("payload");
+            stage.verify(&payload)?;
+            import::sync_tree(&payload, &stage.files)?;
+            Ok::<_, er_core::Error>(stage)
+        })
+        .await
+        .map_err(io_error)??;
+        if import::verify_version(ws, db, id).await?.intact() {
+            return Ok(());
+        }
+        let result =
+            import::replace(db, ws, &version, &stage.files, &stage.dir.join("payload")).await;
+        let job = import::repair_job(ws, &version);
+        if job.try_exists().map_err(io_error)? {
+            import::finish(ws, db, &job, version.mod_id, id).await?;
+        }
+        result
+    }
+
     /// basis — явное подтверждение назначения пользователем, не оценка классификатора.
     pub async fn install(
         mut self,
@@ -112,6 +145,7 @@ impl InstallPlan {
     ) -> Result<Installed> {
         let ws = &self.inspection.ws;
         let _guard = import::lock(ws)?;
+        import::recover_locked(ws, db).await?;
         let recipe = &self.manifest.recipe;
         let release = &recipe.release;
         let provenance = Provenance {
@@ -154,7 +188,6 @@ impl InstallPlan {
         let version = if let Some(v) = installed {
             if v.archive_hash != Some(release.hash)
                 || v.provider_file_id.as_ref() != Some(&release.file_id)
-                || !ws.mod_version_dir(item.id, v.id).is_dir()
             {
                 return Err(crate::archive::changed());
             }
@@ -193,11 +226,10 @@ impl InstallPlan {
         {
             return Err(invalid("Папка назначения занята"));
         }
-        let payload = if reused {
-            target.clone()
-        } else {
-            self.inspection.stage.dir.join("payload")
-        };
+        if reused && !import::verify_version(ws, db, version.id).await?.intact() {
+            return Err(crate::archive::changed());
+        }
+        let payload = self.inspection.stage.dir.join("payload");
         let staged = self.inspection.stage;
         self.inspection.stage = tokio::task::spawn_blocking(move || {
             staged.verify(&payload)?;

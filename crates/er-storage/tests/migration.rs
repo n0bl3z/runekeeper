@@ -223,3 +223,44 @@ async fn new_database_needs_no_copy() {
     db.close().await;
     assert_eq!(files(dir.path()), ["launcher.sqlite"]);
 }
+
+#[tokio::test]
+async fn failed_version_transaction_never_publishes_a_partial_profile() {
+    use er_storage::GameRevision;
+    let (dir,db)=storage().await;
+    let path=dir.path().join("launcher.sqlite");
+    let item=new_mod();
+    let a=version(item.id,"first");
+    let b=version(item.id,"second");
+    db.add_mod_version(Some(&item),&a,&[]).await.unwrap();
+    db.add_mod_version(None,&b,&[]).await.unwrap();
+    let before=profile(&db,dir.path(),vec![enabled(&a)]).await;
+    let mut after=before.clone();
+    after.mods[0].version_id=b.id;
+    after.settings=serde_json::json!({"new":true});
+    let game=GameRevision {version:Some("1.16.1".into()),regulation_hash:None};
+    db.close().await;
+    for boundary in ["INSERT ON profile_snapshots", "INSERT ON snapshot_mods", "UPDATE ON profiles", "DELETE ON profile_mods", "INSERT ON profile_mods"] {
+        let mut conn=raw(&path,false).await;
+        let sql=format!("CREATE TRIGGER fail AFTER {boundary} BEGIN SELECT RAISE(ABORT,'fixture'); END");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+        let db=Storage::open(&path).await.unwrap();
+        assert!(db.commit_version_change(&before,&after,&game).await.is_err(),"{boundary}");
+        db.close().await;
+        let mut conn=raw(&path,false).await;
+        sqlx::query("DROP TRIGGER fail").execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+        let db=Storage::open(&path).await.unwrap();
+        assert_eq!(db.profile(before.id).await.unwrap(),before);
+        assert!(db.snapshots(before.id).await.unwrap().is_empty());
+        db.close().await;
+    }
+    let db=Storage::open(&path).await.unwrap();
+    let old=db.commit_version_change(&before,&after,&game).await.unwrap();
+    db.close().await;
+    let db=Storage::open(&path).await.unwrap();
+    assert_eq!(db.profile(before.id).await.unwrap(),after);
+    assert_eq!(db.snapshots(before.id).await.unwrap(),[old.clone()]);
+    assert_eq!(db.snapshot_game(old.id).await.unwrap(),game);
+}

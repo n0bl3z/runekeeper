@@ -128,6 +128,18 @@ text_enum!(
 pub struct Sha256(pub [u8; 32]);
 
 impl Sha256 {
+    pub fn read(mut reader: impl std::io::Read) -> std::io::Result<Self> {
+        let mut digest = sha2::Sha256::new();
+        let mut block = [0; 65536];
+        loop {
+            let n = reader.read(&mut block)?;
+            if n == 0 {
+                return Ok(Self(digest.finalize().into()));
+            }
+            digest.update(&block[..n]);
+        }
+    }
+
     pub fn of(bytes: &[u8]) -> Self {
         Self(sha2::Sha256::digest(bytes).into())
     }

@@ -752,3 +752,143 @@ fn weak_evidence_does_not_establish_class() {
         Classification::NonOverhaul
     );
 }
+
+#[tokio::test]
+async fn explicit_repair_restores_managed_payload_only() {
+    let f = Fixture::new().await;
+    let path = f.large("fixture.zip");
+    let review = f.review(&path, "first");
+    let recipe = manual(&review);
+    let done = review
+        .plan(recipe.clone(), Default::default(), f.env().await)
+        .unwrap()
+        .install(&f.db, "Основа", "А", "Да")
+        .await
+        .unwrap();
+    let root = f.ws.mod_version_dir(done.version.mod_id, done.version.id);
+    fs::write(root.join(INI), "drift").unwrap();
+    let private =
+        f.ws.profile_dir(done.profile.id)
+            .join("runtime-workspace")
+            .join(INI);
+    fs::write(&private, "personal").unwrap();
+    f.review(&path, "first")
+        .plan(recipe, Default::default(), f.env().await)
+        .unwrap()
+        .repair(&f.db, done.version.id)
+        .await
+        .unwrap();
+    assert!(
+        er_providers::verify_version(&f.ws, &f.db, done.version.id)
+            .await
+            .unwrap()
+            .intact()
+    );
+    assert_eq!(fs::read(private).unwrap(), b"personal");
+    assert_eq!(f.db.profiles().await.unwrap().len(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn managed_update_checks_addons_and_rollback_selects_original_config() {
+    use er_core::{AddonTarget, Classification, ContentKind, Evidence, Provenance};
+    use er_launch::{Launcher, VersionChange};
+    let f = Fixture::new().await;
+    fs::write(f.root.path().join("eldenring.exe"), "fixture").unwrap();
+    let old = f.large("old.zip");
+    let review = f.review(&old, "first");
+    let recipe = manual(&review);
+    let first = review
+        .plan(recipe, settings("game.scale", 5), f.env().await)
+        .unwrap()
+        .install(&f.db, "Основа", "А", "Да")
+        .await
+        .unwrap();
+    let next = f.large("new.zip");
+    let inspection = f.inspect(&next);
+    let mut release = first.manifest.recipe.release.clone();
+    release.version = "r6".into();
+    release.file_id = "6".into();
+    release.hash = inspection.inventory().hash;
+    let review = inspection
+        .review(
+            release,
+            &RecipeRegistry::open(&f.ws).unwrap(),
+            &Signals::default(),
+            None,
+        )
+        .unwrap();
+    let recipe = manual(&review);
+    let second = review
+        .plan(recipe, settings("game.scale", 3), f.env().await)
+        .unwrap()
+        .install(&f.db, "Основа", "Б", "Да")
+        .await
+        .unwrap();
+    let mut addon = common::new_mod();
+    let provenance = Provenance {
+        source: Evidence::User,
+        basis: "фикстура".into(),
+    };
+    addon.classification = Classification {
+        content_kind: ContentKind::OverhaulAddon,
+        provenance: Some(provenance.clone()),
+    };
+    let v = common::version(addon.id, "x");
+    f.db.add_mod_version(Some(&addon), &v, &[]).await.unwrap();
+    let mut target = AddonTarget {
+        mod_id: first.version.mod_id,
+        version_ids: vec![first.version.id],
+        conditions: vec![],
+        provenance,
+    };
+    f.db.set_addon_target(v.id, Some(&target)).await.unwrap();
+    let id = first.profile.id;
+    let original =
+        f.db.edit_profile(id, |p| p.add_mod(addon.id, v.id, true))
+            .await
+            .unwrap();
+    let launcher = Launcher::new(f.ws.clone(), f.db.clone());
+    let change = VersionChange::ManagedBase {
+        source_profile: second.profile.id,
+    };
+    let plan = launcher.plan_version_change(id, change).await.unwrap();
+    assert_eq!(
+        launcher.apply_version_change(&plan).await.unwrap_err().code,
+        "OVERHAUL_ADDON_INCOMPATIBLE"
+    );
+    target.version_ids.push(second.version.id);
+    f.db.set_addon_target(v.id, Some(&target)).await.unwrap();
+    let plan = launcher.plan_version_change(id, change).await.unwrap();
+    let snapshot = launcher.apply_version_change(&plan).await.unwrap();
+    let updated = f.db.profile(id).await.unwrap();
+    assert_eq!(updated.overhaul, second.profile.overhaul);
+    assert_eq!(updated.mods, original.mods);
+    let slot = updated.settings["config_slot"].as_str().unwrap();
+    let path =
+        f.ws.profile_dir(id)
+            .join(format!("runtime-{slot}"))
+            .join(INI);
+    assert!(fs::read_to_string(path).unwrap().contains("scale=3"));
+    let plan = launcher
+        .plan_version_change(
+            id,
+            VersionChange::Rollback {
+                snapshot_id: snapshot.id,
+                mod_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    launcher.apply_version_change(&plan).await.unwrap();
+    assert_eq!(f.db.profile(id).await.unwrap(), original);
+    assert!(
+        fs::read_to_string(f.ws.profile_dir(id).join("runtime-workspace").join(INI))
+            .unwrap()
+            .contains("scale=5")
+    );
+    assert_eq!(
+        f.db.profile(second.profile.id).await.unwrap(),
+        second.profile
+    );
+}

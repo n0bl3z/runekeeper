@@ -1044,3 +1044,239 @@ async fn vanilla_goes_through_steam_with_a_backup() {
     assert_eq!(end.backup_after, end.backup_before);
     env.assert_clean().await;
 }
+
+#[path = "../../er-storage/tests/common/mod.rs"]
+mod records;
+
+#[tokio::test]
+async fn versions_preview_update_rollback_and_preflight() {
+    use er_launch::VersionChange::*;
+    let env = Env::new().await;
+    let db = &env.db;
+    let launcher = &env.launcher;
+    let id = env.profile.id;
+    let m = records::new_mod();
+    let a = records::version(m.id, "1");
+    let b = records::version(m.id, "2");
+    let other = records::new_mod();
+    let c = records::version(other.id, "1");
+    for (item, version, data, path) in [
+        (Some(&m), &a, "old", "package/parts/a"),
+        (None, &b, "new", "package/parts/a"),
+        (Some(&other), &c, "txt", "package/parts/b"),
+    ] {
+        let mut file = records::file(path);
+        file.size = 3;
+        file.content_hash = Sha256::of(data.as_bytes());
+        platform::write(
+            env.workspace
+                .mod_version_dir(version.mod_id, version.id)
+                .join(path),
+            data,
+        );
+        db.add_mod_version(item, version, &[file]).await.unwrap();
+    }
+    let original = db
+        .edit_profile(id, |p| {
+            p.settings = json!({"quality":1});
+            p.add_mod(m.id, a.id, true)?;
+            p.mods[0].options = json!({"option":1});
+            p.add_mod(other.id, c.id, true)
+        })
+        .await
+        .unwrap();
+    let copy = db.clone_profile(id, "copy").await.unwrap();
+    let save = env.own_save();
+    platform::write(&save, "save-1");
+    let change = SetVersion {
+        mod_id: m.id,
+        version_id: b.id,
+    };
+    db.set_dependencies(
+        b.id,
+        &[Dependency {
+            name: "missing".into(),
+            mod_id: None,
+            version_label: None,
+            relation: Relation::Required,
+            evidence: Evidence::Author,
+        }],
+    )
+    .await
+    .unwrap();
+    let bad = launcher.plan_version_change(id, change).await.unwrap();
+    assert_eq!(bad.proposed[0].dependencies.len(), 1);
+    assert_eq!(
+        launcher.apply_version_change(&bad).await.unwrap_err().code,
+        "MISSING_DEPENDENCY"
+    );
+    db.set_dependencies(b.id, &[]).await.unwrap();
+    let plan = launcher.plan_version_change(id, change).await.unwrap();
+    assert_eq!(plan.files[0].changed, ["package/parts/a"]);
+    assert_eq!(plan.previous[0].label, "1");
+    assert_eq!(plan.proposed[0].label, "2");
+    let dll = env.game.game_root.join("dxgi.dll");
+    fs::write(&dll, "foreign").unwrap();
+    assert_eq!(
+        launcher.apply_version_change(&plan).await.unwrap_err().code,
+        "GAME_DIR_MODIFIED"
+    );
+    fs::remove_file(dll).unwrap();
+    assert!(db.snapshots(id).await.unwrap().is_empty());
+    let result = launcher
+        .apply_and_preflight(&plan, &env.found, &env.request(&original))
+        .await
+        .unwrap();
+    assert!(result.preflight.unwrap().plan.is_some());
+    let snapshot = result.snapshot;
+    assert_eq!(snapshot.manifest().unwrap().profile, original);
+    assert_eq!(db.profile(id).await.unwrap().mods[0].version_id, b.id);
+    assert_eq!(db.profile(copy.id).await.unwrap(), copy);
+    assert_eq!(
+        launcher.apply_version_change(&plan).await.unwrap_err().code,
+        "PROFILE_CHANGED"
+    );
+    db.edit_profile(id, |p| {
+        p.engine_version_id = None;
+        p.settings = json!({"quality":3});
+        p.mods[0].options = json!({"option":3});
+        p.set_enabled(other.id, false)?;
+        p.set_load_order(&[other.id, m.id])
+    })
+    .await
+    .unwrap();
+    platform::write(&save, "save-2");
+    fs::remove_file(
+        env.workspace
+            .mod_version_dir(m.id, a.id)
+            .join("package/parts/a"),
+    )
+    .unwrap();
+    let one = Rollback {
+        snapshot_id: snapshot.id,
+        mod_id: Some(m.id),
+    };
+    let plan = launcher.plan_version_change(id, one).await.unwrap();
+    assert_eq!(
+        launcher.apply_version_change(&plan).await.unwrap_err().code,
+        "MOD_FILES_DAMAGED"
+    );
+    platform::write(
+        env.workspace
+            .mod_version_dir(m.id, a.id)
+            .join("package/parts/a"),
+        "old",
+    );
+    let plan = launcher.plan_version_change(id, one).await.unwrap();
+    launcher.apply_version_change(&plan).await.unwrap();
+    let partial = db.profile(id).await.unwrap();
+    assert_eq!(partial.mods[1], original.mods[0]);
+    assert!(!partial.mods[0].enabled);
+    assert_eq!(partial.settings["quality"], 3);
+    assert!(partial.engine_version_id.is_none());
+    let all = Rollback {
+        snapshot_id: snapshot.id,
+        mod_id: None,
+    };
+    let plan = launcher.plan_version_change(id, all).await.unwrap();
+    launcher.apply_version_change(&plan).await.unwrap();
+    assert_eq!(db.profile(id).await.unwrap(), original);
+    assert_eq!(fs::read(save).unwrap(), b"save-2");
+    assert_eq!(db.snapshots(id).await.unwrap().len(), 3);
+    assert!(launcher.plan_version_change(copy.id, all).await.is_err());
+}
+
+#[tokio::test]
+async fn diagnostic_export_excludes_all_dynamic_data_and_reports_recovery() {
+    let env = Env::new().await;
+    let db = &env.db;
+    let profile = &env.profile;
+    let mut request = env.request(profile);
+    let secret = "private-token-123";
+    request.account_ref = Some(format!("{secret}/{STEAM_ID}"));
+    let mut record = SessionRecord {
+        id: Uuid::new_v4(),
+        profile_id: profile.id,
+        installation_id: profile.installation_id,
+        status: Status::RecoveryRequired,
+        snapshot_id: None,
+        started_at: now(),
+        launched_at: None,
+        ended_at: None,
+        error_code: Some("GAME_START_TIMEOUT".into()),
+        exit_code: None,
+        launcher: None,
+        game: None,
+        account_ref: Some(secret.into()),
+        backup_before: None,
+        backup_after: None,
+    };
+    let snapshot = db.create_snapshot(profile.id).await.unwrap();
+    let change = er_launch::VersionChange::Rollback {
+        snapshot_id: snapshot.id,
+        mod_id: None,
+    };
+    let plan = env
+        .launcher
+        .plan_version_change(profile.id, change)
+        .await
+        .unwrap();
+    db.add_session(&record).await.unwrap();
+    db.update_session(&record).await.unwrap();
+    assert_eq!(
+        env.launcher
+            .apply_version_change(&plan)
+            .await
+            .unwrap_err()
+            .code,
+        "SESSION_UNFINISHED"
+    );
+    let mut found = env.found.clone();
+    found.installations[0].issues.push(Error::new(
+        "GAME_UNREADABLE",
+        "Ошибка доступа",
+        format!(
+            "{} {secret} {STEAM_ID} C:\\Users\\name",
+            env.fx.root.display()
+        ),
+        "Проверьте диск",
+    ));
+    let report = er_launch::DiagnosticService::new(&env.launcher)
+        .diagnose(&found, &request)
+        .await
+        .unwrap();
+    assert!(
+        report
+            .checks()
+            .iter()
+            .any(|c| c.issue.error.detail.contains(secret))
+    );
+    let text = report.export().unwrap();
+    for code in [
+        "RECOVERY_REQUIRED",
+        "GAME_START_TIMEOUT",
+        "SAVE_ISOLATION_UNVERIFIED",
+        "GAME_UNREADABLE",
+        "actions",
+        "severity",
+        "fix",
+        "message",
+    ] {
+        assert!(text.contains(code), "{text}");
+    }
+    for private in [
+        secret,
+        STEAM_ID,
+        &env.account,
+        env.fx.root.to_str().unwrap(),
+        "Users",
+        "accountRef",
+        "detail",
+        "files",
+        &record.id.to_string(),
+    ] {
+        assert!(!text.contains(private), "{text}");
+    }
+    record.status = Status::Failed;
+    db.update_session(&record).await.unwrap();
+}

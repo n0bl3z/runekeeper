@@ -129,97 +129,7 @@ impl Storage {
     /// так проверяют, что даст установка или включение мода.
     pub async fn analyze_profile(&self, profile: &Profile) -> Result<Vec<Issue>> {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
-        let mut mods = Vec::new();
-        let mut versions = Vec::new();
-        let mut issues = Vec::new();
-        for (mod_id, version_id) in profile.active_versions() {
-            let row = sqlx::query(
-                "SELECT m.name, m.content_kind, v.version_label, v.addon_target_json
-                 FROM mod_versions v JOIN mods m ON m.id = v.mod_id
-                 WHERE v.id = ? AND v.mod_id = ?",
-            )
-            .bind(version_id)
-            .bind(mod_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| not_found(version_id))?;
-            let kind = parse(&row, "content_kind")?;
-            let is_base = mods.is_empty() && profile.overhaul.is_some();
-            if is_base != (kind == ContentKind::Overhaul) {
-                issues.push(Issue {
-                    error: base_conflict(version_id),
-                    mod_ids: profile
-                        .overhaul
-                        .iter()
-                        .map(|b| b.mod_id)
-                        .chain([mod_id])
-                        .collect(),
-                    files: vec![],
-                });
-            } else if !is_base {
-                issues.extend(addon_issue(
-                    profile.overhaul,
-                    mod_id,
-                    kind,
-                    crate::overhaul::target(&row)?.as_ref(),
-                ));
-            }
-            mods.push(ActiveMod {
-                mod_id,
-                name: get(&row, "name")?,
-                version_label: get(&row, "version_label")?,
-                dependencies: dependencies(&mut tx, version_id).await?,
-            });
-            versions.push(version_id);
-        }
-        if versions.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // В O02 у одной версии бывают разные наборы пакетов в разных профилях.
-        // Пока не сняты корни выбранных пакетов, сравнивать ключи в SQL нельзя.
-        let managed = profile.overhaul.is_some() && profile.settings.get("managed").is_some();
-        let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT version_id, managed_path, normalized_key, content_hash, role FROM mod_files
-             WHERE version_id IN (",
-        );
-        push_ids(&mut query, &versions);
-        if managed {
-            query.push(")");
-        } else {
-            query.push(
-                ") AND (role IN ('native', 'proxy') OR role = 'package' AND normalized_key IN (
-                SELECT normalized_key FROM mod_files WHERE role = 'package' AND version_id IN (",
-            );
-            push_ids(&mut query, &versions);
-            query.push(") GROUP BY normalized_key HAVING count(*) > 1))");
-        }
-        let mut files = query
-            .build()
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(db_error)?
-            .iter()
-            .map(|row| {
-                let id: Uuid = get(row, "version_id")?;
-                Ok(ActiveFile {
-                    order: versions
-                        .iter()
-                        .position(|v| *v == id)
-                        .ok_or_else(|| not_found(id))?,
-                    managed_path: get(row, "managed_path")?,
-                    normalized_key: get(row, "normalized_key")?,
-                    content_hash: hash(row, "content_hash")?,
-                    role: parse(row, "role")?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if managed {
-            files = er_core::managed::active_files(&profile.settings["managed"], files)?;
-        }
-        issues.extend(analyze(&mods, files));
-        Ok(issues)
+        analyze_in(&mut tx, profile).await
     }
 
     pub async fn load_points(&self, version_id: Uuid) -> Result<LoadPoints> {
@@ -331,4 +241,101 @@ async fn dependencies(
             })
         })
         .collect()
+}
+
+pub(crate) async fn analyze_in(
+    tx: &mut Transaction<'_, Sqlite>,
+    profile: &Profile,
+) -> Result<Vec<Issue>> {
+    let mut mods = Vec::new();
+    let mut versions = Vec::new();
+    let mut issues = Vec::new();
+    for (mod_id, version_id) in profile.active_versions() {
+        let row = sqlx::query(
+            "SELECT m.name, m.content_kind, v.version_label, v.addon_target_json
+                 FROM mod_versions v JOIN mods m ON m.id = v.mod_id
+                 WHERE v.id = ? AND v.mod_id = ?",
+        )
+        .bind(version_id)
+        .bind(mod_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| not_found(version_id))?;
+        let kind = parse(&row, "content_kind")?;
+        let is_base = mods.is_empty() && profile.overhaul.is_some();
+        if is_base != (kind == ContentKind::Overhaul) {
+            issues.push(Issue {
+                error: base_conflict(version_id),
+                mod_ids: profile
+                    .overhaul
+                    .iter()
+                    .map(|b| b.mod_id)
+                    .chain([mod_id])
+                    .collect(),
+                files: vec![],
+            });
+        } else if !is_base {
+            issues.extend(addon_issue(
+                profile.overhaul,
+                mod_id,
+                kind,
+                crate::overhaul::target(&row)?.as_ref(),
+            ));
+        }
+        mods.push(ActiveMod {
+            mod_id,
+            name: get(&row, "name")?,
+            version_label: get(&row, "version_label")?,
+            dependencies: dependencies(tx, version_id).await?,
+        });
+        versions.push(version_id);
+    }
+    if versions.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // В O02 у одной версии бывают разные наборы пакетов в разных профилях.
+    // Пока не сняты корни выбранных пакетов, сравнивать ключи в SQL нельзя.
+    let managed = profile.overhaul.is_some() && profile.settings.get("managed").is_some();
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT version_id, managed_path, normalized_key, content_hash, role FROM mod_files
+             WHERE version_id IN (",
+    );
+    push_ids(&mut query, &versions);
+    if managed {
+        query.push(")");
+    } else {
+        query.push(
+            ") AND (role IN ('native', 'proxy') OR role = 'package' AND normalized_key IN (
+                SELECT normalized_key FROM mod_files WHERE role = 'package' AND version_id IN (",
+        );
+        push_ids(&mut query, &versions);
+        query.push(") GROUP BY normalized_key HAVING count(*) > 1))");
+    }
+    let mut files = query
+        .build()
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .iter()
+        .map(|row| {
+            let id: Uuid = get(row, "version_id")?;
+            Ok(ActiveFile {
+                order: versions
+                    .iter()
+                    .position(|v| *v == id)
+                    .ok_or_else(|| not_found(id))?,
+                managed_path: get(row, "managed_path")?,
+                normalized_key: get(row, "normalized_key")?,
+                content_hash: hash(row, "content_hash")?,
+                role: parse(row, "role")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if managed {
+        files = er_core::managed::active_files(&profile.settings["managed"], files)?;
+    }
+    issues.extend(analyze(&mods, files));
+    Ok(issues)
 }

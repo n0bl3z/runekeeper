@@ -12,7 +12,9 @@ use std::{
 };
 
 use er_core::{Compatibility, Error, Mod, ModFile, ModVersion, Provider, Result, Sha256, now};
-use er_storage::{Storage, Workspace, ensure_space};
+use er_storage::{
+    Integrity, RemovalPlan, Storage, Workspace, check_library_parent, ensure_space, verify_files,
+};
 use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -74,7 +76,7 @@ pub struct ImportRequest {
 #[serde(tag = "status", content = "version", rename_all = "snake_case")]
 pub enum Outcome {
     Installed(ModVersion),
-    /// Этот архив с той же раскладкой уже в библиотеке. Ничего не изменено.
+    /// Та же версия уже установлена. Повреждённые файлы восстановлены при необходимости.
     AlreadyInstalled(ModVersion),
 }
 
@@ -158,14 +160,18 @@ pub async fn import(
         return Err(changed());
     }
     let same = db.versions_by_archive(archive.hash).await?;
-    if let Some(found) = same
+    let repair = same
         .into_iter()
-        .find(|v| v.manifest["layout"] == version.manifest["layout"])
-    {
-        return Ok(Outcome::AlreadyInstalled(found));
-    }
-    // БД проверит это ещё раз; здесь — чтобы не распаковывать гигабайты впустую.
-    if new_mod.is_none() {
+        .find(|v| v.manifest["layout"] == version.manifest["layout"]);
+    let (mod_id, version_id) = if let Some(found) = &repair {
+        if verify_version(workspace, db, found.id).await?.intact() {
+            return Ok(Outcome::AlreadyInstalled(found.clone()));
+        }
+        (found.mod_id, found.id)
+    } else {
+        (mod_id, version_id)
+    };
+    if repair.is_none() && new_mod.is_none() {
         check_existing(db, &version).await?;
     }
     let layout = Roots::find(&archive.files).layout(&archive.files, &request.layout)?;
@@ -173,6 +179,8 @@ pub async fn import(
     let staging = workspace.staging_dir();
     let job = staging.join(format!("{PREFIX}{mod_id}_{version_id}"));
     let target = workspace.mod_version_dir(mod_id, version_id);
+    let repairing = repair.is_some();
+    check_library_parent(&target)?;
     let work = {
         let (job, lock) = (job.clone(), lock.clone());
         blocking(move || {
@@ -195,11 +203,22 @@ pub async fn import(
                 })
                 .collect();
             sync_tree(&content, &files)?;
-            publish(&content, &target)?;
+            if !repairing {
+                publish(&content, &target)?;
+            }
             Ok(files)
         })
         .await
     };
+    if let Some(found) = repair {
+        let result = match work {
+            Ok(files) => replace(db, workspace, &found, &files, &job.join(CONTENT)).await,
+            Err(e) => Err(e),
+        };
+        finish(workspace, db, &job, mod_id, version_id).await?;
+        result?;
+        return Ok(Outcome::AlreadyInstalled(found));
+    }
     let result = match work {
         Ok(files) => db.add_mod_version(new_mod.as_ref(), &version, &files).await,
         Err(error) => Err(error),
@@ -212,6 +231,97 @@ pub async fn import(
     }
 }
 
+pub async fn verify_version(ws: &Workspace, db: &Storage, id: Uuid) -> Result<Integrity> {
+    let plan = db.plan_removal(id).await?;
+    let dir = ws.mod_version_dir(plan.mod_id, id);
+    let files = db.mod_files(id).await?;
+    blocking(move || verify_files(&dir, &files)).await
+}
+
+/// Точка фиксации — DELETE в SQLite. До неё recover оставит версию, после — дочистит.
+pub async fn remove_version(ws: &Workspace, db: &Storage, plan: &RemovalPlan) -> Result<()> {
+    let _lock = lock(ws)?;
+    recover_locked(ws, db).await?;
+    let (m, v) = (plan.mod_id, plan.version_id);
+    let target = ws.mod_version_dir(m, v);
+    check_library_parent(&target)?;
+    if exists(&target)?
+        && !target
+            .symlink_metadata()
+            .map_err(|e| write_error(&target, &e))?
+            .is_dir()
+    {
+        return Err(changed());
+    }
+    if !plan.removable() || db.plan_removal(v).await? != *plan {
+        return Err(Error::new(
+            "REFERENCE_VIOLATION",
+            "Версия используется или план устарел",
+            v,
+            "Обновите план удаления",
+        ));
+    }
+    let job = ws.staging_dir().join(format!("{PREFIX}{m}_{v}"));
+    fs::create_dir(&job).map_err(|e| write_error(&job, &e))?;
+    sync_dir(&ws.staging_dir())?;
+    let result = db.commit_removal(plan).await;
+    finish(ws, db, &job, m, v).await?;
+    result
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(write_error(path, &e)),
+    }
+}
+
+fn move_dir(from: &Path, to: &Path) -> Result<()> {
+    if exists(to)? {
+        return Err(changed());
+    }
+    fs::rename(from, to).map_err(|e| write_error(to, &e))?;
+    sync_dir(to.parent().unwrap())?;
+    sync_dir(from.parent().unwrap())
+}
+
+pub(crate) fn repair_job(ws: &Workspace, version: &ModVersion) -> PathBuf {
+    ws.staging_dir()
+        .join(format!("{PREFIX}{}_{}", version.mod_id, version.id))
+}
+
+/// Подмена готовой копией. Журнал B03 хранит старую папку до публикации новой.
+pub(crate) async fn replace(
+    db: &Storage,
+    ws: &Workspace,
+    version: &ModVersion,
+    files: &[ModFile],
+    content: &Path,
+) -> Result<()> {
+    let id = version.id;
+    let m = version.mod_id;
+    let mut expected = db.mod_files(id).await?;
+    let mut actual = files.to_vec();
+    expected.sort_by(|a, b| a.managed_path.cmp(&b.managed_path));
+    actual.sort_by(|a, b| a.managed_path.cmp(&b.managed_path));
+    if actual != expected {
+        return Err(changed());
+    }
+    let target = ws.mod_version_dir(m, id);
+    check_library_parent(&target)?;
+    let job = repair_job(ws, version);
+    fs::create_dir_all(&job).map_err(|e| write_error(&job, &e))?;
+    sync_dir(&ws.staging_dir())?;
+    db.repair_version(m, id, || {
+        if exists(&target)? {
+            move_dir(&target, &job.join("previous"))?;
+        }
+        publish(content, &target)
+    })
+    .await
+}
+
 /// Убирает следы прерванных импортов. Вызывать при старте приложения.
 /// Возвращает число найденных импортов; `IMPORT_BUSY`, если импорт идёт сейчас.
 pub async fn recover(workspace: &Workspace, db: &Storage) -> Result<usize> {
@@ -219,7 +329,7 @@ pub async fn recover(workspace: &Workspace, db: &Storage) -> Result<usize> {
     recover_locked(workspace, db).await
 }
 
-async fn recover_locked(workspace: &Workspace, db: &Storage) -> Result<usize> {
+pub(crate) async fn recover_locked(workspace: &Workspace, db: &Storage) -> Result<usize> {
     let staging = workspace.staging_dir();
     let read = |e: io::Error| write_error(&staging, &e);
     let mut count = crate::managed::recover(workspace, db).await?;
@@ -239,7 +349,7 @@ async fn recover_locked(workspace: &Workspace, db: &Storage) -> Result<usize> {
 }
 
 /// Удаляет файлы версии, если её нет в БД, и затем журнал. Возвращает, есть ли версия в БД.
-async fn finish(
+pub(crate) async fn finish(
     workspace: &Workspace,
     db: &Storage,
     job: &Path,
@@ -248,9 +358,35 @@ async fn finish(
 ) -> Result<bool> {
     let versions = db.mod_versions(mod_id).await?;
     let recorded = versions.iter().any(|v| v.id == version_id);
+    let target = workspace.mod_version_dir(mod_id, version_id);
+    check_library_parent(&target)?;
+    if !exists(job)? {
+        return Ok(recorded);
+    }
+    if !job
+        .symlink_metadata()
+        .map_err(|e| write_error(job, &e))?
+        .is_dir()
+    {
+        return Err(changed());
+    }
+    let previous = job.join("previous");
+    if recorded && exists(&previous)? {
+        if exists(&target)? {
+            // В повреждённой папке могут быть чужие файлы. Сохраняем её вне активной библиотеки.
+            let quarantine = workspace
+                .staging_dir()
+                .join(format!("damaged-{version_id}-{}", Uuid::new_v4()));
+            move_dir(&previous, &quarantine)?;
+        } else {
+            db.repair_version(mod_id, version_id, || move_dir(&previous, &target))
+                .await?;
+        }
+    }
     if !recorded {
-        let target = workspace.mod_version_dir(mod_id, version_id);
-        remove_tree(&target)?;
+        if exists(&target)? {
+            move_dir(&target, &job.join("removed"))?;
+        }
         // Удалится, только если пуста: у мода могут быть другие версии.
         let _ = fs::remove_dir(target.parent().expect("mods/<mod_id>"));
     }
