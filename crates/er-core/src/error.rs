@@ -12,10 +12,18 @@ pub enum Severity {
     Blocker,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorAction {
+    CreateSeparateProfile,
+}
+
 /// Ошибка раздела 4.2. UI выбирает поведение и перевод по `code`, а не по тексту.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Error {
     pub code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<ErrorAction>,
     pub severity: Severity,
     pub message: &'static str,
     /// Технические детали. Могут содержать локальные пути, но не секреты.
@@ -33,6 +41,7 @@ impl Error {
     ) -> Self {
         Self {
             code,
+            action: None,
             severity: Severity::Blocker,
             message,
             detail: detail.to_string(),

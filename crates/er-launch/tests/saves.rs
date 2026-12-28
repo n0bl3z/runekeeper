@@ -98,6 +98,7 @@ async fn make_profile(db: &Storage, env: &Env, name: &str, mode: ProfileMode) ->
         SavePolicy::Isolated
     };
     let profile = Profile {
+        overhaul: None,
         id: Uuid::new_v4(),
         name: name.into(),
         installation_id: env.installation.id,

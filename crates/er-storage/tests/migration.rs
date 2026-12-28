@@ -36,6 +36,119 @@ async fn old_database(dir: &Path) -> (PathBuf, Uuid) {
     (path, id)
 }
 
+#[tokio::test]
+async fn upgrade_from_0004_preserves_library_profiles_and_snapshot() {
+    use er_core::{Classification, ProfileKind, ProfileMode, Sha256};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (path, id) = old_database(dir.path()).await;
+    let mut conn = raw(&path, false).await;
+    sqlx::migrate!().run_to(4, &mut conn).await.unwrap();
+    let vanilla = Uuid::new_v4();
+    let coop = Uuid::new_v4();
+    for (profile_id, mode, policy) in [
+        (vanilla, "vanilla", "vanilla"),
+        (coop, "seamless_coop", "isolated"),
+    ] {
+        sqlx::query("INSERT INTO profiles VALUES (?, ?, ?, ?, NULL, ?, ?, '{}', 100)")
+            .bind(profile_id)
+            .bind(mode)
+            .bind(id)
+            .bind(id)
+            .bind(mode)
+            .bind(policy)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let mod_id = Uuid::new_v4();
+    let version_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO mods VALUES (?, 'Старый мод', 'Автор', 'local', NULL, NULL, NULL, 25)",
+    )
+    .bind(mod_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO mod_versions VALUES (?, ?, '1.7', NULL, NULL, '{}', 30, 'unknown')")
+        .bind(version_id)
+        .bind(mod_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profile_mods VALUES (?, ?, ?, 1, 0, '{\"variant\":3}')")
+        .bind(id)
+        .bind(mod_id)
+        .bind(version_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let old = json!({"schema_version":1,"profile":{
+        "id":id,"name":"Старый","installation_id":id,"runtime_id":id,"engine_version_id":null,
+        "mode":"modded","save_policy":"isolated","settings":{},
+        "mods":[{"mod_id":mod_id,"version_id":version_id,"enabled":true,"options":{"variant":3}}]
+    }})
+    .to_string();
+    sqlx::query("INSERT INTO profile_snapshots VALUES (?1, ?1, NULL, ?2, ?3, 50)")
+        .bind(id)
+        .bind(Sha256::of(old.as_bytes()).0.to_vec())
+        .bind(&old)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO snapshot_mods VALUES (?, ?, ?)")
+        .bind(id)
+        .bind(mod_id)
+        .bind(version_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    // Миграция не должна править занятый профиль через триггер 0004.
+    sqlx::query(
+        "INSERT INTO launch_sessions (id, profile_id, installation_id, status, started_at)
+                 VALUES (?1, ?1, ?1, 'preparing', 60)",
+    )
+    .bind(id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let db = Storage::open(&path).await.unwrap();
+    assert_eq!(db.profiles().await.unwrap().len(), 3);
+    let p = db.profile(id).await.unwrap();
+    assert_eq!(p.kind(), ProfileKind::ModdedVanilla);
+    assert_eq!(p.mods[0].options, json!({"variant":3}));
+    assert_eq!(
+        db.profile(vanilla).await.unwrap().kind(),
+        ProfileKind::Vanilla
+    );
+    assert_eq!(
+        db.profile(coop).await.unwrap().mode,
+        ProfileMode::SeamlessCoop
+    );
+    let snapshot = db.snapshots(id).await.unwrap().pop().unwrap();
+    assert_eq!(snapshot.manifest_json, old);
+    assert_eq!(snapshot.manifest().unwrap().profile, p);
+    let item = db.mods().await.unwrap().pop().unwrap();
+    assert_eq!(item.name, "Старый мод");
+    assert_eq!(item.classification, Classification::default());
+    let release = db.mod_versions(item.id).await.unwrap().pop().unwrap();
+    assert_eq!(release.id, version_id);
+    assert_eq!(release.version_label, "1.7");
+    assert_eq!(
+        db.save_profile(&p).await.unwrap_err().code,
+        "PROFILE_IN_SESSION"
+    );
+    db.close().await;
+    assert_eq!(
+        versions(&dir.path().join("launcher.sqlite.before-0005.bak")).await,
+        [1, 2, 3, 4]
+    );
+    assert!(versions(&path).await.contains(&5));
+}
+
 async fn versions(path: &Path) -> Vec<i64> {
     let mut db = raw(path, false).await;
     let versions = sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")

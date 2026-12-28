@@ -105,6 +105,7 @@ async fn prepare_restore_fixture(with_target: bool) -> Fixture {
         capabilities: Default::default(),
     };
     let profile = Profile {
+        overhaul: None,
         id: Uuid::new_v4(),
         name: "Модовый".into(),
         installation_id: installation.id,

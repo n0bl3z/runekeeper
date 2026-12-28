@@ -84,6 +84,25 @@ text_enum!(FileRole {
     Readme = "readme",
     Unknown = "unknown",
 });
+text_enum!(ContentKind {
+    Ordinary = "ordinary",
+    Graphics = "graphics",
+    Utility = "utility",
+    Overhaul = "overhaul",
+    OverhaulAddon = "overhaul_addon",
+    CompatibilityPatch = "compatibility_patch",
+    Unknown = "unknown",
+});
+text_enum!(ProfileKind {
+    Vanilla = "vanilla",
+    ModdedVanilla = "modded_vanilla",
+    Overhaul = "overhaul",
+});
+text_enum!(LaunchStrategy {
+    Me3Managed = "me3_managed",
+    Me2ManagedLegacy = "me2_managed_legacy",
+    ImportOnly = "import_only",
+});
 text_enum!(ProfileMode {
     Vanilla = "vanilla",
     Modded = "modded",
@@ -249,6 +268,7 @@ impl EngineVersion {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Mod {
+    pub classification: crate::Classification,
     pub id: Uuid,
     pub name: String,
     pub author: Option<String>,
@@ -261,6 +281,7 @@ pub struct Mod {
 
 impl Mod {
     pub fn validate(&self) -> Result<()> {
+        self.classification.validate()?;
         check_id(self.id)?;
         check_text(&self.name, "name")
     }
@@ -322,6 +343,9 @@ pub struct Profile {
     pub engine_version_id: Option<Uuid>,
     pub mode: ProfileMode,
     pub save_policy: SavePolicy,
+    /// Отсутствует в старых снапшотах. Основа загружается до всех дополнений.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhaul: Option<crate::OverhaulBase>,
     pub settings: Value,
     /// Порядок элементов и есть приоритет: первый загружается первым.
     pub mods: Vec<ProfileMod>,
@@ -340,6 +364,18 @@ impl Profile {
         check_id(self.id)?;
         check_text(&self.name, "name")?;
         check_object(&self.settings, "settings")?;
+        if let Some(base) = self.overhaul {
+            check_id(base.mod_id)?;
+            check_id(base.version_id)?;
+            if self.mode != ProfileMode::Modded
+                || self
+                    .mods
+                    .iter()
+                    .any(|m| m.mod_id == base.mod_id || m.version_id == base.version_id)
+            {
+                return Err(crate::base_conflict(base.version_id));
+            }
+        }
         let vanilla = self.mode == ProfileMode::Vanilla;
         if vanilla != (self.save_policy == SavePolicy::Vanilla) {
             return Err(Error::new(
@@ -390,12 +426,16 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    const SCHEMA_VERSION: u32 = 1;
+    // Сохраняем формат и хеш прежних профилей. Старый читатель должен отвергнуть
+    // снапшот с основой, иначе при восстановлении он пропустил бы её.
+    fn schema_version(profile: &Profile) -> u32 {
+        if profile.overhaul.is_some() { 2 } else { 1 }
+    }
 
     pub fn new(profile: &Profile) -> Result<Self> {
         profile.validate()?;
         let manifest_json = serde_json::to_string(&SnapshotManifest {
-            schema_version: Self::SCHEMA_VERSION,
+            schema_version: Self::schema_version(profile),
             profile: profile.clone(),
         })
         .expect("в профиле нет путей и нестроковых ключей");
@@ -423,13 +463,18 @@ impl Snapshot {
         }
         let manifest: SnapshotManifest =
             serde_json::from_str(&self.manifest_json).map_err(|e| broken(e.to_string()))?;
-        if manifest.schema_version != Self::SCHEMA_VERSION || manifest.profile.id != self.profile_id
+        if manifest.schema_version != Self::schema_version(&manifest.profile)
+            || manifest.profile.id != self.profile_id
         {
             return Err(broken(format!(
                 "schema_version {}, профиль {}",
                 manifest.schema_version, manifest.profile.id
             )));
         }
+        manifest
+            .profile
+            .validate()
+            .map_err(|e| broken(e.to_string()))?;
         Ok(manifest)
     }
 }
@@ -494,6 +539,7 @@ mod tests {
             engine_version_id: None,
             mode: ProfileMode::Modded,
             save_policy: SavePolicy::Isolated,
+            overhaul: None,
             settings: json!({}),
             mods: vec![ProfileMod {
                 mod_id: Uuid::new_v4(),

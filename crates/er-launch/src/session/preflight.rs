@@ -64,6 +64,7 @@ pub struct LaunchRequest {
 pub enum Action {
     Retry,
     EditProfile,
+    CreateSeparateProfile,
     RefreshInstallations,
     InstallEngine,
     ReinstallMod,
@@ -88,6 +89,7 @@ impl From<Issue> for Check {
     fn from(issue: Issue) -> Self {
         use Action::*;
         let actions: &[Action] = match issue.error.code {
+            "OVERHAUL_BASE_CONFLICT" => &[CreateSeparateProfile],
             "GAME_NOT_FOUND" | "GAME_NOT_USABLE" | "GAME_INCOMPLETE" | "GAME_UNREADABLE" => {
                 &[RefreshInstallations, EditProfile]
             }
@@ -205,6 +207,9 @@ impl Launcher {
             .find(|f| f.installation.id == profile.installation_id);
 
         let mut issues = Issues::default();
+        if let Some(base) = profile.overhaul {
+            issues.extend(crate::input::overhaul_blockers(base));
+        }
         let mut plan = None;
         let mut target = None;
         if let Some(found) = found {
@@ -229,7 +234,11 @@ impl Launcher {
                         None
                     }
                 };
-                let account = self.check_save(request, &profile, game, runtime, &mut issues)?;
+                let account = if profile.overhaul.is_none() {
+                    self.check_save(request, &profile, game, runtime, &mut issues)?
+                } else {
+                    None
+                };
                 if let (Some(plan), Some((_, report))) = (&mut plan, &account) {
                     plan.save_name.clone_from(&report.target_save_name);
                     plan.copies_vanilla_save =
@@ -521,9 +530,9 @@ async fn modded_plan(
 ) -> Result<Option<SessionPlan>> {
     let ready = prepare_launch(db, workspace, profile).await?;
     issues.extend(ready.issues);
-    for item in profile.mods.iter().filter(|m| m.enabled) {
-        let dir = workspace.mod_version_dir(item.mod_id, item.version_id);
-        let files = db.mod_files(item.version_id).await?;
+    for (mod_id, version_id) in profile.active_versions() {
+        let dir = workspace.mod_version_dir(mod_id, version_id);
+        let files = db.mod_files(version_id).await?;
         let detail = dir.display().to_string();
         // shortcut: сверяется размер, а не SHA-256; хеш всех файлов добавить, если сборки
         // начнут портиться без изменения размера.
@@ -546,7 +555,7 @@ async fn modded_plan(
                     detail,
                     "Установите мод заново",
                 ),
-                mod_ids: vec![item.mod_id],
+                mod_ids: vec![mod_id],
                 files: damaged,
             });
         }

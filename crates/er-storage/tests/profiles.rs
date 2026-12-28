@@ -413,6 +413,8 @@ async fn profile_view_matches_ui_contract() {
             "runtimeId": p.runtime_id,
             "engineVersion": null,
             "separateSave": true,
+            "profileKind": "modded_vanilla",
+            "overhaul": null,
             "mods": [{"modId": a.mod_id, "versionId": a.id, "enabled": true}],
             "updatedAt": updated,
             "history": [{"id": snapshot.id, "createdAt": created, "modCount": 1}],

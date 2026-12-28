@@ -120,6 +120,7 @@ pub async fn import(
             source_url,
         } => {
             let item = Mod {
+                classification: Default::default(),
                 id: Uuid::new_v4(),
                 name,
                 author,
