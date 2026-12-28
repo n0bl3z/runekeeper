@@ -5,7 +5,7 @@ fn parse(text: &str) -> Value {
 }
 
 #[test]
-fn window_is_titled_runekeeper_and_gets_only_title_bar_permissions() {
+fn window_is_titled_runekeeper_and_gets_only_title_bar_and_event_permissions() {
     let config = parse(include_str!("../tauri.conf.json"));
     assert_eq!(config["app"]["windows"][0]["title"], "Runekeeper");
     assert!(config["app"]["security"]["csp"].is_string());
@@ -22,7 +22,9 @@ fn window_is_titled_runekeeper_and_gets_only_title_bar_permissions() {
                 "core:window:allow-toggle-maximize",
                 "core:window:allow-internal-toggle-maximize",
                 "core:window:allow-close",
-                "core:window:allow-start-dragging"
+                "core:window:allow-start-dragging",
+                "core:event:allow-listen",
+                "core:event:allow-unlisten"
             ])
         );
         files += 1;

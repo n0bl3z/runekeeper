@@ -1,8 +1,22 @@
 // Без этого релизная сборка на Windows открывает лишнее окно консоли.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod commands;
+mod core;
+mod settings;
+#[cfg(test)]
+mod tests;
+mod views;
+
+use tauri::{Manager, RunEvent};
+
 fn main() {
-    tauri::Builder::default()
-        .run(tauri::generate_context!())
-        .expect("не удалось запустить приложение Runekeeper");
+    commands::register(tauri::Builder::default().plugin(tauri_plugin_dialog::init()))
+        .build(tauri::generate_context!())
+        .expect("не удалось запустить приложение Runekeeper")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                tauri::async_runtime::block_on(app.state::<commands::App>().close());
+            }
+        });
 }

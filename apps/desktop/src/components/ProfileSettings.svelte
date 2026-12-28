@@ -52,11 +52,12 @@
   <Select
     label={t.profiles.runtime}
     bind:value={form.runtimeId}
-    options={app.runtimes.map((r) => ({ value: r.id, label: `${r.name} ${r.version}` }))}
+    options={app.runtimes.map((r) => ({ value: r.id, label: `${r.name} ${r.version}`.trim() }))}
   />
   <div class="row">
     <p class="grow">
-      <span class="small muted">{t.profiles.engine}</span><br />ME3 {profile.engineVersion}
+      <span class="small muted">{t.profiles.engine}</span><br />ME3 {profile.engineVersion ??
+        t.common.notSelected}
     </p>
     <Button small feature="engine">{t.settings.engineUpdate}</Button>
   </div>

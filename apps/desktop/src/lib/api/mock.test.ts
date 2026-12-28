@@ -61,7 +61,7 @@ test('ответы — копии: их правка не меняет данн�
 });
 
 test('предпросмотр не предлагает писать прокси-DLL в папку игры', async () => {
-  const plan = await createMockBackend('default', 0).previewInstall('optiscaler', 'vanilla');
+  const plan = await createMockBackend('default', 0).previewCatalogMod('optiscaler', 'vanilla');
   expect(plan.items.find((i) => i.role === 'proxy')).toMatchObject({ target: null });
 });
 
@@ -70,4 +70,21 @@ test('сценарий ошибки возвращает структуриро�
     code: 'STORAGE_UNAVAILABLE',
   });
   expect(scenarioFromUrl('?demo=нет-такого')).toBe('default');
+});
+
+test('архив без выбранной папки не показывает план, отмена прерывает установку', async () => {
+  const backend = createMockBackend('default', 1);
+  const id = (await backend.pickArchive())!;
+  const none = { package_root: null, native_root: null };
+  await expect(backend.previewInstall(id, none, null, 'vanilla')).rejects.toMatchObject({
+    code: 'LAYOUT_EMPTY',
+  });
+  const layout = { ...none, package_root: 'Обычный' };
+  const plan = await backend.previewInstall(id, layout, null, 'vanilla');
+  expect(plan.collisions).toMatchObject([{ code: 'FILE_OVERWRITE' }]);
+  const request = { layout, modId: null, name: 'Значки', version: '1' };
+  const cancelled = backend.installMod(id, request, () => void backend.cancelTask(id));
+  await expect(cancelled).rejects.toMatchObject({ code: 'CANCELLED' });
+  const { modId } = await backend.installMod(id, request, () => {});
+  expect((await backend.listMods()).find((m) => m.id === modId)?.name).toBe('Значки');
 });

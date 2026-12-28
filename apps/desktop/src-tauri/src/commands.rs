@@ -1,0 +1,354 @@
+//! Команды и события Tauri. Проверки и правила — в `core.rs` и crates ядра.
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use er_core::{Error, Result};
+use er_platform::Sources;
+use er_providers::{LayoutChoice, Progress, Stage};
+use er_storage::Locations;
+use serde::Serialize;
+use tauri::{AppHandle, Builder, Emitter, Manager, Runtime, State, WebviewWindow};
+use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
+use tokio::sync::{OnceCell, oneshot};
+use uuid::Uuid;
+
+use crate::{
+    core::{Core, InstallRequest, NewProfile, ProfilePatch},
+    views::*,
+};
+
+const TASK_PROGRESS: &str = "task/progress";
+const INSTALLATION_CHANGED: &str = "installation/changed";
+
+type Places = Box<dyn Fn() -> Result<(Locations, Sources)> + Send + Sync>;
+
+/// Ядро открывается первой командой. После ошибки следующая команда пробует снова.
+pub struct App {
+    places: Places,
+    core: OnceCell<Arc<Core>>,
+}
+
+impl App {
+    pub fn new(places: impl Fn() -> Result<(Locations, Sources)> + Send + Sync + 'static) -> Self {
+        Self {
+            places: Box::new(places),
+            core: OnceCell::new(),
+        }
+    }
+
+    async fn core(&self) -> Result<&Core> {
+        let open = async || {
+            let (locations, sources) = (self.places)()?;
+            Core::open(locations, sources).await.map(Arc::new)
+        };
+        self.core.get_or_try_init(open).await.map(|core| &**core)
+    }
+
+    pub async fn close(&self) {
+        if let Some(core) = self.core.get() {
+            core.close().await;
+        }
+    }
+}
+
+pub fn register<R: Runtime>(builder: Builder<R>) -> Builder<R> {
+    builder
+        .manage(App::new(|| Ok((Locations::system()?, Sources::system()?))))
+        .invoke_handler(handler())
+}
+
+pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        get_app_info,
+        get_settings,
+        list_installations,
+        discover_installations,
+        add_manual_installation,
+        list_runtimes,
+        validate_runtime,
+        list_profiles,
+        create_profile,
+        clone_profile,
+        update_profile,
+        remove_profile,
+        set_active_profile,
+        set_mod_enabled,
+        set_load_order,
+        set_profile_mod,
+        remove_profile_mod,
+        list_mods,
+        list_mod_files,
+        analyze_profile,
+        pick_archive,
+        inspect_archive,
+        preview_install,
+        install_mod,
+        cancel_task,
+        discard_archive,
+    ]
+}
+
+/// Открывает ядро и один раз запускает поиск игры в фоне.
+#[tauri::command]
+async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
+    let state = app.state::<App>();
+    let core = state.core().await?;
+    let info = AppInfo {
+        version: app.package_info().version.to_string(),
+        platform: if cfg!(windows) { "Windows" } else { "Linux" },
+        features: &["install", "filePicker"],
+        recovered: core.recovered,
+        notices: errors(&core.notices),
+    };
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<App>();
+        // Об ошибке поиска сообщат диагностика и кнопка «Найти снова»: они повторят его.
+        if let Ok(core) = state.core().await
+            && core.ensure_scanned().await.is_ok()
+        {
+            let _ = handle.emit(INSTALLATION_CHANGED, ());
+        }
+    });
+    Ok(info)
+}
+
+#[tauri::command]
+async fn get_settings(app: State<'_, App>) -> Result<SettingsView> {
+    app.core().await?.settings().await
+}
+
+#[tauri::command]
+async fn list_installations(app: State<'_, App>) -> Result<Vec<InstallationView>> {
+    app.core().await?.installations().await
+}
+
+#[tauri::command]
+async fn discover_installations(app: State<'_, App>) -> Result<DiscoveryView> {
+    app.core().await?.discover().await
+}
+
+/// Путь выбирается только в системном диалоге. `None` — пользователь передумал.
+#[tauri::command]
+async fn add_manual_installation<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+) -> Result<Option<InstallationView>> {
+    let core = app.core().await?;
+    match ask(&window, |dialog, done| dialog.pick_folder(done)).await? {
+        Some(path) => core.add_installation(path).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+async fn list_runtimes(app: State<'_, App>) -> Result<Vec<RuntimeView>> {
+    app.core().await?.runtimes().await
+}
+
+#[tauri::command]
+async fn validate_runtime(
+    app: State<'_, App>,
+    installation_id: Uuid,
+    runtime_id: Uuid,
+) -> Result<AssessmentView> {
+    let core = app.core().await?;
+    core.validate_runtime(installation_id, runtime_id).await
+}
+
+#[tauri::command]
+async fn list_profiles(app: State<'_, App>) -> Result<ProfilesView> {
+    app.core().await?.profiles().await
+}
+
+#[tauri::command]
+async fn create_profile(app: State<'_, App>, input: NewProfile) -> Result<Uuid> {
+    app.core().await?.create_profile(input).await
+}
+
+#[tauri::command]
+async fn clone_profile(app: State<'_, App>, id: Uuid, name: String) -> Result<Uuid> {
+    app.core().await?.clone_profile(id, &name).await
+}
+
+#[tauri::command]
+async fn update_profile(app: State<'_, App>, id: Uuid, patch: ProfilePatch) -> Result<()> {
+    app.core().await?.update_profile(id, patch).await
+}
+
+#[tauri::command]
+async fn remove_profile(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.remove_profile(id).await
+}
+
+#[tauri::command]
+async fn set_active_profile(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.set_active_profile(id).await
+}
+
+#[tauri::command]
+async fn set_mod_enabled(
+    app: State<'_, App>,
+    profile_id: Uuid,
+    mod_id: Uuid,
+    enabled: bool,
+) -> Result<()> {
+    let core = app.core().await?;
+    core.set_mod_enabled(profile_id, mod_id, enabled).await
+}
+
+#[tauri::command]
+async fn set_load_order(app: State<'_, App>, profile_id: Uuid, mod_ids: Vec<Uuid>) -> Result<()> {
+    let core = app.core().await?;
+    core.set_load_order(profile_id, &mod_ids).await
+}
+
+#[tauri::command]
+async fn set_profile_mod(
+    app: State<'_, App>,
+    profile_id: Uuid,
+    mod_id: Uuid,
+    version_id: Uuid,
+) -> Result<()> {
+    let core = app.core().await?;
+    core.set_profile_mod(profile_id, mod_id, version_id).await
+}
+
+#[tauri::command]
+async fn remove_profile_mod(app: State<'_, App>, profile_id: Uuid, mod_id: Uuid) -> Result<()> {
+    let core = app.core().await?;
+    core.remove_profile_mod(profile_id, mod_id).await
+}
+
+#[tauri::command]
+async fn list_mods(app: State<'_, App>) -> Result<Vec<ModView>> {
+    app.core().await?.mods().await
+}
+
+#[tauri::command]
+async fn list_mod_files(app: State<'_, App>, version_id: Uuid) -> Result<FilesView> {
+    app.core().await?.mod_files(version_id).await
+}
+
+#[tauri::command]
+async fn analyze_profile(app: State<'_, App>, profile_id: Uuid) -> Result<Vec<CheckView>> {
+    app.core().await?.analyze_profile(profile_id).await
+}
+
+#[tauri::command]
+async fn pick_archive<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+) -> Result<Option<Uuid>> {
+    let core = app.core().await?;
+    let path = ask(&window, |dialog, done| {
+        dialog.add_filter("ZIP", &["zip", "ZIP"]).pick_file(done);
+    })
+    .await?;
+    Ok(path.map(|path| core.add_archive(path)))
+}
+
+#[tauri::command]
+async fn inspect_archive<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    id: Uuid,
+) -> Result<ArchiveView> {
+    let core = app.core().await?;
+    core.inspect_archive(id, reporter(handle, id)).await
+}
+
+#[tauri::command]
+async fn preview_install(
+    app: State<'_, App>,
+    id: Uuid,
+    layout: LayoutChoice,
+    mod_id: Option<Uuid>,
+    profile_id: Option<Uuid>,
+) -> Result<PlanView> {
+    let core = app.core().await?;
+    core.preview_install(id, &layout, mod_id, profile_id).await
+}
+
+#[tauri::command]
+async fn install_mod<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    id: Uuid,
+    request: InstallRequest,
+) -> Result<ImportedView> {
+    let core = app.core().await?;
+    core.install_mod(id, request, reporter(handle, id)).await
+}
+
+#[tauri::command]
+async fn cancel_task(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.cancel_task(id)
+}
+
+#[tauri::command]
+async fn discard_archive(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.discard_archive(id);
+    Ok(())
+}
+
+type Picked = Box<dyn FnOnce(Option<FilePath>) + Send>;
+
+/// Системный диалог поверх окна. Не блокирует ни окно, ни поток команд.
+async fn ask<R: Runtime>(
+    window: &WebviewWindow<R>,
+    show: impl FnOnce(FileDialogBuilder<R>, Picked),
+) -> Result<Option<PathBuf>> {
+    let (send, receive) = oneshot::channel();
+    let dialog = window.dialog().file().set_parent(window);
+    show(
+        dialog,
+        Box::new(move |path| {
+            let _ = send.send(path);
+        }),
+    );
+    let failed = |detail: String| {
+        Error::new(
+            "FILE_DIALOG_FAILED",
+            "Не удалось открыть окно выбора файла",
+            detail,
+            "Повторите. На Linux проверьте, что установлен GTK 3",
+        )
+    };
+    let path = receive.await.map_err(|e| failed(e.to_string()))?;
+    path.map(|path| path.into_path().map_err(|e| failed(e.to_string())))
+        .transpose()
+}
+
+#[derive(Clone, Serialize)]
+struct TaskProgress {
+    id: Uuid,
+    sequence: u64,
+    stage: Stage,
+    done: u64,
+    total: u64,
+}
+
+/// Отправляет ход задачи в окно не чаще десяти раз в секунду и в конце этапа.
+fn reporter<R: Runtime>(app: AppHandle<R>, id: Uuid) -> impl FnMut(Progress) + Send + 'static {
+    let mut last: Option<Instant> = None;
+    let mut sequence = 0;
+    move |Progress { stage, done, total }| {
+        if done < total && last.is_some_and(|at| at.elapsed() < Duration::from_millis(100)) {
+            return;
+        }
+        last = Some(Instant::now());
+        sequence += 1;
+        let progress = TaskProgress {
+            id,
+            sequence,
+            stage,
+            done,
+            total,
+        };
+        let _ = app.emit(TASK_PROGRESS, progress);
+    }
+}

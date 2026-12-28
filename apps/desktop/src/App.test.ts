@@ -3,25 +3,9 @@ import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import App from './App.svelte';
 import { t } from './lib/i18n';
 import { sections } from './lib/router.svelte';
+import { polyfillDom } from './test-dom';
 
-// jsdom не умеет показывать <dialog> и popover: поведение в браузере проверяет e2e/ui.mjs.
-beforeAll(() => {
-  HTMLDialogElement.prototype.showModal ??= function () {
-    this.open = true;
-  };
-  HTMLDialogElement.prototype.close ??= function () {
-    this.open = false;
-  };
-  HTMLElement.prototype.showPopover ??= () => {};
-  HTMLElement.prototype.hidePopover ??= () => {};
-  const matches = Element.prototype.matches;
-  vi.spyOn(Element.prototype, 'matches').mockImplementation(function (
-    this: Element,
-    selector: string,
-  ) {
-    return selector !== ':popover-open' && matches.call(this, selector);
-  });
-});
+beforeAll(polyfillDom);
 
 let app: ReturnType<typeof mount>;
 const settle = () => vi.waitFor(() => expect(document.querySelector('main h1')).not.toBeNull());

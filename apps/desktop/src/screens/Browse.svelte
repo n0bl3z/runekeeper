@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
@@ -8,7 +9,9 @@
   import PageHeader from '../components/PageHeader.svelte';
   import Select from '../components/Select.svelte';
   import Tabs from '../components/Tabs.svelte';
-  import type { Category, Mod, ModSource } from '../lib/api/types';
+  import ImportDialog from '../components/ImportDialog.svelte';
+  import { backend } from '../lib/api';
+  import type { Category, Id, Mod, ModSource } from '../lib/api/types';
   import { app } from '../lib/app.svelte';
   import { formatCount, formatDate, formatSize } from '../lib/format';
   import { t } from '../lib/i18n';
@@ -25,14 +28,29 @@
   } from '../lib/icons';
   import { href } from '../lib/router.svelte';
 
-  let source = $state<ModSource>('nexus');
+  // Без каталога полезна только вкладка с архивами.
+  let source = $state<ModSource>(untrack(() => (app.info?.demo ? 'nexus' : 'local')));
   let category = $state<Category | 'all'>('all');
   let gameVersion = $state('all');
   let sort = $state<keyof typeof t.browse.sorts>('popular');
   let installing = $state<Mod | null>(null);
+  let archive = $state<Id | null>(null);
+  let picking = $state(false);
+
+  async function pick() {
+    picking = true;
+    try {
+      archive = await backend.pickArchive();
+    } catch (e) {
+      app.fail(e);
+    }
+    picking = false;
+  }
 
   const categories = Object.keys(t.categories) as Category[];
-  const versions = $derived([...new Set(app.mods.map((m) => m.gameVersion))].sort().reverse());
+  const versions = $derived(
+    [...new Set(app.mods.flatMap((m) => m.gameVersion ?? []))].sort().reverse(),
+  );
   const order: Record<typeof sort, (a: Mod, b: Mod) => number> = {
     popular: (a, b) => (b.downloads ?? 0) - (a.downloads ?? 0),
     updated: (a, b) => b.updatedAt.localeCompare(a.updatedAt),
@@ -69,7 +87,7 @@
         { value: 'local', label: t.browse.localTab, icon: Folder },
       ]}
     />
-    {#if source !== 'local' && !app.can(source)}
+    {#if app.info?.demo && source !== 'local' && !app.can(source)}
       <div class="grow">
         <Notice tone="locked">
           {source === 'nexus' ? t.browse.lockedNexus : t.browse.lockedGithub}
@@ -82,14 +100,22 @@
     {#if source === 'local'}
       <section class="drop">
         <Empty icon={Upload} title={t.browse.localTitle} body={t.browse.localBody}>
-          <Button variant="primary" icon={FolderOpen} feature="install">{t.browse.pick}</Button>
-          <Button icon={Folder} feature="install">{t.browse.pickFolder}</Button>
           <Button
-            icon={Search}
-            onclick={() => (installing = app.mods.find((m) => m.source === 'local') ?? null)}
+            variant="primary"
+            icon={FolderOpen}
+            feature="install"
+            disabled={picking}
+            onclick={pick}
           >
-            {t.browse.sample}
+            {t.browse.pick}
           </Button>
+          <Button icon={Folder} feature="folderImport">{t.browse.pickFolder}</Button>
+        </Empty>
+      </section>
+    {:else if !app.info?.demo && !app.can(source)}
+      <section class="card">
+        <Empty icon={Puzzle} title={t.browse.noCatalog} body={t.browse.noCatalogBody}>
+          <Button feature={source}>{t.settings.connect}</Button>
         </Empty>
       </section>
     {:else}
@@ -158,9 +184,11 @@
                       <Download size={15} />{formatCount(mod.downloads)}
                     </span>
                   {/if}
-                  <span title={t.browse.size}>
-                    <HardDrive size={15} />{formatSize(mod.sizeBytes)}
-                  </span>
+                  {#if mod.sizeBytes !== null}
+                    <span title={t.browse.size}>
+                      <HardDrive size={15} />{formatSize(mod.sizeBytes)}
+                    </span>
+                  {/if}
                   <span title={t.browse.updated(formatDate(mod.updatedAt))}>
                     <Calendar size={15} />{formatDate(mod.updatedAt)}
                   </span>
@@ -181,6 +209,7 @@
   </div>
 </div>
 
+{#if archive}<ImportDialog id={archive} onclose={() => (archive = null)} />{/if}
 {#if installing}<InstallDialog mod={installing} onclose={() => (installing = null)} />{/if}
 
 <style>

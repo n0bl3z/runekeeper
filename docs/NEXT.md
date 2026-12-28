@@ -10,11 +10,15 @@ B01–B05 готовы в ядре. Интерфейсы описаны в [ка
 
 - **B06, запуск** — команды `preflight`, `start_session`, `get_session`, `recover_session` поверх `er_launch::Launcher` (раздел «Запуск: команды Tauri» в [карте](agent-map.md)). `recover` вызвать при старте приложения.
 - **B06, сохранения** — список копий, восстановление, предложение ротации, копии удалённых профилей (`orphaned_backups`).
-- **B06, профили** — команды поверх `edit_profile`, `clone_profile`, `profile_views`, `analyze_profile`. Отличия от `types.ts` перечислены в [карте](agent-map.md).
-- **Подключение B03 к приложению (B06)** — вызвать `er_providers::recover` при старте, затем команды `preview` и `import`.
+- **B06, остаток после B05** — подключить запуск, сохранения и установку ME3:
+  1. операции добавить в `apps/desktop/src-tauri/src/core.rs`, команды — в `commands.rs` и список `handler()`;
+  2. методы — в `types.ts` (`Backend`), `tauri.ts` и `mock.ts`;
+  3. имя функции (`launch`, `saves`, `engine`) добавить в `features` в `get_app_info`: замок исчезнет, кнопке нужен `onclick` (`LaunchDialog.svelte`, `Saves.svelte`, `Settings.svelte`);
+  4. новый профиль привязать к установленной ME3 (`Core::create_profile`), замечание `SAVES_NOT_CHECKED` в `Core::analyze_profile` заменить настоящей проверкой сейва;
+  5. `backupLimit` сохранять в `settings.rs`: сейчас поле в Настройках закрыто.
 
 Новые миграции — отдельными файлами. `0002` занята B04, `0003` и `0004` — B05.
 
-Интерфейс готов на демо-данных раньше срока. Когда появятся команды B01–B05, их подключают в `apps/desktop/src/lib/api/index.ts` вместо `createMockBackend`; контракт — `types.ts` рядом. Новые экраны — по `docs/DESIGN.md`.
+Новые экраны — по `docs/DESIGN.md`.
 
 Профиль берёт установку из `er_platform::refresh` или `add_manual`, а среду — из `Runner::runtime` и `save_runtime` после выбора пользователя.

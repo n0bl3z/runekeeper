@@ -21,15 +21,20 @@
 | `crates/er-storage/src/sessions.rs`, `migrations/0004_launch_sessions.sql` | записи сессий и запрет менять профиль во время игры |
 | `crates/er-launch/fixtures/`, `crates/er-launch/tests/dry_run.rs` | виртуальная установка, эталон профиля и тесты CLI |
 | `docs/adr/0001-me3.md`, `docs/testing/` | проверка релиза A02, протокол A03 и матрица совместимости |
-| `apps/desktop/src-tauri/src/main.rs` | точка входа Tauri; команд IPC пока нет |
+| `apps/desktop/src-tauri/src/core.rs` | операции приложения поверх crates, без Tauri |
+| `apps/desktop/src-tauri/src/commands.rs` | команды, события, системный диалог, открытие ядра |
+| `apps/desktop/src-tauri/src/views.rs`, `settings.rs` | ответы команд; `config/settings.json` |
+| `apps/desktop/src-tauri/src/tests.rs` | путь пользователя, ошибки, IPC; `write_fixture` готовит папку для ручной проверки |
 | `apps/desktop/src-tauri/tauri.conf.json` | окно, CSP, сборка |
-| `apps/desktop/src-tauri/capabilities/default.json` | разрешения (только шапка окна) |
+| `apps/desktop/src-tauri/capabilities/default.json` | разрешения: шапка окна и подписка на события |
 | `apps/desktop/src-tauri/tests/config.rs` | охраняет заголовок окна и список разрешений |
 | `apps/desktop/src/App.svelte` | каркас и выбор экрана; тест рядом в `App.test.ts` |
 | `apps/desktop/src/screens/` | по файлу на раздел, карточка мода, первый запуск |
 | `apps/desktop/src/components/` | общие компоненты, описаны в `docs/DESIGN.md` |
-| `apps/desktop/src/lib/api/` | `types.ts` — контракт с ядром, `mock.ts` — демо-данные, `index.ts` — точка подмены |
+| `apps/desktop/src/lib/api/` | `types.ts` — контракт, `tauri.ts` — команды ядра, `mock.ts` — демо для браузера и тестов, `index.ts` — выбор между ними |
 | `apps/desktop/src/lib/app.svelte.ts` | общее состояние и `act()` для изменений |
+| `apps/desktop/src/lib/text.ts` | текст ошибки и замечания по коду |
+| `apps/desktop/src/App.tauri.test.ts` | интерфейс поверх подменённых команд Tauri |
 | `apps/desktop/src/lib/i18n/ru.ts` | все строки интерфейса |
 | `apps/desktop/src/styles/tokens.css` | цвета, кегли, отступы |
 | `apps/desktop/e2e/ui.mjs` | проверка собранного UI в Chromium и снимки |
@@ -71,17 +76,26 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 - **`set_dependencies`** пока никто не вызывает: импорт ZIP зависимостей не знает. Если `mod_id` пуст, обязательная зависимость считается отсутствующей, а несовместимость не проверяется.
 - **Удаление профиля** убирает запись, снапшоты и историю сессий. Папка `profile_dir`, моды и резервные копии с их записями остаются, об этом нужно сказать пользователю. Профиль незавершённой сессии нельзя изменить или удалить: `PROFILE_IN_SESSION`.
 
-Отличия данных ядра от `types.ts`, которые закрывает B06:
+## Приложение: команды и события
+
+- Ядро открывает первая команда (`App::core`), после ошибки следующая команда пробует снова.
+- `get_app_info` запускает поиск игры в фоне, по окончании приходит событие `installation/changed`.
+- Долгие команды (`inspect_archive`, `install_mod`) возвращают результат, а ход шлют событием `task/progress` с `id` архива. `cancel_task(id)` завершает их ошибкой `CANCELLED`.
+- Путь к файлу или папке окно не передаёт: диалог открывает Rust, окно получает номер архива.
+- Среда из поиска (`Scan::candidates`) попадает в БД, когда её выбрали в профиле.
+- Код замечания относит к разделу диагностики `section()` в `core.rs`. Новый код без строки там попадёт в «Среду запуска».
+
+Отличия данных ядра от `types.ts` закрыты в `views.rs` и `tauri.ts`:
 
 | В `types.ts` | В ядре |
 |---|---|
 | `Issue.id`, `subject`, `code`, `modIds` | `Issue`: `detail` вместо `subject`, `id` нет, есть список `files`; коды сверх `IssueCode` — в `conflict.rs` и `input.rs` |
-| `severity` строчными | `INFO`, `WARNING`, `BLOCKER` |
+| `severity` строчными | `INFO`, `WARNING`, `BLOCKER`; в `BackendError` не передаётся |
 | `Check[]` по разделам | плоский список, раздел определяется по коду |
 | `engineVersion: string`, `template`, `cover` | могут быть `null`; `template` и `cover` берутся из `settings` |
-| `Snapshot.reason` | нет |
+| `Snapshot.reason` | нет, в UI `null` |
 | `ProfileMod` | дополнительно `versionId` |
-| `activeId` | нет |
+| `activeId` | нет, хранится в `config/settings.json` |
 
 ## Поиск игры: `er-platform`
 

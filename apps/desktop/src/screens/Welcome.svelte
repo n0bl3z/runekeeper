@@ -2,26 +2,37 @@
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
+  import Loader from '../components/Loader.svelte';
+  import Notice from '../components/Notice.svelte';
   import ProfileForm from '../components/ProfileForm.svelte';
   import { backend } from '../lib/api';
-  import type { NewProfile, SupportStatus } from '../lib/api/types';
+  import type { Issue, NewProfile, SupportStatus } from '../lib/api/types';
   import { app } from '../lib/app.svelte';
   import { t } from '../lib/i18n';
   import { Check, FolderOpen, Search } from '../lib/icons';
   import { go } from '../lib/router.svelte';
+  import { issueText } from '../lib/text';
 
   const steps = ['game', 'runtime', 'profile'] as const;
   let at = $state(0);
   let searching = $state(false);
   let installationId = $state('');
   let runtimeId = $state('');
+  /** null — ещё не искали. */
+  let problems = $state.raw<Issue[] | null>(null);
   const step = $derived(steps[at]);
   const heading = $derived(t.welcome[`${step}Title`]);
 
   async function search() {
     searching = true;
-    await app.act(() => backend.discoverInstallations());
+    const found = await app.act(() => backend.discoverInstallations());
+    if (found) problems = found.value.issues;
     searching = false;
+  }
+
+  async function addFolder() {
+    const found = await app.act(() => backend.addManualInstallation());
+    if (found?.value) installationId = found.value.id;
   }
 
   async function finish(input: NewProfile) {
@@ -34,6 +45,13 @@
 
   const tone = (s: SupportStatus) => (s === 'supported' ? 'ok' : 'warning');
 </script>
+
+{#snippet notices(issues: Issue[])}
+  {#each issues as issue (issue.id)}
+    {const text = $derived(issueText(issue))}
+    <Notice tone={issue.severity}>{text.title(issue.subject)}. {text.fix}</Notice>
+  {/each}
+{/snippet}
 
 {#snippet choice(
   group: string,
@@ -89,7 +107,15 @@
             (id) => (installationId = id),
           )}
         {/each}
-        {#if app.installations.length}<p class="small muted">{t.welcome.foundNote}</p>{/if}
+        {#if app.info?.demo && app.installations.length}
+          <p class="small muted">{t.welcome.foundNote}</p>
+        {/if}
+        {#if problems}
+          {#if !app.installations.length}
+            <Notice tone="warning">{t.settings.noInstallations}</Notice>
+          {/if}
+          {@render notices(problems)}
+        {/if}
         <div class="row wrap">
           <Button
             variant={app.installations.length ? 'secondary' : 'primary'}
@@ -99,12 +125,27 @@
           >
             {searching ? t.welcome.searching : t.welcome.search}
           </Button>
-          <Button icon={FolderOpen} feature="filePicker">{t.welcome.manual}</Button>
+          <Button icon={FolderOpen} feature="filePicker" onclick={addFolder}>
+            {t.welcome.manual}
+          </Button>
         </div>
       {:else if step === 'runtime'}
         {#each app.runtimes as r (r.id)}
-          {@render choice('runtime', r, r.version, runtimeId === r.id, (id) => (runtimeId = id))}
-        {/each}
+          {@render choice(
+            'runtime',
+            r,
+            [r.version, r.prefix && t.welcome.prefix(r.prefix)].filter(Boolean).join('. '),
+            runtimeId === r.id,
+            (id) => (runtimeId = id),
+          )}
+        {:else}<Notice tone="warning">{t.settings.noRuntimes}</Notice>{/each}
+        {#if runtimeId}
+          {#key runtimeId}
+            <Loader load={() => backend.validateRuntime(installationId, runtimeId)} rows={1}>
+              {#snippet children(result)}{@render notices(result.issues)}{/snippet}
+            </Loader>
+          {/key}
+        {/if}
       {:else}
         <ProfileForm
           id="first-profile"

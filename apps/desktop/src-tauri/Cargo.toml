@@ -9,7 +9,22 @@ publish.workspace = true
 tauri-build = { version = "=2.8.1", features = [] }
 
 [dependencies]
+er-core = { path = "../../../crates/er-core" }
+er-launch = { path = "../../../crates/er-launch" }
+er-platform = { path = "../../../crates/er-platform" }
+er-providers = { path = "../../../crates/er-providers" }
+er-storage = { path = "../../../crates/er-storage" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tauri = { version = "=2.13.1", features = [] }
+# Вызывается только из Rust: разрешений для WebView плагин не получает.
+tauri-plugin-dialog = "=2.9.0"
+tokio = { version = "1", features = ["sync"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
-serde_json = "1"
+dunce = "1"
+tauri = { version = "=2.13.1", features = ["test"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+zip = { version = "=9.10.1", default-features = false }

@@ -4,6 +4,8 @@
   import Confirm from '../components/Confirm.svelte';
   import Cover from '../components/Cover.svelte';
   import Empty from '../components/Empty.svelte';
+  import Loader from '../components/Loader.svelte';
+  import Select from '../components/Select.svelte';
   import InstallDialog from '../components/InstallDialog.svelte';
   import Toggle from '../components/Toggle.svelte';
   import { backend } from '../lib/api';
@@ -11,7 +13,7 @@
   import { app } from '../lib/app.svelte';
   import { formatDate, formatSize } from '../lib/format';
   import { t } from '../lib/i18n';
-  import { Download, FileText, Puzzle, Settings } from '../lib/icons';
+  import { Download, FileText, Puzzle, Settings, X } from '../lib/icons';
   import { href } from '../lib/router.svelte';
 
   let { id }: { id: Id } = $props();
@@ -48,9 +50,11 @@
       </div>
     </section>
     <div class="row wrap">
-      <Button variant="primary" icon={Download} onclick={() => (installing = true)}>
-        {t.browse.install}
-      </Button>
+      {#if mod.source !== 'local'}
+        <Button variant="primary" icon={Download} onclick={() => (installing = true)}>
+          {t.browse.install}
+        </Button>
+      {/if}
       {#if mod.installed}
         <Button icon={Settings} feature="modConfig">{t.mod.config}</Button>
         <Button variant="danger" onclick={() => (removing = true)}>{t.mod.remove}</Button>
@@ -64,12 +68,23 @@
           <p class="about">{mod.description}</p>
         </section>
         <section class="card pad stack">
-          <h2>{t.mod.files(mod.files.length)}</h2>
-          <ul>
-            {#each mod.files as file (file)}
-              <li class="row line"><FileText size={17} class="muted" /><code>{file}</code></li>
-            {/each}
-          </ul>
+          {#key mod.versions[0].id}
+            <Loader load={() => backend.listModFiles(mod.versions[0].id)} rows={2}>
+              {#snippet children(files)}
+                <h2>{t.mod.files(files.total)}, {formatSize(files.sizeBytes)}</h2>
+                <ul>
+                  {#each files.paths as file (file)}
+                    <li class="row line">
+                      <FileText size={17} class="muted" /><code>{file}</code>
+                    </li>
+                  {/each}
+                </ul>
+                {#if files.total > files.paths.length}
+                  <p class="muted">{t.install.more(files.total - files.paths.length)}</p>
+                {/if}
+              {/snippet}
+            </Loader>
+          {/key}
         </section>
       </div>
       <div class="stack">
@@ -78,13 +93,11 @@
             <dt>{t.common.version}</dt>
             <dd class="selectable">{mod.version}</dd>
             <dt>{t.mod.forGame}</dt>
-            <dd>{mod.gameVersion}</dd>
+            <dd>{mod.gameVersion ?? t.common.unknown}</dd>
             <dt>{t.common.author}</dt>
-            <dd>{mod.author}</dd>
+            <dd>{mod.author ?? t.common.unknown}</dd>
             <dt>{t.common.source}</dt>
             <dd>{t.sources[mod.source]}</dd>
-            <dt>{t.browse.size}</dt>
-            <dd>{formatSize(mod.sizeBytes)}</dd>
             <dt>{t.mod.updated}</dt>
             <dd>{formatDate(mod.updatedAt)}</dd>
           </dl>
@@ -112,9 +125,26 @@
                 checked={profile.mods.find((m) => m.modId === id)?.enabled ?? false}
                 label="{t.mods.toggle(mod.name)}: {profile.name}"
                 onchange={(on) =>
-                  app.act(() => backend.setModEnabled(profile.id, id, on), t.common.demoChanged)}
+                  app.act(() => backend.setModEnabled(profile.id, id, on), app.changed())}
+              />
+              <Button
+                variant="ghost"
+                small
+                icon={X}
+                label={t.mod.leave(profile.name)}
+                onclick={() =>
+                  app.act(() => backend.removeProfileMod(profile.id, id), t.mod.left(profile.name))}
               />
             </div>
+            {#if mod.versions.length > 1}
+              <Select
+                label={t.mod.versionIn(profile.name)}
+                value={profile.mods.find((m) => m.modId === id)?.versionId ?? ''}
+                options={mod.versions.map((v) => ({ value: v.id, label: v.label }))}
+                onchange={(version) =>
+                  app.act(() => backend.setProfileMod(profile.id, id, version), app.changed())}
+              />
+            {/if}
           {:else}<p class="muted">{t.mod.unused}</p>{/each}
         </section>
       </div>
@@ -127,7 +157,7 @@
       title={t.mod.removeTitle(mod.name)}
       body={t.mod.removeBody(users.length)}
       action={t.common.delete}
-      feature="install"
+      feature="removeMod"
       onclose={() => (removing = false)}
     />
   {/if}

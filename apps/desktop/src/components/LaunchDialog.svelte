@@ -5,6 +5,7 @@
   import { t } from '../lib/i18n';
   import { Play, Wrench } from '../lib/icons';
   import { href } from '../lib/router.svelte';
+  import { issueText } from '../lib/text';
   import Button from './Button.svelte';
   import Dialog from './Dialog.svelte';
   import Loader from './Loader.svelte';
@@ -19,7 +20,7 @@
   async function load() {
     const issues = (await backend.analyzeProfile(profile.id)).flatMap((c) => c.issues);
     blocked = issues.some((i) => i.severity === 'blocker');
-    warned = issues.length > 0;
+    warned = issues.some((i) => i.severity === 'warning');
     return issues;
   }
 </script>
@@ -28,7 +29,7 @@
   <Loader {load} rows={2}>
     {#snippet children(issues)}
       {#each issues as issue (issue.id)}
-        <Notice tone={issue.severity}>{t.doctor.issues[issue.code].title(issue.subject)}</Notice>
+        <Notice tone={issue.severity}>{issueText(issue).title(issue.subject)}</Notice>
       {/each}
       {#if !blocked}
         <p class="muted">{t.launch.intro}</p>

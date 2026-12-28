@@ -39,13 +39,17 @@
 
   async function discover() {
     const result = await app.act(() => backend.discoverInstallations());
-    if (result) app.notify(t.settings.found(result.value.length));
+    if (result) app.notify(t.settings.found(result.value.installations.length));
+  }
+
+  async function addFolder() {
+    const result = await app.act(() => backend.addManualInstallation());
+    if (result?.value) app.notify(t.settings.added(result.value.name));
   }
 
   function saveLimit(e: SubmitEvent) {
     e.preventDefault();
-    if (limitOk)
-      void app.act(() => backend.updateSettings({ backupLimit: +limit }), t.settings.saved);
+    if (limitOk) void app.act(() => backend.updateSettings({ backupLimit: +limit }), app.changed());
   }
 
   function openScenario(scenario: Scenario) {
@@ -78,20 +82,27 @@
         {:else}<p class="muted">{t.settings.noInstallations}</p>{/each}
         <div class="row wrap">
           <Button small icon={Search} onclick={discover}>{t.settings.find}</Button>
-          <Button small icon={FolderOpen} feature="filePicker">{t.settings.addManual}</Button>
+          <Button small icon={FolderOpen} feature="filePicker" onclick={addFolder}>
+            {t.settings.addManual}
+          </Button>
         </div>
         <h3>{t.settings.runtimes}</h3>
         {#each app.runtimes as r (r.id)}
           <div class="line row">
             <Monitor size={20} class="muted" />
-            <strong class="grow">{r.name} {r.version}</strong>
+            <div class="grow">
+              <strong>{r.name} {r.version}</strong>
+              {#if r.prefix}<code class="muted">{r.prefix}</code>{/if}
+            </div>
             <Badge tone={tone(r.status)}>{t.support[r.status]}</Badge>
           </div>
-        {/each}
+        {:else}<p class="muted">{t.settings.noRuntimes}</p>{/each}
         <div class="line row">
           <Layers size={20} class="muted" />
           <div class="grow">
-            <strong>{t.settings.engine}: {app.settings?.engineVersion}</strong>
+            <strong>
+              {t.settings.engine}: {app.settings?.engineVersion ?? t.common.notSelected}
+            </strong>
             <p class="small muted">{t.settings.engineHint}</p>
           </div>
           <Button small feature="engine">{t.settings.engineUpdate}</Button>
@@ -106,7 +117,7 @@
             <code class="muted">{app.settings?.libraryPath}</code>
             <p class="small muted">{t.settings.libraryHint}</p>
           </div>
-          <Button small feature="filePicker">{t.settings.move}</Button>
+          <Button small feature="moveLibrary">{t.settings.move}</Button>
         </div>
       {/snippet}
       {@render section(t.settings.library, Folder, library)}
@@ -126,10 +137,18 @@
             class="input limit"
             inputmode="numeric"
             bind:value={limit}
+            disabled={!app.info?.demo}
             aria-invalid={!limitOk}
             aria-describedby="limit-hint"
           />
-          <Button small type="submit" disabled={!limitOk}>{t.common.save}</Button>
+          <Button
+            small
+            type="submit"
+            feature={app.info?.demo ? undefined : 'saves'}
+            disabled={!limitOk}
+          >
+            {t.common.save}
+          </Button>
         </form>
       {/snippet}
       {@render section(t.settings.saves, Save, saves)}

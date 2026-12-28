@@ -91,7 +91,7 @@
       <Select
         label={t.profiles.runtime}
         bind:value={form.runtimeId}
-        options={app.runtimes.map((r) => ({ value: r.id, label: `${r.name} ${r.version}` }))}
+        options={app.runtimes.map((r) => ({ value: r.id, label: `${r.name} ${r.version}`.trim() }))}
       />
     </div>
   {/if}

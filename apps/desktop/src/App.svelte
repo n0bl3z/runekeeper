@@ -40,7 +40,9 @@
   let explaining = $state(false);
 
   void app.load().then(() => {
-    if (app.status === 'ready' && !app.installations.length && !app.profiles.length) go('welcome');
+    if (app.status !== 'ready' || app.profiles.length) return;
+    // Фоновый поиск мог уже найти игру, поэтому в приложении важен только профиль.
+    if (!app.info?.demo || !app.installations.length) go('welcome');
   });
 
   // Новый экран: прокрутка вверх и фокус на содержимое, кроме самого первого показа.

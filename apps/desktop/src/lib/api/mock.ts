@@ -1,21 +1,25 @@
 import { version } from '../../../package.json';
+import { t } from '../i18n';
+import { templateCover } from './covers';
 import {
   BackendError,
+  type Archive,
   type Backend,
   type Check,
-  type Cover,
   type Download,
   type Feature,
   type Id,
   type Installation,
+  type InstallPlan,
   type Issue,
+  type LayoutChoice,
   type Mod,
   type Profile,
   type Runtime,
   type SaveBackup,
   type Settings,
   type Snapshot,
-  type Template,
+  type TaskProgress,
 } from './types';
 
 /** Состояния, которые можно открыть адресом ?demo=… или из Настроек. */
@@ -32,24 +36,8 @@ const MB = 1024 ** 2;
 const GAME = '1.16.1';
 const ENGINE = '0.9.0';
 
-const features: Feature[] = [
-  'install',
-  'launch',
-  'saves',
-  'filePicker',
-  'engine',
-  'logs',
-  'rollback',
-  'safeMode',
-  'report',
-  'nexus',
-  'github',
-  'downloads',
-  'packs',
-  'compare',
-  'modConfig',
-  'english',
-];
+/** Что демо умеет показать. Остальное закрыто, как и в приложении. */
+const available: Feature[] = ['install', 'filePicker'];
 
 const installations: Installation[] = [
   {
@@ -87,192 +75,204 @@ const runtimes: Runtime[] = [
   },
 ];
 
-const mods: Mod[] = [
-  {
-    id: 'seamless-coop',
-    name: 'Seamless Co-op',
-    summary: 'Бесшовный кооператив в открытом мире без ограничений и разрывов.',
-    description:
-      'Позволяет пройти игру вместе от начала до конца: отряд не распадается после боссов и туманных врат. Использует отдельное сохранение и не работает с официальным онлайном.',
-    author: 'Автор-пример А',
-    source: 'nexus',
-    version: '1.8.2',
-    gameVersion: GAME,
-    compatibility: 'compatible',
-    categories: ['gameplay'],
-    cover: 'pilgrims',
-    dependencies: [],
-    files: ['SeamlessCoop/ersc.dll', 'SeamlessCoop/ersc_settings.ini'],
-    sizeBytes: 18.4 * MB,
-    downloads: 4_200_000,
-    updatedAt: ago(24 * 20),
-    installed: true,
-  },
-  {
-    id: 'reforged',
-    name: 'Elden Ring Reforged',
-    summary: 'Комплексный ребаланс с переработанными врагами, боссами и снаряжением.',
-    description:
-      'Меняет баланс оружия, врагов и прогрессии. Правит общие таблицы параметров, поэтому почти всегда пересекается с другими крупными модами.',
-    author: 'Автор-пример Б',
-    source: 'nexus',
-    version: '2.1.0',
-    gameVersion: GAME,
-    compatibility: 'compatible',
-    categories: ['balance', 'content'],
-    cover: 'citadel',
-    dependencies: [{ name: 'Reforged Audio Pack', modId: null, relation: 'optional' }],
-    files: ['regulation.bin', 'event/common.emevd.dcx', 'msg/engus/item.msgbnd.dcx'],
-    sizeBytes: 1331 * MB,
-    downloads: 2_100_000,
-    updatedAt: ago(24 * 27),
-    installed: true,
-  },
-  {
-    id: 'convergence',
-    name: 'The Convergence',
-    summary: 'Крупный контент-мод: новые классы, магия, локации и боссы.',
-    description:
-      'Полная переработка классов, оружия и заклинаний. Рассчитан на отдельный профиль и новое прохождение.',
-    author: 'Автор-пример В',
-    source: 'nexus',
-    version: '2.2.1',
-    gameVersion: GAME,
-    compatibility: 'compatible',
-    categories: ['content', 'gameplay'],
-    cover: 'moonlit',
-    dependencies: [],
-    files: ['regulation.bin', 'chr/c0000.anibnd.dcx', 'map/m60/m60_42_36_00.msb.dcx'],
-    sizeBytes: 4915 * MB,
-    downloads: 1_600_000,
-    updatedAt: ago(24 * 35),
-    installed: true,
-  },
-  {
-    id: 'optiscaler',
-    name: 'OptiScaler',
-    summary: 'Апскейлинг DLSS, FSR и XeSS, генерация кадров и настройки графики.',
-    description:
-      'Подменяет графическую библиотеку игры. Такие моды требуют файлов в папке игры, поэтому их установка появится отдельно и только с восстановлением после выхода.',
-    author: 'Автор-пример Г',
-    source: 'github',
-    version: '0.7.4',
-    gameVersion: GAME,
-    compatibility: 'partial',
-    categories: ['graphics', 'tools'],
-    cover: 'radiance',
-    dependencies: [],
-    files: ['dxgi.dll', 'OptiScaler.ini'],
-    sizeBytes: 12.7 * MB,
-    downloads: 1_300_000,
-    updatedAt: ago(24 * 22),
-    installed: false,
-  },
-  {
-    id: 'randomizer',
-    name: 'Item and Enemy Randomizer',
-    summary: 'Меняет расположение предметов, снаряжения и врагов.',
-    description:
-      'Создаёт новый расклад предметов и врагов. Работает через собственную программу, её запуск из Runekeeper пока не поддерживается.',
-    author: 'Автор-пример Д',
-    source: 'nexus',
-    version: '0.9.8',
-    gameVersion: '1.16.0',
-    compatibility: 'partial',
-    categories: ['gameplay'],
-    cover: 'ember',
-    dependencies: [],
-    files: ['regulation.bin', 'script/talk/m00_00_00_00.talkesdbnd.dcx'],
-    sizeBytes: 36.1 * MB,
-    downloads: 948_000,
-    updatedAt: ago(24 * 41),
-    installed: false,
-  },
-  {
-    id: 'ui-tweaks',
-    name: 'UI Tweaks',
-    summary: 'Больше информации на экране, настройка HUD и удобные фильтры.',
-    description: 'Добавляет подсказки, компактный HUD и фильтры инвентаря.',
-    author: 'Автор-пример Е',
-    source: 'nexus',
-    version: '1.0.7',
-    gameVersion: GAME,
-    compatibility: 'compatible',
-    categories: ['interface'],
-    cover: 'vigil',
-    dependencies: [],
-    files: ['menu/02_120_worldmap.gfx', 'menu/01_000_fe.gfx'],
-    sizeBytes: 2.9 * MB,
-    downloads: 712_000,
-    updatedAt: ago(24 * 26),
-    installed: true,
-  },
-  {
-    id: 'goblin-map',
-    name: 'Map for Goblins',
-    summary: 'Отмечает на карте предметы, боссов и квестовых персонажей.',
-    description: 'Добавляет значки на карту мира. Заменяет файл карты в интерфейсе.',
-    author: 'Автор-пример Ж',
-    source: 'nexus',
-    version: '1.4.3',
-    gameVersion: GAME,
-    compatibility: 'compatible',
-    categories: ['interface', 'tools'],
-    cover: 'wanderer',
-    dependencies: [],
-    files: ['menu/02_120_worldmap.gfx', 'map/goblin_icons.param'],
-    sizeBytes: 6.3 * MB,
-    downloads: 530_000,
-    updatedAt: ago(24 * 18),
-    installed: true,
-  },
-  {
-    id: 'performance',
-    name: 'Performance Tweaks',
-    summary: 'Снижает статтеры и убирает тяжёлые эффекты.',
-    description: 'Облегчает траву, туман и тени. Картинка становится проще, кадры — ровнее.',
-    author: 'Автор-пример И',
-    source: 'github',
-    version: '3.0.1',
-    gameVersion: GAME,
-    compatibility: 'compatible',
-    categories: ['graphics'],
-    cover: 'ashen',
-    dependencies: [],
-    files: ['sfx/light_fog.ffxbnd.dcx', 'other/grass_density.param'],
-    sizeBytes: 9.8 * MB,
-    downloads: 402_000,
-    updatedAt: ago(24 * 9),
-    installed: true,
-  },
-  {
-    id: 'community-fixes',
-    name: 'Большой набор исправлений текстур, звука и перевода для старых версий от сообщества',
-    summary: 'Собран вручную из нескольких архивов. Происхождение части файлов неизвестно.',
-    description: 'Локальный мод, добавленный вручную. Версию и источник указал пользователь.',
-    author: 'Не указан',
-    source: 'local',
-    version: '2025.11-rc.3+local',
-    gameVersion: '1.12.3',
-    compatibility: 'unknown',
-    categories: ['content'],
-    cover: 'ashen',
-    dependencies: [],
-    files: ['parts/am_m_1010.partsbnd.dcx', 'sound/cs_main.bnk'],
-    sizeBytes: 214 * MB,
-    downloads: null,
-    updatedAt: ago(24 * 48),
-    installed: true,
-  },
-];
+type DemoMod = Mod & { files: string[] };
+const versionId = (id: Id, label: string) => `${id}@${label}`;
 
-const templateCover: Record<Template, Cover> = {
-  empty: 'wanderer',
-  vanilla: 'citadel',
-  performance: 'ashen',
-  coop: 'radiance',
-  overhaul: 'ember',
+const catalog: DemoMod[] = (
+  [
+    {
+      id: 'seamless-coop',
+      name: 'Seamless Co-op',
+      summary: 'Бесшовный кооператив в открытом мире без ограничений и разрывов.',
+      description:
+        'Позволяет пройти игру вместе от начала до конца: отряд не распадается после боссов и туманных врат. Использует отдельное сохранение и не работает с официальным онлайном.',
+      author: 'Автор-пример А',
+      source: 'nexus',
+      version: '1.8.2',
+      gameVersion: GAME,
+      compatibility: 'compatible',
+      categories: ['gameplay'],
+      cover: 'pilgrims',
+      dependencies: [],
+      files: ['SeamlessCoop/ersc.dll', 'SeamlessCoop/ersc_settings.ini'],
+      sizeBytes: 18.4 * MB,
+      downloads: 4_200_000,
+      updatedAt: ago(24 * 20),
+      installed: true,
+    },
+    {
+      id: 'reforged',
+      name: 'Elden Ring Reforged',
+      summary: 'Комплексный ребаланс с переработанными врагами, боссами и снаряжением.',
+      description:
+        'Меняет баланс оружия, врагов и прогрессии. Правит общие таблицы параметров, поэтому почти всегда пересекается с другими крупными модами.',
+      author: 'Автор-пример Б',
+      source: 'nexus',
+      version: '2.1.0',
+      gameVersion: GAME,
+      compatibility: 'compatible',
+      categories: ['balance', 'content'],
+      cover: 'citadel',
+      dependencies: [{ name: 'Reforged Audio Pack', modId: null, relation: 'optional' }],
+      files: ['regulation.bin', 'event/common.emevd.dcx', 'msg/engus/item.msgbnd.dcx'],
+      sizeBytes: 1331 * MB,
+      downloads: 2_100_000,
+      updatedAt: ago(24 * 27),
+      installed: true,
+    },
+    {
+      id: 'convergence',
+      name: 'The Convergence',
+      summary: 'Крупный контент-мод: новые классы, магия, локации и боссы.',
+      description:
+        'Полная переработка классов, оружия и заклинаний. Рассчитан на отдельный профиль и новое прохождение.',
+      author: 'Автор-пример В',
+      source: 'nexus',
+      version: '2.2.1',
+      gameVersion: GAME,
+      compatibility: 'compatible',
+      categories: ['content', 'gameplay'],
+      cover: 'moonlit',
+      dependencies: [],
+      files: ['regulation.bin', 'chr/c0000.anibnd.dcx', 'map/m60/m60_42_36_00.msb.dcx'],
+      sizeBytes: 4915 * MB,
+      downloads: 1_600_000,
+      updatedAt: ago(24 * 35),
+      installed: true,
+    },
+    {
+      id: 'optiscaler',
+      name: 'OptiScaler',
+      summary: 'Апскейлинг DLSS, FSR и XeSS, генерация кадров и настройки графики.',
+      description:
+        'Подменяет графическую библиотеку игры. Такие моды требуют файлов в папке игры, поэтому их установка появится отдельно и только с восстановлением после выхода.',
+      author: 'Автор-пример Г',
+      source: 'github',
+      version: '0.7.4',
+      gameVersion: GAME,
+      compatibility: 'partial',
+      categories: ['graphics', 'tools'],
+      cover: 'radiance',
+      dependencies: [],
+      files: ['dxgi.dll', 'OptiScaler.ini'],
+      sizeBytes: 12.7 * MB,
+      downloads: 1_300_000,
+      updatedAt: ago(24 * 22),
+      installed: false,
+    },
+    {
+      id: 'randomizer',
+      name: 'Item and Enemy Randomizer',
+      summary: 'Меняет расположение предметов, снаряжения и врагов.',
+      description:
+        'Создаёт новый расклад предметов и врагов. Работает через собственную программу, её запуск из Runekeeper пока не поддерживается.',
+      author: 'Автор-пример Д',
+      source: 'nexus',
+      version: '0.9.8',
+      gameVersion: '1.16.0',
+      compatibility: 'partial',
+      categories: ['gameplay'],
+      cover: 'ember',
+      dependencies: [],
+      files: ['regulation.bin', 'script/talk/m00_00_00_00.talkesdbnd.dcx'],
+      sizeBytes: 36.1 * MB,
+      downloads: 948_000,
+      updatedAt: ago(24 * 41),
+      installed: false,
+    },
+    {
+      id: 'ui-tweaks',
+      name: 'UI Tweaks',
+      summary: 'Больше информации на экране, настройка HUD и удобные фильтры.',
+      description: 'Добавляет подсказки, компактный HUD и фильтры инвентаря.',
+      author: 'Автор-пример Е',
+      source: 'nexus',
+      version: '1.0.7',
+      gameVersion: GAME,
+      compatibility: 'compatible',
+      categories: ['interface'],
+      cover: 'vigil',
+      dependencies: [],
+      files: ['menu/02_120_worldmap.gfx', 'menu/01_000_fe.gfx'],
+      sizeBytes: 2.9 * MB,
+      downloads: 712_000,
+      updatedAt: ago(24 * 26),
+      installed: true,
+    },
+    {
+      id: 'goblin-map',
+      name: 'Map for Goblins',
+      summary: 'Отмечает на карте предметы, боссов и квестовых персонажей.',
+      description: 'Добавляет значки на карту мира. Заменяет файл карты в интерфейсе.',
+      author: 'Автор-пример Ж',
+      source: 'nexus',
+      version: '1.4.3',
+      gameVersion: GAME,
+      compatibility: 'compatible',
+      categories: ['interface', 'tools'],
+      cover: 'wanderer',
+      dependencies: [],
+      files: ['menu/02_120_worldmap.gfx', 'map/goblin_icons.param'],
+      sizeBytes: 6.3 * MB,
+      downloads: 530_000,
+      updatedAt: ago(24 * 18),
+      installed: true,
+    },
+    {
+      id: 'performance',
+      name: 'Performance Tweaks',
+      summary: 'Снижает статтеры и убирает тяжёлые эффекты.',
+      description: 'Облегчает траву, туман и тени. Картинка становится проще, кадры — ровнее.',
+      author: 'Автор-пример И',
+      source: 'github',
+      version: '3.0.1',
+      gameVersion: GAME,
+      compatibility: 'compatible',
+      categories: ['graphics'],
+      cover: 'ashen',
+      dependencies: [],
+      files: ['sfx/light_fog.ffxbnd.dcx', 'other/grass_density.param'],
+      sizeBytes: 9.8 * MB,
+      downloads: 402_000,
+      updatedAt: ago(24 * 9),
+      installed: true,
+    },
+    {
+      id: 'community-fixes',
+      name: 'Большой набор исправлений текстур, звука и перевода для старых версий от сообщества',
+      summary: 'Собран вручную из нескольких архивов. Происхождение части файлов неизвестно.',
+      description: 'Локальный мод, добавленный вручную. Версию и источник указал пользователь.',
+      author: 'Не указан',
+      source: 'local',
+      version: '2025.11-rc.3+local',
+      gameVersion: '1.12.3',
+      compatibility: 'unknown',
+      categories: ['content'],
+      cover: 'ashen',
+      dependencies: [],
+      files: ['parts/am_m_1010.partsbnd.dcx', 'sound/cs_main.bnk'],
+      sizeBytes: 214 * MB,
+      downloads: null,
+      updatedAt: ago(24 * 48),
+      installed: true,
+    },
+  ] satisfies Omit<DemoMod, 'versions'>[]
+).map((mod) => ({
+  ...mod,
+  versions: [{ id: versionId(mod.id, mod.version), label: mod.version }],
+}));
+
+/** Архив, который демо «выбирает» вместо системного диалога. */
+const sample: Archive = {
+  id: 'demo-archive',
+  suggestedName: 'Больше значков на карте',
+  sizeBytes: 3.4 * MB,
+  packageRoots: ['Обычный', 'Крупные значки', ''],
+  nativeRoots: ['', 'Обычный', 'Крупные значки'],
+  recommended: null,
+  installed: [],
 };
+const sampleFiles = ['menu/02_120_worldmap.gfx', 'menu/hi/01_common.tpf.dcx'];
 
 const snap = (id: string, hours: number, reason: Snapshot['reason'], modCount: number) => ({
   id,
@@ -281,9 +281,15 @@ const snap = (id: string, hours: number, reason: Snapshot['reason'], modCount: n
   modCount,
 });
 
+const entry = (modId: Id, enabled: boolean) => ({
+  modId,
+  versionId: catalog.find((m) => m.id === modId)!.versions[0].id,
+  enabled,
+});
+
 function demoProfiles(): Profile[] {
   const base = { installationId: 'inst-steam', runtimeId: 'rt-proton', engineVersion: ENGINE };
-  const on = (...ids: Id[]) => ids.map((modId) => ({ modId, enabled: true }));
+  const on = (...ids: Id[]) => ids.map((modId) => entry(modId, true));
   return [
     {
       ...base,
@@ -294,7 +300,7 @@ function demoProfiles(): Profile[] {
       separateSave: true,
       mods: [
         ...on('seamless-coop', 'reforged', 'goblin-map', 'ui-tweaks', 'performance'),
-        { modId: 'community-fixes', enabled: false },
+        entry('community-fixes', false),
       ],
       updatedAt: ago(1),
       history: [
@@ -397,7 +403,7 @@ const roleOf = (file: string): 'package' | 'native' | 'proxy' | 'config' => {
 };
 
 /** Пересечения файлов без учёта регистра. regulation.bin нельзя просто перекрыть — нужен merge. */
-function collisions(active: Mod[]): Issue[] {
+function collisions(active: DemoMod[]): Issue[] {
   const owners = new Map<string, Id[]>();
   for (const mod of active)
     for (const file of mod.files) {
@@ -419,6 +425,8 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
   const blank = scenario === 'first-run' || scenario === 'empty';
   let profiles = blank ? [] : demoProfiles();
   let activeId: Id | null = profiles[0]?.id ?? null;
+  let mods = blank ? catalog.map((mod) => ({ ...mod, installed: false })) : catalog;
+  let cancelled = false;
   let known = scenario === 'first-run' ? [] : installations;
   let nextId = 1;
   let settings: Settings = {
@@ -449,6 +457,61 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       modCount: profile.mods.length,
     });
   };
+  const plan = (mod: DemoMod, profileId: Id | null): InstallPlan => {
+    const others = profileId ? modsOf(find(profileId), true).filter((m) => m.id !== mod.id) : [];
+    const items = [
+      ...mod.files.map((file) => ({
+        source: file,
+        role: roleOf(file),
+        target: roleOf(file) === 'proxy' ? null : `mods/${mod.id}/${mod.version}/${file}`,
+      })),
+      { source: 'README.txt', role: 'readme' as const, target: null },
+    ];
+    return {
+      items,
+      total: items.length,
+      warnings: [],
+      collisions: collisions([...others, mod]).filter((i) => i.modIds.includes(mod.id)),
+    };
+  };
+  /** Файлы архива для выбранной папки. */
+  const picked = (id: Id, name: string, label: string, { package_root }: LayoutChoice): DemoMod => {
+    if (package_root === null)
+      throw new BackendError(
+        'LAYOUT_EMPTY',
+        'demo',
+        'В выбранных папках нет файлов мода',
+        'Выберите папку, в которой лежат parts, regulation.bin или DLL мода',
+      );
+    return {
+      id,
+      name,
+      summary: t.mod.fromArchive(`${sample.suggestedName}.zip`),
+      description: t.mod.fromArchive(`${sample.suggestedName}.zip`),
+      author: null,
+      source: 'local',
+      version: label,
+      versions: [{ id: versionId(id, label), label }],
+      gameVersion: null,
+      compatibility: 'unknown',
+      categories: [],
+      cover: 'wanderer',
+      dependencies: [],
+      files: sampleFiles,
+      sizeBytes: null,
+      downloads: null,
+      updatedAt: new Date().toISOString(),
+      installed: true,
+    };
+  };
+  async function work(stage: TaskProgress['stage'], onprogress: (p: TaskProgress) => void) {
+    cancelled = false;
+    for (let done = 0; done <= 4; done++) {
+      onprogress({ stage, done: done * MB, total: 4 * MB });
+      if (delayMs) await new Promise((next) => setTimeout(next, delayMs));
+      if (cancelled) throw new BackendError('CANCELLED', 'demo');
+    }
+  }
   const modsOf = (profile: Profile, enabledOnly: boolean) =>
     profile.mods
       .filter((m) => m.enabled || !enabledOnly)
@@ -459,7 +522,11 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       demo: true,
       version,
       platform: /Windows/.test(navigator.userAgent) ? 'Windows' : 'Linux',
-      capabilities: Object.fromEntries(features.map((f) => [f, false])) as Record<Feature, boolean>,
+      capabilities: Object.fromEntries(
+        Object.keys(t.locked).map((f) => [f, available.includes(f as Feature)]),
+      ) as Record<Feature, boolean>,
+      recovered: 0,
+      notices: [],
     }),
     getSettings: () => reply(() => settings),
     updateSettings: (patch) =>
@@ -467,8 +534,19 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         settings = { ...settings, ...patch };
       }),
     listInstallations: () => reply(() => known),
-    discoverInstallations: () => reply(() => (known = installations)),
+    discoverInstallations: () =>
+      reply(() => ({ installations: (known = installations), issues: [] })),
+    addManualInstallation: () =>
+      reply(() => {
+        known = installations;
+        return installations[1];
+      }),
     listRuntimes: () => reply(() => runtimes),
+    validateRuntime: (_, runtimeId) =>
+      reply(() => ({
+        status: runtimes.find((r) => r.id === runtimeId)?.status ?? 'missing',
+        issues: [],
+      })),
     listProfiles: () => reply(() => ({ profiles, activeId })),
     createProfile: (input) =>
       reply(() => {
@@ -525,26 +603,59 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         profile.mods = next;
         touch(profile, 'order-changed');
       }),
-    listMods: () => reply(() => (blank ? mods.map((mod) => ({ ...mod, installed: false })) : mods)),
-    previewInstall: (modId, profileId) =>
+    setProfileMod: (profileId, modId, version) =>
+      reply(() => {
+        const profile = find(profileId);
+        const found = profile.mods.find((m) => m.modId === modId);
+        if (found) found.versionId = version;
+        else profile.mods.push({ modId, versionId: version, enabled: true });
+        touch(profile, 'mods-changed');
+      }),
+    removeProfileMod: (profileId, modId) =>
+      reply(() => {
+        const profile = find(profileId);
+        profile.mods = profile.mods.filter((m) => m.modId !== modId);
+        touch(profile, 'mods-changed');
+      }),
+    listMods: () => reply(() => mods),
+    listModFiles: (id) =>
+      reply(() => {
+        const mod = mods.find((m) => m.versions.some((v) => v.id === id));
+        if (!mod) throw new BackendError('NOT_FOUND', id);
+        return { paths: mod.files, total: mod.files.length, sizeBytes: mod.sizeBytes ?? 0 };
+      }),
+    previewCatalogMod: (modId, profileId) =>
       reply(() => {
         const mod = mods.find((m) => m.id === modId);
         if (!mod) throw new BackendError('NOT_FOUND', `mod ${modId}`);
-        const others = modsOf(find(profileId), true).filter((m) => m.id !== modId);
-        return {
-          modId,
-          profileId,
-          items: [
-            ...mod.files.map((file) => ({
-              source: file,
-              role: roleOf(file),
-              target: roleOf(file) === 'proxy' ? null : `mods/${mod.id}/${mod.version}/${file}`,
-            })),
-            { source: 'README.txt', role: 'readme' as const, target: null },
-          ],
-          collisions: collisions([...others, mod]).filter((i) => i.modIds.includes(modId)),
-        };
+        return plan(mod, profileId);
       }),
+    pickArchive: () => reply(() => sample.id),
+    async inspectArchive(_, onprogress) {
+      await work('hashing', onprogress);
+      return reply(() => sample);
+    },
+    previewInstall: (id, layout, modId, profileId) =>
+      reply(() => plan(picked(modId ?? id, '', '1.0', layout), profileId)),
+    async installMod(_, request, onprogress) {
+      await work('extracting', onprogress);
+      return reply(() => {
+        const id = request.modId ?? `local-${nextId++}`;
+        const old = mods.find((m) => m.id === id);
+        const mod = picked(id, old?.name ?? request.name, request.version, request.layout);
+        mods = [
+          ...mods.filter((m) => m.id !== id),
+          { ...mod, versions: [...mod.versions, ...(old?.versions ?? [])] },
+        ];
+        return { modId: id, versionId: mod.versions[0].id, alreadyInstalled: false };
+      });
+    },
+    cancelTask: async () => {
+      cancelled = true;
+    },
+    discardArchive: async () => {
+      cancelled = true;
+    },
     analyzeProfile: (profileId) =>
       reply(() => {
         const profile = find(profileId);
@@ -598,5 +709,6 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       }),
     listBackups: () => reply(() => (blank ? [] : backups)),
     listDownloads: () => reply(() => (blank ? [] : downloads)),
+    onChanged: () => {},
   };
 }

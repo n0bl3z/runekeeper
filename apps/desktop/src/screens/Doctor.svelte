@@ -33,6 +33,7 @@
     Wrench,
   } from '../lib/icons';
   import { go, href, router } from '../lib/router.svelte';
+  import { issueText } from '../lib/text';
 
   const icons = {
     game: Gamepad,
@@ -104,7 +105,7 @@
             <Button
               variant="primary"
               icon={RefreshCw}
-              onclick={() => app.act(async () => {}, t.doctor.rerunDone)}
+              onclick={() => app.act(() => backend.discoverInstallations(), t.doctor.rerunDone)}
             >
               {t.doctor.rerun}
             </Button>
@@ -144,14 +145,14 @@
 
             <div class="stack" aria-live="polite">
               {#each check.issues as issue (issue.id)}
-                {const text = $derived(t.doctor.issues[issue.code])}
+                {const text = $derived(issueText(issue))}
                 {const Icon = $derived(severityIcons[issue.severity])}
                 <section class="card issue">
                   <div class="row lead">
                     <span class="sign {issue.severity}"><Icon size={26} /></span>
                     <div class="grow">
                       <h2>{text.title(issue.subject)}</h2>
-                      <p class="muted">{text.lead}</p>
+                      {#if text.lead}<p class="muted">{text.lead}</p>{/if}
                     </div>
                   </div>
                   {#if issue.modIds.length}
@@ -173,13 +174,18 @@
                       {/each}
                     </ul>
                   {/if}
-                  <div class="block">
-                    <Info size={22} class="gold" />
-                    <div>
-                      <h3>{t.doctor.problem}</h3>
-                      <p class="muted">{text.problem}</p>
+                  {#if (issue.fileCount ?? 0) > 1}
+                    <p class="small muted pad">{t.doctor.moreFiles(issue.fileCount!)}</p>
+                  {/if}
+                  {#if text.problem}
+                    <div class="block">
+                      <Info size={22} class="gold" />
+                      <div>
+                        <h3>{t.doctor.problem}</h3>
+                        <p class="muted">{text.problem}</p>
+                      </div>
                     </div>
-                  </div>
+                  {/if}
                   <div class="block">
                     <Wrench size={22} class="gold" />
                     <div>
@@ -187,6 +193,12 @@
                       <p class="muted">{text.fix}</p>
                     </div>
                   </div>
+                  {#if issue.message}
+                    <details class="small muted pad">
+                      <summary>{t.errors.details}</summary>
+                      <code>{issue.code}: {issue.subject}</code>
+                    </details>
+                  {/if}
                   <div class="row wrap actions">
                     {#if issue.code === 'SAVE_ISOLATION_UNVERIFIED'}
                       <Button
@@ -195,7 +207,7 @@
                         onclick={() =>
                           app.act(
                             () => backend.updateProfile(profile.id, { separateSave: true }),
-                            t.common.demoChanged,
+                            app.changed(),
                           )}
                       >
                         {t.doctor.enableSave}
@@ -204,7 +216,15 @@
                       <Button variant="primary" icon={Puzzle} href={href('browse')}>
                         {t.nav.browse}
                       </Button>
-                    {:else}
+                    {:else if check.id === 'game'}
+                      <Button variant="primary" icon={FolderOpen} href={href('settings')}>
+                        {t.doctor.settings}
+                      </Button>
+                    {:else if check.id === 'runtime' && issue.severity === 'blocker'}
+                      <Button variant="primary" icon={Monitor} href={href('profiles', profile.id)}>
+                        {t.doctor.profileSettings}
+                      </Button>
+                    {:else if issue.code === 'FILE_OVERWRITE' || issue.code === 'MERGE_REQUIRED'}
                       <Button
                         variant={issue.code === 'MERGE_REQUIRED' ? 'secondary' : 'primary'}
                         icon={ArrowUpDown}
@@ -259,6 +279,9 @@
 {/if}
 
 <style>
+  .pad {
+    padding: 0 var(--s5);
+  }
   .page {
     position: relative;
     display: grid;
