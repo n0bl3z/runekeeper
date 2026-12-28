@@ -716,3 +716,381 @@ async fn ok_disk_full_while_copying() {
     assert!(filler.exists() && !root.join(DLL).exists() && !root.join("screen.ini").exists());
     assert!(env.db.unfinished_sessions().await.unwrap().is_empty());
 }
+
+// ---- Перепроверка 8bfeb88. Тесты с #[ignore = "C04-REVIEW N…"] описывают нужное поведение и падают. ----
+
+/// После перезагрузки номер раздела другой.
+async fn reboot(env: &Env, id: Uuid, edit: impl FnOnce(&mut serde_json::Value)) {
+    let text = env.db.proxy_journal(id).await.unwrap().unwrap();
+    let mut journal: serde_json::Value = serde_json::from_str(&text).unwrap();
+    journal["identity"][0] = json!(journal["identity"][0].as_u64().unwrap() + 1);
+    edit(&mut journal);
+    env.db.record_proxy(id, &journal.to_string()).await.unwrap();
+}
+
+async fn again(env: &Env) -> LaunchRequest {
+    let mut req = env.request(&env.profile);
+    req.mod_proxies = true;
+    let found = env.launcher.preflight(&env.found, &req).await.unwrap();
+    let plan = found.plan.unwrap_or_else(|| panic!("{:?}", found.checks));
+    req.proxy = Some(plan.proxy.unwrap().confirmation.to_string());
+    req
+}
+
+/// R1–R3: тесты r1–r3 проверяют, что сессия закрылась. Здесь — что папка действительно пуста,
+/// а сессия закрыта самим восстановлением, без «закрыть без копии».
+#[tokio::test]
+async fn ok_r1_r2_r3_really_clean_the_folder() {
+    for case in ["reboot", "exe", "moved"] {
+        let (env, req) = pair().await;
+        let id = abandoned(&env, &req).await.id;
+        let mut root = env.game.game_root.clone();
+        match case {
+            "reboot" => reboot(&env, id, |_| {}).await,
+            "exe" => fs::remove_file(&env.game.exe_path).unwrap(),
+            _ => {
+                let old = root.parent().unwrap().to_path_buf();
+                let new = env.fx.root.join("ELDEN RING");
+                fs::rename(&old, &new).unwrap();
+                symlink(&new, &old).unwrap();
+                refresh(&env.db, env.fx.sources()).await.unwrap();
+                root = new.join("Game");
+            }
+        }
+        let end = env.recover().await;
+        assert!(matches!(end, Recovered::Finished(_)), "{case}: {end:?}");
+        assert!(!root.join(DLL).exists(), "{case}");
+        assert!(!root.join("screen.ini").exists(), "{case}");
+    }
+}
+
+/// Питание пропало между переименованием и удалением последнего файла. После загрузки номер
+/// раздела другой, а под прежними именами в папке ничего нет.
+#[tokio::test]
+#[ignore = "C04-REVIEW N1"]
+async fn n1_power_loss_during_cleanup() {
+    let (env, req) = pair().await;
+    let id = abandoned(&env, &req).await.id;
+    let root = &env.game.game_root;
+    fs::remove_file(root.join(DLL)).unwrap();
+    let temp = root.join(format!(".runekeeper-{id}-1"));
+    fs::rename(root.join("screen.ini"), &temp).unwrap();
+    reboot(&env, id, |j| {
+        j["removed"] = json!([1]);
+        j["operation"] = json!("Quarantine");
+    })
+    .await;
+    let end = env.recover().await;
+    let report = env.launcher.proxy_report(id).await.unwrap();
+    assert!(
+        matches!(end, Recovered::Finished(_)) && !temp.exists(),
+        "{end:?}\n{report:?}"
+    );
+}
+
+/// Питание пропало во время игры, после загрузки человек сам убрал все файлы.
+#[tokio::test]
+#[ignore = "C04-REVIEW N1"]
+async fn n1_files_removed_by_hand_after_reboot() {
+    let (env, req) = pair().await;
+    let id = abandoned(&env, &req).await.id;
+    wipe(&env.game.game_root);
+    reboot(&env, id, |_| {}).await;
+    let end = env.recover().await;
+    let report = env.launcher.proxy_report(id).await.unwrap();
+    assert!(matches!(end, Recovered::Finished(_)), "{end:?}\n{report:?}");
+}
+
+/// Библиотеку перенесли без ссылки. Поиск завёл новую установку, папка та же (inode прежний).
+#[tokio::test]
+#[ignore = "C04-REVIEW N2"]
+async fn n2_library_moved_without_link() {
+    let (env, req) = pair().await;
+    let id = abandoned(&env, &req).await.id;
+    let old = env.game.game_root.parent().unwrap().to_path_buf();
+    let new = env.fx.root.join("ELDEN RING");
+    fs::rename(&old, &new).unwrap();
+    let root = new.join("Game");
+    let moved = er_platform::add_manual(&env.db, &root).await.unwrap();
+    assert_ne!(moved.installation.id, env.game.id);
+    let end = env.recover().await;
+    let report = env.launcher.proxy_report(id).await.unwrap().unwrap();
+    let closed = env.launcher.dismiss(id, &mut |_| {}).await;
+    // Смягчает ошибку: на новом месте Vanilla закрывает обычная проверка папки.
+    let found = refresh(&env.db, env.fx.sources()).await.unwrap();
+    let (game, runtime) = (moved.installation.id, env.runtime.id);
+    let vanilla = Profile::new("Новое место", game, runtime, ProfileMode::Vanilla);
+    env.db.save_profile(&vanilla).await.unwrap();
+    let check = env.launcher.preflight(&found, &env.request(&vanilla)).await;
+    let codes: Vec<_> = check
+        .unwrap()
+        .checks
+        .iter()
+        .map(|c| c.issue.error.code)
+        .collect();
+    assert!(codes.contains(&"GAME_DIR_MODIFIED"), "{codes:?}");
+    assert!(
+        !root.join(DLL).exists() || closed.is_err(),
+        "сессия закрыта как «убирать нечего», DLL лежит в {}\n{end:?}\n{report:?}",
+        root.display()
+    );
+}
+
+/// Чужую DLL подменили, пока лаунчер делал копию сейва: согласия на неё не было.
+#[tokio::test]
+#[ignore = "C04-REVIEW N3"]
+async fn n3_foreign_dll_swapped_while_preparing() {
+    for (name, when) in [
+        (DLL, Status::Preparing),
+        ("winmm.dll", Status::Preparing),
+        (DLL, Status::Starting),
+    ] {
+        let env = Env::new().await;
+        let root = env.game.game_root.clone();
+        fs::write(root.join(DLL), "agreed").unwrap();
+        let mut req = env.request(&env.profile);
+        let plan = env.plan(&env.profile).await;
+        req.foreign_dlls = Some(plan.foreign_dlls.unwrap().confirmation.to_string());
+        let session = env
+            .launcher
+            .start(&env.found, &req, &mut |r| {
+                if r.status == when {
+                    fs::write(root.join(name), "swapped").unwrap();
+                }
+            })
+            .await;
+        let code = session.as_ref().map(|_| ()).map_err(|e| e.code);
+        if let Ok(session) = session {
+            env.play(session).await;
+        }
+        assert_eq!(code, Err("FOREIGN_DLL_CONFIRMATION"), "{name} {when:?}");
+    }
+}
+
+/// Плагин обнулил файл настроек.
+#[tokio::test]
+async fn ok_emptied_settings_do_not_block_recovery() {
+    let (env, req) = pair().await;
+    let id = abandoned(&env, &req).await.id;
+    let ini = env.game.game_root.join("screen.ini");
+    fs::write(&ini, "").unwrap();
+    let end = env.recover().await;
+    assert!(matches!(end, Recovered::Finished(_)), "{end:?}");
+    assert!(!ini.exists() && env.db.proxy_journal(id).await.unwrap().is_none());
+    again(&env).await;
+}
+
+/// Плагин удалил настройки и записал их под именем в другом регистре.
+#[tokio::test]
+#[ignore = "C04-REVIEW N4"]
+async fn n4_settings_saved_in_another_case() {
+    let (env, req) = pair().await;
+    abandoned(&env, &req).await;
+    let root = &env.game.game_root;
+    fs::remove_file(root.join("screen.ini")).unwrap();
+    fs::write(root.join("Screen.ini"), "tuned").unwrap();
+    let end = env.recover().await;
+    let mut next = env.request(&env.profile);
+    next.mod_proxies = true;
+    let found = env.launcher.preflight(&env.found, &next).await.unwrap();
+    let saved = env.db.proxy_settings(env.profile.id).await.unwrap();
+    assert!(
+        !matches!(end, Recovered::Finished(_)) || saved.len() == 1 && found.plan.is_some(),
+        "сессия закрыта как чистая, сохранено настроек: {}, следующий запуск: {:?}",
+        saved.len(),
+        found.blocker().map(|e| (e.code, &e.detail))
+    );
+}
+
+/// Настройки к прежнему файлу мода не должны пропасть после обновления и возврата к нему.
+#[tokio::test]
+#[ignore = "C04-REVIEW N5"]
+async fn n5_settings_survive_update_and_rollback() {
+    let env = Env::new().await;
+    let mut item = proxy::own(&env, "fx", "winmm.dll", "v1").await;
+    let on = env
+        .db
+        .set_profile_proxy(env.profile.id, item.id, true, false);
+    on.await.unwrap();
+    let effect = env.game.game_root.join("fx/sub/a.fx");
+    let mut seen = Vec::new();
+    for (version, tuned) in [("v1", "tuned v1"), ("v2", "tuned v2"), ("v1", "")] {
+        let old = item.revision;
+        let source = env.fx.root.join("next.fx");
+        fs::write(&source, version).unwrap();
+        let dll = item.files_dir(&env.workspace).join("winmm.dll");
+        let files = [
+            (dll, "winmm.dll".to_owned()),
+            (source, "fx/sub/a.fx".to_owned()),
+        ];
+        er_storage::build_own_proxy(&env.workspace, &mut item, &files).unwrap();
+        env.db.save_own_proxy(&item, Some(old)).await.unwrap();
+        let mut req = env.request(&env.profile);
+        let plan = env.plan(&env.profile).await.proxy.unwrap();
+        req.proxy = Some(plan.confirmation.to_string());
+        let _ = fs::remove_file(env.ctl.join("stop"));
+        let session = env.launcher.start(&env.found, &req, &mut |_| {}).await;
+        seen.push(fs::read_to_string(&effect).unwrap());
+        if !tuned.is_empty() {
+            fs::write(&effect, tuned).unwrap();
+        }
+        let end = env.play(session.unwrap()).await.0;
+        assert_eq!(end.status, Status::Completed, "{end:?}");
+    }
+    assert_eq!(seen, ["v1", "v2", "tuned v1"]);
+}
+
+/// Раздел 6.2, п. 6: во время игры активный профиль не меняется.
+#[tokio::test]
+#[ignore = "C04-REVIEW N6"]
+async fn n6_own_dll_is_switched_during_the_game() {
+    let (env, req) = pair().await;
+    let item = proxy::own(&env, "fx", "winmm.dll", "x").await;
+    let record = abandoned(&env, &req).await;
+    assert!(
+        !env.db
+            .session(record.id)
+            .await
+            .unwrap()
+            .status
+            .is_finished()
+    );
+    let mods = env.db.edit_profile(env.profile.id, |p| {
+        p.name = "Другое".into();
+        Ok(())
+    });
+    assert_eq!(mods.await.unwrap_err().code, "PROFILE_IN_SESSION");
+    let done = env
+        .db
+        .set_profile_proxy(env.profile.id, item.id, true, false);
+    assert!(done.await.is_err(), "своя DLL включена в занятом профиле");
+}
+
+/// Мод и своя DLL на одно имя, в том числе в другом регистре.
+#[tokio::test]
+async fn ok_mod_and_own_dll_on_one_name() {
+    for target in [DLL, "DXGI.dll"] {
+        let (env, _) = pair().await;
+        let item = proxy::own(&env, "fx", target, "x").await;
+        env.db
+            .set_profile_proxy(env.profile.id, item.id, true, false)
+            .await
+            .unwrap();
+        let mut req = env.request(&env.profile);
+        req.mod_proxies = true;
+        assert!(env.blockers(&req).await.contains(&"PROXY_SAME_NAME"));
+        assert!(!env.game.game_root.join(target).exists());
+    }
+}
+
+/// Файл своей DLL подменили в хранилище после согласия, в последний момент перед копированием.
+#[tokio::test]
+async fn ok_own_dll_swapped_in_storage_after_consent() {
+    for name in ["winmm.dll", "fx/sub/a.fx"] {
+        let env = Env::new().await;
+        let item = proxy::own(&env, "fx", "winmm.dll", "x").await;
+        let on = env
+            .db
+            .set_profile_proxy(env.profile.id, item.id, true, false);
+        on.await.unwrap();
+        let mut req = env.request(&env.profile);
+        let plan = env.plan(&env.profile).await.proxy.unwrap();
+        req.proxy = Some(plan.confirmation.to_string());
+        let source = item.files_dir(&env.workspace).join(name);
+        let result = env
+            .launcher
+            .start(&env.found, &req, &mut |r| {
+                if r.status == Status::Preparing {
+                    fs::write(&source, "y").unwrap();
+                }
+            })
+            .await;
+        assert_eq!(result.unwrap_err().code, "PROXY_RECIPE", "{name}");
+        assert!(!env.ctl.join("argv").exists());
+        let root = &env.game.game_root;
+        assert!(!root.join("winmm.dll").exists() && !root.join("fx").exists());
+        assert!(env.db.unfinished_sessions().await.unwrap().is_empty());
+    }
+}
+
+/// «Оставить файлы и закрыть» в каждом состоянии: ничего не удалено, сессия закрыта, Vanilla
+/// закрыта, пока лежит DLL, и открыта, когда её убрали.
+#[tokio::test]
+async fn ok_leave_files_never_touches_the_folder() {
+    let (env, req) = pair().await;
+    let id = abandoned(&env, &req).await.id;
+    let root = &env.game.game_root;
+    fs::write(root.join(DLL), "patched").unwrap();
+    let report = env.launcher.proxy_report(id).await.unwrap().unwrap();
+    // Чужой отпечаток не принимается, папка не меняется.
+    assert!(env.launcher.leave_files(id, "", &mut |_| {}).await.is_err());
+    let done = env
+        .launcher
+        .leave_files(id, &report.digest, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(done.error_code.as_deref(), Some("FILES_LEFT"));
+    assert_eq!(fs::read(root.join(DLL)).unwrap(), b"patched");
+    assert_eq!(fs::read(root.join("screen.ini")).unwrap(), b"setting");
+    assert!(env.check(&env.vanilla).await.plan.is_none());
+    let mut next = env.request(&env.profile);
+    next.mod_proxies = true;
+    assert!(env.blockers(&next).await.contains(&"PROXY_OCCUPIED"));
+    wipe(root);
+    assert!(env.check(&env.vanilla).await.plan.is_some());
+}
+
+async fn edit_journal(env: &Env, id: Uuid, edit: impl FnOnce(&mut serde_json::Value)) {
+    let text = env.db.proxy_journal(id).await.unwrap().unwrap();
+    let mut journal: serde_json::Value = serde_json::from_str(&text).unwrap();
+    edit(&mut journal);
+    env.db.record_proxy(id, &journal.to_string()).await.unwrap();
+}
+
+/// Обрыв после записи намерения, до публикации. На это место человек положил свой .ini:
+/// он не настройки плагина, забирать его из папки нельзя.
+#[tokio::test]
+async fn ok_foreign_settings_in_unpublished_place() {
+    let (env, req) = pair().await;
+    let id = abandoned(&env, &req).await.id;
+    let root = &env.game.game_root;
+    wipe(root);
+    fs::write(root.join("screen.ini"), "mine").unwrap();
+    edit_journal(&env, id, |j| {
+        j["operation"] = json!({"Publish": 0});
+        j["inodes"][1] = json!(null);
+    })
+    .await;
+    let end = env.recover().await;
+    assert!(matches!(end, Recovered::Finished(_)), "{end:?}");
+    assert_eq!(fs::read(root.join("screen.ini")).unwrap(), b"mine");
+    let saved = env.db.proxy_settings(env.profile.id).await.unwrap();
+    assert!(saved.is_empty(), "{saved:?}");
+}
+
+/// Журнал прежней сборки не знает владельца, а файл больше предела не помещается в базу.
+/// В обоих случаях изменённый файл остаётся человеку целым.
+#[tokio::test]
+async fn ok_settings_that_cannot_be_kept_stay_in_the_folder() {
+    for old_journal in [true, false] {
+        let (env, req) = pair().await;
+        let id = abandoned(&env, &req).await.id;
+        let ini = env.game.game_root.join("screen.ini");
+        let size = if old_journal { 5 } else { 16 * 1024 * 1024 + 1 };
+        fs::write(&ini, vec![b'a'; size]).unwrap();
+        if old_journal {
+            edit_journal(&env, id, |j| {
+                for file in j["files"].as_array_mut().unwrap() {
+                    file.as_object_mut().unwrap().remove("owner");
+                }
+            })
+            .await;
+        }
+        let end = env.recover().await;
+        assert!(matches!(end, Recovered::Unresolved(..)), "{end:?}");
+        assert_eq!(ini.metadata().unwrap().len(), size as u64);
+        assert!(!env.game.game_root.join(DLL).exists());
+        let saved = env.db.proxy_settings(env.profile.id).await.unwrap();
+        assert!(saved.is_empty(), "{saved:?}");
+    }
+}
