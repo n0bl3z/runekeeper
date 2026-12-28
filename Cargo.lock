@@ -837,11 +837,13 @@ version = "0.1.0"
 dependencies = [
  "er-core",
  "er-storage",
+ "fs4",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "toml",
  "uuid",
  "zip",
 ]

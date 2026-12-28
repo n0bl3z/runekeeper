@@ -142,6 +142,37 @@ impl Archive {
         })
     }
 
+    /// Короткие текстовые подсказки читаем без создания файлов на диске.
+    pub fn read_notes(
+        &mut self,
+        selected: &HashMap<String, u64>,
+        mut visit: impl FnMut(&str, &[u8]),
+    ) -> Result<()> {
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let entries = self.zip.files().map_err(zip_error)?;
+        while let Some(entry) = entries.next() {
+            let entry = entry.map_err(zip_error)?;
+            let name = entry.name().map_err(zip_error)?.into_owned();
+            let Some(&size) = selected.get(&name) else {
+                continue;
+            };
+            let mut bytes = vec![];
+            entry
+                .with_reader(entries.reader_mut(), ZipReadOptions::new())
+                .map_err(zip_error)?
+                .take(size + 1)
+                .read_to_end(&mut bytes)
+                .map_err(damaged)?;
+            if bytes.len() as u64 != size {
+                return Err(changed());
+            }
+            visit(&name, &bytes);
+        }
+        Ok(())
+    }
+
     /// Распаковывает файлы плана в новую пустую папку. Хеши — в порядке `plan`.
     pub fn extract(
         &mut self,
@@ -264,10 +295,8 @@ fn check_entries(
     Ok(files)
 }
 
-/// Имя записи без завершающего `/` и признак папки.
-fn check_entry(entry: &ZipFileEntry<'_>) -> Result<(String, bool)> {
-    let name = entry.name().map_err(zip_error)?;
-    let path = name.strip_suffix('/').unwrap_or(&name);
+/// Единые пределы длины и вложенности ZIP, каталога и рецепта.
+pub(crate) fn check_length(path: &str) -> Result<()> {
     if path.len() > MAX_PATH_BYTES
         || path.split('/').count() > MAX_DEPTH
         || path.split('/').any(|part| part.len() > MAX_NAME_BYTES)
@@ -279,6 +308,14 @@ fn check_entry(entry: &ZipFileEntry<'_>) -> Result<(String, bool)> {
             "Переупакуйте архив с более короткими именами",
         ));
     }
+    Ok(())
+}
+
+/// Имя записи без завершающего `/` и признак папки.
+fn check_entry(entry: &ZipFileEntry<'_>) -> Result<(String, bool)> {
+    let name = entry.name().map_err(zip_error)?;
+    let path = name.strip_suffix('/').unwrap_or(&name);
+    check_length(path)?;
     // Тип из Unix-прав (0 — не указан) и Windows-атрибут reparse point.
     let kind = entry.unix_mode().unwrap_or(0) & 0o170_000;
     if !matches!(kind, 0 | 0o100_000 | 0o040_000) || entry.external_attributes() & 0x400 != 0 {
@@ -315,7 +352,7 @@ fn read(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-fn report(
+pub(crate) fn report(
     progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
     stage: Stage,
     done: u64,

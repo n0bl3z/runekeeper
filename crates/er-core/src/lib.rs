@@ -1,6 +1,7 @@
 //! Доменные модели и правила. Без БД, Tauri и обращения к файлам.
 mod conflict;
 mod error;
+pub mod managed;
 mod mod_path;
 mod model;
 mod overhaul;

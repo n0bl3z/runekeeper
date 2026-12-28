@@ -10,6 +10,8 @@ er-core = { path = "../er-core" }
 er-storage = { path = "../er-storage" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "1"
+fs4 = "1.1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["rt"] }
 uuid = { version = "1", features = ["serde", "v4"] }

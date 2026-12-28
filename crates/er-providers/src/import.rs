@@ -222,7 +222,7 @@ pub async fn recover(workspace: &Workspace, db: &Storage) -> Result<usize> {
 async fn recover_locked(workspace: &Workspace, db: &Storage) -> Result<usize> {
     let staging = workspace.staging_dir();
     let read = |e: io::Error| write_error(&staging, &e);
-    let mut count = 0;
+    let mut count = crate::managed::recover(workspace, db).await?;
     for item in fs::read_dir(&staging).map_err(read)? {
         let item = item.map_err(read)?;
         let name = item.file_name();
@@ -307,7 +307,7 @@ async fn blocking<T: Send + 'static>(
     })
 }
 
-fn lock(workspace: &Workspace) -> Result<File> {
+pub(crate) fn lock(workspace: &Workspace) -> Result<File> {
     let path = workspace.staging_dir().join("import.lock");
     let file = File::create(&path).map_err(|e| write_error(&path, &e))?;
     match file.try_lock() {
@@ -323,7 +323,7 @@ fn lock(workspace: &Workspace) -> Result<File> {
 }
 
 /// Переносит готовую папку в библиотеку одной операцией. `target` ещё не существует.
-fn publish(content: &Path, target: &Path) -> Result<()> {
+pub(crate) fn publish(content: &Path, target: &Path) -> Result<()> {
     let parent = target.parent().expect("mods/<mod_id>");
     fs::create_dir_all(parent).map_err(|e| write_error(parent, &e))?;
     fs::rename(content, target).map_err(|e| write_error(target, &e))?;
@@ -332,7 +332,7 @@ fn publish(content: &Path, target: &Path) -> Result<()> {
 }
 
 /// Сохраняет имена файлов на диск до записи в БД. Сами файлы уже сохранены при распаковке.
-fn sync_tree(content: &Path, files: &[ModFile]) -> Result<()> {
+pub(crate) fn sync_tree(content: &Path, files: &[ModFile]) -> Result<()> {
     let mut dirs = BTreeSet::from([content.to_owned()]);
     for file in files {
         let path = content.join(&file.managed_path);
@@ -354,7 +354,7 @@ fn sync_dir(_: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_tree(path: &Path) -> Result<()> {
+pub(crate) fn remove_tree(path: &Path) -> Result<()> {
     match fs::remove_dir_all(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(write_error(path, &e)),
         _ => Ok(()),

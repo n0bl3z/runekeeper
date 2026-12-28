@@ -3,6 +3,7 @@
 mod archive;
 mod import;
 mod layout;
+pub mod managed;
 
 pub use archive::{ArchiveEntry, Limits, Progress, Stage};
 pub use import::{ImportPreview, ImportRequest, Outcome, Target, import, preview, recover};

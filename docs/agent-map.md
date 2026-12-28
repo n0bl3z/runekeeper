@@ -157,3 +157,19 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 - `OVERHAUL_ADDON_INCOMPATIBLE` блокирует запуск. `OVERHAUL_ADDON_UNKNOWN` — предупреждение. Для непроверенного дополнения вне сборки запуск закрывает `OVERHAUL_ADDON_TEST_REQUIRED`. Отсутствие замечаний не доказывает совместимость.
 - `OVERHAUL_SAVE_ISOLATION_UNVERIFIED` блокирует любой Overhaul в O01, `OVERHAUL_MANAGED_LAUNCH_UNSUPPORTED` дополнительно объясняет отказ для Legacy и Import Only. Включать Play только при наличии плана.
 - Код и тесты — `crates/er-core/src/overhaul.rs`, `crates/er-storage/{src,tests}/overhaul.rs`, `crates/er-storage/migrations/0005_overhaul.sql`, `crates/er-launch/src/input.rs`, `crates/er-launch/tests/{profile_input,session}.rs`.
+
+## O02
+
+Контракт для будущих команд Tauri. В этом срезе реализованы Rust API `er_providers::managed` и DTO `er_core::managed`. На границе IPC преобразовать snake_case в camelCase. Держать `Inspection`, `Review` и `InstallPlan` на стороне Rust по одноразовым ID. Не принимать из WebView произвольный путь, итоговый манифест, статус проверки или разрешение запуска.
+
+| Предлагаемая команда | Вызов и результат |
+|---|---|
+| `inspect_overhaul(sourceId)` | По выбору файла ZIP или каталога вызвать `inspect(ws, path, limits, progress)` в `spawn_blocking`. Из `inventory()` показать дерево, SHA-256, объём, свободное место до распаковки, исключённые исполняемые файлы, кандидатов и причины отказа. `ControlFlow::Break` отменяет операцию. |
+| `review_overhaul(id, release, variant)` | Подставить хеш снимка в `Release`, для local использовать постоянный UUID мода. Загрузить `RecipeRegistry::open(ws)`. Передать в `Inspection::review` проверенные признаки источника и путь выбранного варианта из дерева. Если профилей несколько, запросить выбор до вызова. Показать `assessment`, `selected`, `lookup`, `differences` и `draft`. Даже при высокой уверенности нужен выбор пользователя. |
+| `plan_overhaul(id, recipe, overrides, installationId, runtimeId, engineVersionId)` | Выбрать компоненты в `Review::draft()`, включая корни относительно источника (`.` для корня всего пакета), пути относительно источника, зависимости, условия и политику сейва. Загрузить `Environment::load` из БД. Для `Review::plan` выделить блокирующий поток. Настройки имеют форму `{ "dir/config.ini": { "section.key": 3 } }`. Показать `InstallPlan::manifest()`, порядок, прогноз перекрытий, исключения, происхождение значений, все блокировки. После ошибки потреблённого дескриптора заново открыть источник. |
+| `confirm_overhaul(id, modName, profileName, basis)` | Только при подтверждении класса вызвать `InstallPlan::install(db, mod_name, profile_name, basis)`. Вернутся профиль, версия, признак повторного использования и манифест. Отмена до установки освобождает дескриптор и staging. При старте вызывать общий `er_providers::recover`. |
+| `preview_recipe(fileId)`, `save_recipe(id)` | Внешний JSON до 4 МиБ пропустить через `RecipeRegistry::preview`. После подтверждения сохранить проверенный DTO или `Installed.manifest.recipe` через `RecipeRegistry::save`, затем заново открыть реестр. Новая редакция требует нового `recipe_version`. |
+
+`OVERHAUL_VARIANT_REQUIRED` требует выбора профиля. `OVERHAUL_CONFIG_CONFLICT` и `OVERHAUL_SETTING_CONFLICT` блокируют установку с этим выбором. `ARCHIVE_CHANGED` требует повторного осмотра. Для изменённого релиза `Lookup::Outdated` запрещает автоматическое применение. Даже при `configured` план установки может иметь `import_only`. Для Play по-прежнему требуется разрешающий результат `er_launch::prepare_launch`. На O02 у глобальной основы его нет.
+
+Проверка мастера — `cargo test -p er-providers --test managed`. Входы находятся в `crates/er-providers/src/managed/{mod,plan,install,registry}.rs`, данные встроенного реестра в `recipes.json` рядом с ними.

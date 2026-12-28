@@ -46,7 +46,7 @@ const PROXY_DLLS: &[&str] = &[
     "xinput1_4.dll",
     "xinput9_1_0.dll",
 ];
-const EXECUTABLES: &[&str] = &[
+pub(crate) const EXECUTABLES: &[&str] = &[
     "bat", "cmd", "com", "cpl", "exe", "hta", "js", "jse", "lnk", "msi", "ps1", "psm1", "reg",
     "scr", "sh", "vbe", "vbs", "wsf",
 ];
@@ -320,7 +320,7 @@ fn content_root(path: &str) -> Option<&str> {
         .then_some(dir)
 }
 
-fn role(path: &str) -> FileRole {
+pub(crate) fn role(path: &str) -> FileRole {
     let name = file_name(path).to_ascii_lowercase();
     match extension(path).as_str() {
         "dll" if PROXY_DLLS.contains(&name.as_str()) => FileRole::Proxy,
@@ -346,7 +346,7 @@ fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
-fn extension(path: &str) -> String {
+pub(crate) fn extension(path: &str) -> String {
     let ext = file_name(path).rsplit_once('.').map_or("", |(_, ext)| ext);
     ext.to_ascii_lowercase()
 }

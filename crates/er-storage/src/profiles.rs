@@ -177,19 +177,25 @@ impl Storage {
             return Ok(vec![]);
         }
 
-        // Общие пути отбирает SQLite, чтобы не поднимать в память весь индекс.
+        // В O02 у одной версии бывают разные наборы пакетов в разных профилях.
+        // Пока не сняты корни выбранных пакетов, сравнивать ключи в SQL нельзя.
+        let managed = profile.overhaul.is_some() && profile.settings.get("managed").is_some();
         let mut query = QueryBuilder::<Sqlite>::new(
             "SELECT version_id, managed_path, normalized_key, content_hash, role FROM mod_files
              WHERE version_id IN (",
         );
         push_ids(&mut query, &versions);
-        query.push(
-            ") AND (role IN ('native', 'proxy') OR role = 'package' AND normalized_key IN (
+        if managed {
+            query.push(")");
+        } else {
+            query.push(
+                ") AND (role IN ('native', 'proxy') OR role = 'package' AND normalized_key IN (
                 SELECT normalized_key FROM mod_files WHERE role = 'package' AND version_id IN (",
-        );
-        push_ids(&mut query, &versions);
-        query.push(") GROUP BY normalized_key HAVING count(*) > 1))");
-        let files = query
+            );
+            push_ids(&mut query, &versions);
+            query.push(") GROUP BY normalized_key HAVING count(*) > 1))");
+        }
+        let mut files = query
             .build()
             .fetch_all(&mut *tx)
             .await
@@ -208,7 +214,10 @@ impl Storage {
                     role: parse(row, "role")?,
                 })
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        if managed {
+            files = er_core::managed::active_files(&profile.settings["managed"], files)?;
+        }
         issues.extend(analyze(&mods, files));
         Ok(issues)
     }

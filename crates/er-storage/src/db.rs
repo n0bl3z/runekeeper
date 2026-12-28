@@ -269,6 +269,17 @@ impl Storage {
         version: &ModVersion,
         files: &[ModFile],
     ) -> Result<()> {
+        self.record_install(new_mod, version, files, None).await
+    }
+
+    /// Публикуем основу вместе с новым профилем в одной транзакции.
+    pub async fn record_install(
+        &self,
+        new_mod: Option<&Mod>,
+        version: &ModVersion,
+        files: &[ModFile],
+        profile: Option<&Profile>,
+    ) -> Result<()> {
         version.validate()?;
         let keys = index_files(files)?;
         let mut rows = Vec::with_capacity(files.len());
@@ -333,6 +344,14 @@ impl Storage {
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+        }
+        if let Some(profile) = profile {
+            if profile.overhaul.map(|b| (b.mod_id, b.version_id))
+                != Some((version.mod_id, version.id))
+            {
+                return Err(er_core::base_conflict(version.id));
+            }
+            write_profile(&mut tx, profile).await?;
         }
         tx.commit().await.map_err(db_error)
     }
