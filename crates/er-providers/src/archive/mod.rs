@@ -11,6 +11,7 @@ use std::{
     io::{self, Read, Seek, Write},
     ops::ControlFlow,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use er_core::{Error, Result, Sha256, normalized_key};
@@ -31,6 +32,9 @@ const MAGIC_ZIP_LOCAL: &[u8] = b"PK\x03\x04";
 const MAGIC_ZIP_EMPTY: &[u8] = b"PK\x05\x06";
 const MAGIC_ZIP_SPANNED: &[u8] = b"PK\x07\x08";
 const MAGIC_ZIP_SINGLE_SEG: &[u8] = b"PK00";
+
+/// Словарь `7z -mx9` — 256 МиБ, запас — на модель и служебные буферы.
+const MAX_MEMORY: u64 = (256 + 16) << 20;
 
 /// Ограничения импорта. Значения по умолчанию рассчитаны на крупные overhaul-моды.
 #[derive(Clone, Copy, Debug)]
@@ -56,7 +60,7 @@ impl Default for Limits {
             max_ratio: 200,
             ratio_from: 1 << 30,
             min_free: 256 << 20,
-            max_memory: 256 << 20,
+            max_memory: MAX_MEMORY,
         }
     }
 }
@@ -107,6 +111,9 @@ enum Backend {
 
 pub(crate) struct Archive {
     backend: Backend,
+    /// Тот же открытый файл и его состояние до подсчёта хеша.
+    source: File,
+    modified: SystemTime,
     pub format: ArchiveFormat,
     pub hash: Sha256,
     pub size: u64,
@@ -140,7 +147,10 @@ impl Archive {
             return Err(unreadable(&"это не файл"));
         }
         let mut file = File::open(path).map_err(|e| unreadable(&e))?;
-        let size = file.metadata().map_err(|e| unreadable(&e))?.len();
+        let meta = file.metadata().map_err(|e| unreadable(&e))?;
+        let size = meta.len();
+        let modified = meta.modified().map_err(|e| unreadable(&e))?;
+        let source = file.try_clone().map_err(|e| unreadable(&e))?;
 
         let mut hasher = sha2::Sha256::new();
         let mut buffer = vec![0; CHUNK];
@@ -178,19 +188,33 @@ impl Archive {
             }
         };
         let files = validate_entries(raw_entries, size, limits)?;
-        Ok(Self {
+        let archive = Self {
             backend,
+            source,
+            modified,
             format,
             hash: Sha256(hasher.finalize().into()),
             size,
             files,
-        })
+        };
+        archive.check_unchanged()?;
+        Ok(archive)
+    }
+
+    /// Файл не переписали на месте с начала подсчёта хеша.
+    fn check_unchanged(&self) -> Result<()> {
+        let meta = self.source.metadata().map_err(|_| changed())?;
+        if meta.len() != self.size || meta.modified().ok() != Some(self.modified) {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     /// Короткие текстовые подсказки читаем без создания файлов на диске.
     pub fn read_notes(
         &mut self,
         selected: &HashMap<String, u64>,
+        progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
         mut visit: impl FnMut(&str, &[u8]),
     ) -> Result<()> {
         if selected.is_empty() {
@@ -198,7 +222,11 @@ impl Archive {
         }
         match &mut self.backend {
             Backend::Zip(zip) => zip.read_notes(selected, &mut visit),
-            Backend::SevenZ(sz) => sz.read_notes(selected, &mut visit),
+            Backend::SevenZ(sz) => {
+                // Перед заметкой в solid-блоке может лежать весь мод.
+                let total = self.files.iter().map(|f| f.size).sum();
+                sz.read_notes(selected, total, progress, &mut visit)
+            }
         }
     }
 
@@ -209,10 +237,16 @@ impl Archive {
         root: &Path,
         progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<Vec<Sha256>> {
-        match &mut self.backend {
+        let result = match &mut self.backend {
             Backend::Zip(zip) => zip.extract(plan, root, progress),
             Backend::SevenZ(sz) => sz.extract(plan, root, progress),
+        };
+        // Подмену сообщаем и вместо ошибки распаковки: она лишь её следствие.
+        match &result {
+            Err(e) if e.code != "ARCHIVE_DAMAGED" => {}
+            _ => self.check_unchanged()?,
         }
+        result
     }
 }
 
@@ -242,6 +276,9 @@ fn detect_format(path: &Path, head: &[u8]) -> Result<Detected> {
         || head.starts_with(MAGIC_ZIP_SINGLE_SEG)
     {
         return Ok(Detected::Zip);
+    }
+    if head.starts_with(b"MZ") || head.starts_with(b"\x7FELF") {
+        return Err(unsupported("самораспаковывающийся архив или программа"));
     }
     // Продолжение многотомного архива (`.002`, `.z02`, `.r00` и т.п.) не имеет заголовка в начале.
     if let Some(err) = check_continuation_volume(path) {
@@ -302,6 +339,10 @@ fn check_continuation_volume(path: &Path) -> Option<Error> {
 }
 
 fn inspect_first_volume(first: &Path, detail: &str) -> Option<Error> {
+    // Как и в `open`: чтение FIFO повисло бы.
+    if !first.is_file() {
+        return None;
+    }
     let mut file = File::open(first).ok()?;
     let mut buf = [0u8; 16];
     let n = file.read(&mut buf).ok()?;

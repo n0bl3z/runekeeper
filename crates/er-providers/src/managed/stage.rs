@@ -330,7 +330,7 @@ impl Staged {
         fs::create_dir(&content).map_err(io_error)?;
         let mut notes = Notes::select(&stage.entries);
         let (hash, hashes) = if let Some(archive) = &mut zip {
-            archive.read_notes(&notes.selected, |name, bytes| {
+            archive.read_notes(&notes.selected, progress, |name, bytes| {
                 Notes::record(&mut notes.hints, name, bytes)
             })?;
             (archive.hash, archive.extract(&plan, &content, progress)?)

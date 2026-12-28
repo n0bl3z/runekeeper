@@ -853,3 +853,158 @@ async fn cancels_7z_and_rolls_back_mid_import_failure() {
     let versions = names(&env.mods_dir().join(first.mod_id.to_string()));
     assert_eq!(versions, [first.id.to_string()]);
 }
+
+/// Число 7z в самой длинной записи: подходит для любого значения.
+fn sz_number(value: u64) -> Vec<u8> {
+    [&[0xFF][..], &value.to_le_bytes()].concat()
+}
+
+/// 7z с одним файлом и цепочкой Deflate(LZMA2(поток)): 7-Zip так не пакует, но формат допускает.
+fn sz_deflate_over_lzma2(middle: &[u8], unpacked: u64) -> Vec<u8> {
+    let inner = sz_bytes(&[("x", middle)]);
+    let packed = u64::from_le_bytes(inner[12..20].try_into().unwrap()) as usize;
+    let name: Vec<u8> = "parts/a\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let header = [
+        &[0x01, 0x04, 0x06, 0x00, 0x01, 0x09][..],
+        &sz_number(packed as u64),
+        &[0x00, 0x07, 0x0B, 0x01, 0x00, 0x02],
+        &[0x03, 0x04, 0x01, 0x08], // Deflate
+        &[0x21, 0x21, 0x01, 8],    // LZMA2, словарь 64 КиБ
+        &[0x00, 0x01],             // вход Deflate = выход LZMA2
+        &[0x0C],
+        &sz_number(unpacked),
+        &sz_number(middle.len() as u64),
+        &[0x00, 0x08, 0x00, 0x00, 0x05, 0x01, 0x11],
+        &sz_number(name.len() as u64 + 1),
+        &[0x00],
+        &name,
+        &[0x00, 0x00],
+    ]
+    .concat();
+    let mut bytes = inner[..32 + packed].to_vec();
+    bytes[20..28].copy_from_slice(&(header.len() as u64).to_le_bytes());
+    bytes.extend(header);
+    resign_7z_header(bytes, |_| ())
+}
+
+/// Промежуточный поток цепочки не виден в размере файла. Отказ даёт сама `sevenz-rust2`:
+/// тест заметит, если после обновления она перестанет это делать.
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_bomb_hidden_in_intermediate_stream_of_7z_chain() {
+    let env = env().await;
+    // Пустые блоки Deflate и один блок с пятью байтами.
+    let chain = |empty_blocks: usize| {
+        let mut middle = [0, 0, 0, 0xFF, 0xFF].repeat(empty_blocks);
+        middle.extend(b"\x01\x05\x00\xFA\xFFhello");
+        sz_deflate_over_lzma2(&middle, 5)
+    };
+    let good = env.archive("good.7z", &chain(10));
+    env.install(&good, new_mod("chain"), "1").await;
+    let bomb = env.archive("bomb.7z", &chain(1 << 18));
+    let err = env.preview(&bomb).await.expect_err("бомба пропущена");
+    assert_eq!(err.code, "ARCHIVE_DAMAGED");
+}
+
+/// `7z -mx9` ставит словарь 256 МиБ (`LZMA2:28`) всем архивам от 256 МиБ.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepts_dictionary_of_7zip_ultra_by_default() {
+    let env = env().await;
+    let ultra = resign_7z_header(sz_bytes(&[("parts/a", b"hello")]), |hdr| {
+        let pos = hdr
+            .windows(3)
+            .position(|w| w == [0x21, 0x21, 0x01])
+            .unwrap();
+        hdr[pos + 3] = 32;
+    });
+    env.install(&env.archive("ultra.7z", &ultra), new_mod("ultra"), "1")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_7z_with_zeroed_start_header() {
+    let env = env().await;
+    let mut bytes = sz_bytes(&[("parts/a", b"hello")]);
+    bytes[8..32].fill(0);
+    let path = env.archive("unfinished.7z", &bytes);
+    let err = env.preview(&path).await.expect_err("заголовок не проверен");
+    assert_eq!(err.code, "ARCHIVE_DAMAGED");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_self_extracting_archive_as_unsupported() {
+    let env = env().await;
+    for archive in [
+        sz_bytes(&[("parts/a", b"1")]),
+        zip_bytes(&[("parts/a", b"1")]),
+    ] {
+        let path = env.archive("sfx.exe", &[b"MZ stub", &archive[..]].concat());
+        assert_eq!(
+            env.preview(&path).await.unwrap_err().code,
+            "ARCHIVE_UNSUPPORTED"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zip_disk_numbers_do_not_overflow() {
+    let env = env().await;
+    let mut bytes = zip_bytes(&[("parts/a", b"1")]);
+    let eocd = bytes.len() - 22;
+    bytes[eocd + 4..eocd + 8].copy_from_slice(&[0xFF, 0xFF, 1, 0]);
+    let path = env.archive("disk.zip", &bytes);
+    assert_eq!(
+        env.preview(&path).await.unwrap_err().code,
+        "ARCHIVE_MULTIVOLUME"
+    );
+}
+
+/// Файл переписали на месте сразу после подсчёта хеша: хеш прежний, содержимое чужое.
+#[tokio::test(flavor = "multi_thread")]
+async fn detects_archive_rewritten_in_place_after_hashing() {
+    let env = env().await;
+    for (good, evil) in [
+        (
+            zip_bytes(&[("parts/a", b"good")]),
+            zip_bytes(&[("parts/a", b"evil")]),
+        ),
+        (
+            sz_bytes(&[("parts/a", b"good")]),
+            sz_bytes(&[("parts/a", b"evil")]),
+        ),
+    ] {
+        let path = env.archive("mod", &good);
+        let req = env.request(&path, new_mod("swap"), "1").await;
+        let err = import(&env.workspace, &env.db, req, Limits::default(), move |p| {
+            if p.stage == Stage::Hashing && p.done == p.total {
+                fs::write(&path, &evil).unwrap();
+            }
+            ControlFlow::Continue(())
+        })
+        .await
+        .err();
+        assert_eq!(err.expect("подмена не замечена").code, "ARCHIVE_CHANGED");
+        env.assert_clean(0).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn first_volume_that_is_a_fifo_does_not_hang() {
+    let env = env().await;
+    let fifo = env.dir.path().join("mod.7z.001");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    let path = env.archive("mod.7z.002", b"continuation bytes");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), env.preview(&path)).await;
+    if result.is_err() {
+        // Отпускаем зависший поток, иначе тест не завершится.
+        drop(fs::OpenOptions::new().write(true).open(&fifo));
+    }
+    assert_eq!(
+        result.expect("импорт завис").unwrap_err().code,
+        "ARCHIVE_MULTIVOLUME"
+    );
+}

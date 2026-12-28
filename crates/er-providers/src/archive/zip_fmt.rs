@@ -185,8 +185,8 @@ fn check_zip_multivolume(file: &mut File, size: u64) -> Result<()> {
                 {
                     return Err(multivolume(format!(
                         "многотомный ZIP (диск {}, каталог на диске {})",
-                        disk_no + 1,
-                        cd_disk + 1
+                        u32::from(disk_no) + 1,
+                        u32::from(cd_disk) + 1
                     )));
                 }
                 return Ok(());

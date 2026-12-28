@@ -1095,3 +1095,33 @@ async fn managed_overhaul_supports_7z_and_refuses_rar_encrypted_multivolume() {
         "ARCHIVE_TOO_LARGE"
     );
 }
+
+/// Заметка в конце solid-блока требует распаковать всё перед ней: это тоже можно отменить.
+#[tokio::test]
+async fn reading_notes_from_solid_7z_is_cancellable() {
+    use sevenz_rust2::{ArchiveEntry as SzEntry, ArchiveWriter, SourceReader};
+    let f = Fixture::new().await;
+    let path = f.root.path().join("solid.7z");
+    let mut w = ArchiveWriter::create(&path).unwrap();
+    w.push_archive_entries(
+        vec![
+            SzEntry::new_file("mod/regulation.bin"),
+            SzEntry::new_file("readme.txt"),
+        ],
+        vec![
+            SourceReader::new(std::io::Cursor::new(vec![7u8; 2 << 20])),
+            SourceReader::new(std::io::Cursor::new(b"overhaul".to_vec())),
+        ],
+    )
+    .unwrap();
+    w.finish().unwrap();
+
+    // До записи первого файла распаковка успевает спросить об отмене много раз.
+    let mut before_first_file = 0;
+    inspect(&f.ws, &path, Limits::default(), |p| {
+        before_first_file += (p.stage == Stage::Extracting && p.done == 0) as u32;
+        keep(p)
+    })
+    .unwrap();
+    assert!(before_first_file > 8, "{before_first_file}");
+}

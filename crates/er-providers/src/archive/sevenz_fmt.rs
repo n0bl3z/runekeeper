@@ -109,6 +109,8 @@ impl SevenZBackend {
     pub fn read_notes(
         &mut self,
         selected: &HashMap<String, u64>,
+        total: u64,
+        progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
         visit: &mut dyn FnMut(&str, &[u8]),
     ) -> Result<()> {
         let mut block_counts = vec![0usize; self.archive.blocks.len()];
@@ -155,7 +157,7 @@ impl SevenZBackend {
                         }
                     }
                 } else if entry.has_stream {
-                    match drain_bounded(input, entry.size, &mut drain_buf, None) {
+                    match drain_bounded(input, entry.size, &mut drain_buf, (progress, 0, total)) {
                         Ok(()) => Ok(true),
                         Err(err) => {
                             failed = Some(err);
@@ -259,12 +261,7 @@ impl SevenZBackend {
                     }
                 } else if entry.has_stream {
                     // Пропущенный файл внутри solid-блока: дочитываем ограниченно с проверкой отмены.
-                    match drain_bounded(
-                        input,
-                        entry.size,
-                        &mut buffer,
-                        Some((progress, done, total)),
-                    ) {
+                    match drain_bounded(input, entry.size, &mut buffer, (progress, done, total)) {
                         Ok(()) => Ok(true),
                         Err(err) => {
                             failed = Some(err);
@@ -328,31 +325,30 @@ fn check_start_header(file: &mut File, path: &Path, size: u64, limits: &Limits) 
     }
     let start_crc = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
     let body = &header[12..32];
-    if start_crc != 0 {
-        if crc32fast::hash(body) != start_crc {
-            return Err(damaged(
-                "повреждена контрольная сумма стартового заголовка 7z",
-            ));
+    // Нулевой заголовок оставляет прерванная запись. Библиотека угадала бы оглавление без CRC.
+    if crc32fast::hash(body) != start_crc {
+        return Err(damaged(
+            "повреждена контрольная сумма стартового заголовка 7z",
+        ));
+    }
+    let next_offset = u64::from_le_bytes(body[0..8].try_into().unwrap());
+    let next_size = u64::from_le_bytes(body[8..16].try_into().unwrap());
+    if next_size > limits.max_memory {
+        return Err(too_large(format!(
+            "размер заголовка 7z ({next_size} байт) превышает лимит памяти ({} байт)",
+            limits.max_memory
+        )));
+    }
+    let end = SIGNATURE_HEADER_SIZE
+        .checked_add(next_offset)
+        .and_then(|o| o.checked_add(next_size));
+    if end.is_none_or(|e| e > size) {
+        if looks_like_first_volume(path) {
+            return Err(multivolume("многотомный архив 7z"));
         }
-        let next_offset = u64::from_le_bytes(body[0..8].try_into().unwrap());
-        let next_size = u64::from_le_bytes(body[8..16].try_into().unwrap());
-        if next_size > limits.max_memory {
-            return Err(too_large(format!(
-                "размер заголовка 7z ({next_size} байт) превышает лимит памяти ({} байт)",
-                limits.max_memory
-            )));
-        }
-        let end = SIGNATURE_HEADER_SIZE
-            .checked_add(next_offset)
-            .and_then(|o| o.checked_add(next_size));
-        if end.is_none_or(|e| e > size) {
-            if looks_like_first_volume(path) {
-                return Err(multivolume("многотомный архив 7z"));
-            }
-            return Err(damaged(
-                "архив 7z обрезан (конец заголовка за пределами файла)",
-            ));
-        }
+        return Err(damaged(
+            "архив 7z обрезан (конец заголовка за пределами файла)",
+        ));
     }
     Ok(())
 }
@@ -481,13 +477,11 @@ fn drain_bounded(
     input: &mut dyn Read,
     expected_size: u64,
     buffer: &mut [u8],
-    mut progress: Option<DrainProgress<'_>>,
+    (progress, done, total): DrainProgress<'_>,
 ) -> Result<()> {
     let mut drained = 0u64;
     loop {
-        if let Some((cb, done, total)) = &mut progress {
-            report(*cb, Stage::Extracting, *done, *total)?;
-        }
+        report(progress, Stage::Extracting, done, total)?;
         let n = read(input, buffer).map_err(damaged)?;
         if n == 0 {
             break;

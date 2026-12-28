@@ -211,7 +211,7 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 
 ## C03 — архивы
 
-Серверная часть готова в `crates/er-providers/src/archive/{mod,zip_fmt,sevenz_fmt}.rs` ([ADR 0004](adr/0004-archives-7z-rar.md)). `er_providers::preview`, `er_providers::import` и `er_providers::managed::inspect` принимают ZIP и 7z автоматически по сигнатуре содержимого (не по расширению), возвращают `ImportPreview.format` (`zip` | `seven_z`) и проверяют лимит памяти словаря/заголовка `Limits::max_memory` (по умолчанию 256 МиБ) до выделения памяти.
+Серверная часть готова в `crates/er-providers/src/archive/{mod,zip_fmt,sevenz_fmt}.rs` ([ADR 0004](adr/0004-archives-7z-rar.md)). `er_providers::preview`, `er_providers::import` и `er_providers::managed::inspect` принимают ZIP и 7z автоматически по сигнатуре содержимого (не по расширению), возвращают `ImportPreview.format` (`zip` | `seven_z`) и проверяют лимит памяти словаря/заголовка `Limits::max_memory` (по умолчанию 272 МиБ) до выделения памяти.
 
 Что подключить в UI (`apps/desktop`, в этом срезе не менялся):
 

@@ -20,7 +20,9 @@ use uuid::Uuid;
 
 use crate::saves::{
     AccountRef, ExternalSyncChecker, GameProcessChecker, GameProcessState, SaveAccountCandidate,
-    SaveLocation, SaveManager, ops::RestoreStep, profile_save_name,
+    SaveLocation, SaveManager,
+    ops::{RestoreStep, lock_account, lock_profile_saves},
+    profile_save_name,
 };
 
 struct SwitchableGameChecker {
@@ -676,4 +678,19 @@ async fn backups_outlive_their_profile() {
         .save_dir()
         .join(profile_save_name(&heir).unwrap());
     assert_eq!(fs::read(restored).unwrap(), b"SAVE_V1_CONTENT_PAYLOAD");
+}
+
+/// Процесс, запущенный параллельно, до своего `exec` держит копию дескриптора замка.
+#[tokio::test]
+async fn inherited_descriptor_does_not_keep_saves_busy() {
+    let fx = prepare_restore_fixture(true).await;
+    let lock = lock_profile_saves(&fx.workspace, fx.profile.id).unwrap();
+    let _inherited = lock.0.try_clone().unwrap();
+    drop(lock);
+    lock_profile_saves(&fx.workspace, fx.profile.id).unwrap();
+
+    let lock = lock_account(&fx.workspace, &fx.account).unwrap();
+    let _inherited = lock.0.try_clone().unwrap();
+    drop(lock);
+    lock_account(&fx.workspace, &fx.account).unwrap();
 }

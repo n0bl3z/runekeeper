@@ -27,4 +27,4 @@ zip = { version = "=9.10.1", default-features = false, features = ["deflate-flat
 er-launch = { path = "../er-launch" }
 sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["compress", "aes256", "bzip2", "deflate", "ppmd"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
