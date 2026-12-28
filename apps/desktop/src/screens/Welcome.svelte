@@ -91,13 +91,14 @@
   </div>
 
   <div class="work">
-    <div class="stack grow">
-      <div aria-live="polite">
-        <span class="sr-only">{t.welcome.progress(at + 1)}</span>
-        <h2>{heading}</h2>
-        <p class="muted">{t.welcome[`${step}Body`]}</p>
-      </div>
+    <div aria-live="polite">
+      <span class="sr-only">{t.welcome.progress(at + 1)}</span>
+      <h2>{heading}</h2>
+      <p class="muted">{t.welcome[`${step}Body`]}</p>
+    </div>
 
+    <!-- Прокручивается только содержимое шага: шаги и кнопки видны всегда. -->
+    <div class="stack content">
       {#if step === 'game'}
         {#each app.installations as i (i.id)}
           {@render choice(
@@ -192,10 +193,9 @@
 <style>
   .welcome {
     display: grid;
-    grid-template-columns: 380px minmax(0, 1fr);
-    max-width: 1240px;
-    min-height: min(700px, 100%);
-    margin: 0 auto;
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-columns: clamp(230px, 31%, 720px) minmax(0, 1fr);
+    height: 100%;
     overflow: hidden;
   }
   .side {
@@ -218,7 +218,7 @@
     position: relative;
     display: grid;
     gap: var(--s3);
-    padding: 32px;
+    padding: clamp(16px, 4vh, 32px);
   }
   ol {
     display: grid;
@@ -257,7 +257,16 @@
     display: flex;
     flex-direction: column;
     gap: var(--s5);
-    padding: 32px;
+    min-height: 0;
+    padding: clamp(16px, 4vh, 32px) 32px;
+  }
+  .content {
+    flex: 1;
+    min-height: 0;
+    /* Место для рамки фокуса, которую иначе срежет прокрутка. */
+    margin: 0 -4px;
+    padding: 4px;
+    overflow-y: auto;
   }
   .work h2 {
     margin-bottom: 6px;

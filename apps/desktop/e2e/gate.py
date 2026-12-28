@@ -1252,6 +1252,33 @@ def scenario_import(g):
     assert tree(source) == before, "выбранная папка изменилась"
     g.ok("RAR отклонён с советом, по нему обычный мод установлен из папки")
 
+    source = g.root / "crowd"
+    before = tree(source)
+    win.click("Обзор модов")
+    win.click("Выбрать папку")
+    win.pick(source)
+    win.see("Непонятно, чьи: 1 файл", 40)
+    win.see("Не нужно для работы: 3 файла")
+    win.see("ME3 сам загружает моды")
+    win.shot("crowd")
+    win.choose("К какому моду отнести MapForGoblins.ini", "Home")
+    win.gone("Непонятно, чьи")
+    win.shot("crowd-moved")
+    win.click("Установить 3 мода")
+    win.see("5 модов")
+    natives = {}
+    for name in ("AdjustTheFov", "er_adaptive_bosses", "er_grace_sandbox"):
+        [folder] = library(g, name).values()
+        natives[name] = sorted(tree(folder / "natives"))
+    assert natives == {
+        "AdjustTheFov": ["AdjustTheFov.dll", "AdjustTheFov/config.ini", "MapForGoblins.ini"],
+        "er_adaptive_bosses": ["adaptive_bosses.toml", "er_adaptive_bosses.dll"],
+        "er_grace_sandbox": ["er_grace_sandbox.dll", "er_grace_sandbox.toml", "grace_maps/surface.rgba"],
+    }, natives
+    assert not library(g, "lua") and not library(g, "modengine2"), "загрузчик установлен без спроса"
+    assert tree(source) == before, "выбранная папка изменилась"
+    g.ok("общая папка разделена на три мода, файл перенесён вручную, журналы и загрузчики не взяты")
+
     win.click("Мои моды")
     win.click("Импортировать большой мод")
     win.click("Рецепт из файла…")

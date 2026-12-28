@@ -56,6 +56,7 @@ fn choice(package: Option<&str>, native: Option<&str>) -> LayoutChoice {
     LayoutChoice {
         package_root: package.map(Into::into),
         native_root: native.map(Into::into),
+        ..Default::default()
     }
 }
 

@@ -23,7 +23,9 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
     commands::{App, handler},
-    core::{Core, InstallRequest, NewProfile, ProfilePatch, Template},
+    core::{
+        Core, InstallModsRequest, InstallRequest, NewProfile, ProfilePatch, SplitMod, Template,
+    },
     versions::ChangeInput,
     views::CheckView,
 };
@@ -82,6 +84,9 @@ fn write_fixture() {
     write_7z(&root, "ashen.7z", sources::ASHEN);
     for (path, text) in sources::LOOSE {
         common::write(root.join("loose-mod").join(path), text);
+    }
+    for (path, text) in sources::CROWD {
+        common::write(root.join("crowd").join(path), text);
     }
     fs::write(root.join("packed.rar"), b"Rar!\x1A\x07\x01\x00").unwrap();
     fs::write(root.join("danger.json"), sources::recipe(&root, "../saves")).unwrap();

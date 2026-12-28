@@ -288,4 +288,20 @@
     justify-content: flex-end;
     gap: 4px;
   }
+  /* Узкое окно: место нужно имени профиля. */
+  @media (max-width: 1250px) {
+    .date {
+      width: 236px;
+    }
+    .size {
+      width: 98px;
+      white-space: nowrap;
+    }
+    .check {
+      width: 150px;
+    }
+    .act {
+      width: 214px;
+    }
+  }
 </style>

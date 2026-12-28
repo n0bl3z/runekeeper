@@ -1,6 +1,6 @@
 //! Операции приложения поверх crates ядра. О Tauri здесь ничего не известно.
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::ControlFlow,
     path::PathBuf,
     sync::{
@@ -17,8 +17,8 @@ use er_core::{
 use er_launch::{Launcher, VersionPlan, prepare_launch};
 use er_platform::{APP_ID, Discovery, Sources, add_manual, refresh, save_runtime};
 use er_providers::{
-    ImportPreview, ImportRequest, LayoutChoice, Limits, Outcome, Progress, Target, clean_staging,
-    import, preview,
+    FileHint, ImportPreview, ImportRequest, ImportedMod, LayoutChoice, Limits, ModsRequest,
+    Outcome, Progress, Target, clean_staging, import, import_mods, preview,
 };
 use er_storage::{Integrity, Locations, RemovalPlan, SnapshotRemovalPlan, Storage, Workspace};
 use serde::Deserialize;
@@ -116,6 +116,21 @@ pub struct InstallRequest {
     pub mod_id: Option<Uuid>,
     pub name: String,
     pub version: String,
+}
+
+/// Один из модов, на которые человек разделил папку.
+#[derive(Deserialize)]
+pub struct SplitMod {
+    pub name: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallModsRequest {
+    pub mods: Vec<SplitMod>,
+    pub version: String,
+    pub profile_id: Option<Uuid>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -560,22 +575,8 @@ impl Core {
 
     /// Добавляет мод последним. Другую версию ставит только план: он делает снимок сборки.
     pub async fn set_profile_mod(&self, id: Uuid, mod_id: Uuid, version_id: Uuid) -> Result<()> {
-        self.edit(id, |p| {
-            if let Some(item) = p.mods.iter().find(|m| m.mod_id == mod_id) {
-                if item.version_id == version_id {
-                    return Ok(());
-                }
-                return Err(Error::new(
-                    "VERSION_PLAN_REQUIRED",
-                    "В профиле уже есть другая версия этого мода",
-                    mod_id,
-                    "Смените версию на странице мода: Runekeeper покажет разницу и сохранит снимок",
-                ));
-            }
-            let enabled = p.mode != ProfileMode::Vanilla;
-            p.add_mod(mod_id, version_id, enabled)
-        })
-        .await
+        self.edit(id, |p| add_to_profile(p, mod_id, version_id))
+            .await
     }
 
     pub async fn remove_profile_mod(&self, id: Uuid, mod_id: Uuid) -> Result<()> {
@@ -768,7 +769,7 @@ impl Core {
     ) -> Result<ArchiveView> {
         let pending = self.pending(id)?;
         let progress = cancellable(&pending.cancel, report);
-        let found = preview(&self.db, &pending.path, Limits::default(), progress).await?;
+        let mut found = preview(&self.db, &pending.path, Limits::default(), progress).await?;
         let mut folders = BTreeSet::new();
         for entry in &found.entries {
             let mut path = entry.path.as_str();
@@ -798,6 +799,8 @@ impl Core {
                     version: v.version_label.clone(),
                 })
                 .collect(),
+            optional: found.optional.clone(),
+            split: found.split.take(),
         };
         *lock(&pending.preview) = Some(Arc::new(found));
         Ok(view)
@@ -832,20 +835,33 @@ impl Core {
             files: w.paths.clone(),
         });
         let warnings = views::issues(warnings);
+        // Невыбранные необязательные файлы окно показывает отдельной группой.
+        let optional: BTreeSet<_> = preview.optional.iter().map(|f| f.path.as_str()).collect();
         let planned = layout.files.into_iter().map(|f| PlanItemView {
+            role: FileHint::new(&f.original_path, f.role).role,
             source: f.original_path,
-            role: f.role.as_str(),
             target: Some(f.managed_path),
         });
-        let total = planned.len() + layout.skipped.len();
-        let skipped = layout.skipped.into_iter().map(|source| PlanItemView {
+        let skipped = layout.skipped.into_iter();
+        let skipped = skipped.filter(|path| !optional.contains(path.as_str()));
+        let skipped = skipped.map(|source| PlanItemView {
+            role: FileHint::new(&source, er_providers::file_role(&source)).role,
             source,
-            role: FileRole::Unknown.as_str(),
             target: None,
         });
+        let mut counts = BTreeMap::new();
+        let mut items = Vec::new();
+        for item in planned.chain(skipped) {
+            let count = counts.entry(item.role).or_insert(0);
+            *count += 1;
+            if *count <= MAX_FILES {
+                items.push(item);
+            }
+        }
         Ok(PlanView {
-            items: planned.chain(skipped).take(MAX_FILES).collect(),
-            total,
+            items,
+            total: counts.values().sum(),
+            counts,
             size_bytes: layout.total_size,
             warnings,
             collisions,
@@ -937,14 +953,64 @@ impl Core {
         )
         .await?;
         lock(&self.archives).remove(&id);
-        let (version, already_installed) = match outcome {
-            Outcome::Installed(version) => (version, false),
-            Outcome::AlreadyInstalled(version) => (version, true),
+        Ok(imported(outcome))
+    }
+
+    /// Пересечения будущих модов с профилем. Заодно проверяет, что каждый мод можно собрать.
+    pub async fn preview_mods(
+        &self,
+        id: Uuid,
+        mods: &[SplitMod],
+        profile_id: Option<Uuid>,
+    ) -> Result<Vec<IssueView>> {
+        let (_, preview) = self.inspected(id)?;
+        let mut files = Vec::new();
+        for item in mods {
+            files.extend(preview.split_layout(&item.files)?.files);
+        }
+        let Some(profile_id) = profile_id else {
+            return Ok(vec![]);
         };
-        Ok(ImportedView {
-            mod_id: version.mod_id,
-            version_id: version.id,
-            already_installed,
+        let files = files.iter().map(|f| (f.managed_path.as_str(), f.role));
+        self.collisions(profile_id, id, files).await
+    }
+
+    /// Несколько модов из одной папки: в библиотеку и в профиль попадают все или ни одного.
+    pub async fn install_mods(
+        &self,
+        id: Uuid,
+        request: InstallModsRequest,
+        report: impl FnMut(Progress) + Send + 'static,
+    ) -> Result<ImportedModsView> {
+        let (pending, preview) = self.inspected(id)?;
+        let mods = request.mods.into_iter().map(|m| ImportedMod {
+            name: m.name.trim().into(),
+            files: m.files,
+        });
+        let import = ModsRequest {
+            archive: pending.path.clone(),
+            archive_hash: preview.archive_hash,
+            version_label: request.version.trim().into(),
+            mods: mods.collect(),
+        };
+        let progress = cancellable(&pending.cancel, report);
+        let limits = Limits::default();
+        let outcomes = import_mods(&self.workspace, &self.db, import, limits, progress).await?;
+        lock(&self.archives).remove(&id);
+        let mods: Vec<_> = outcomes.into_iter().map(imported).collect();
+        let profile_error = match request.profile_id {
+            Some(profile_id) => {
+                let add = |p: &mut Profile| {
+                    let mut each = mods.iter();
+                    each.try_for_each(|m| add_to_profile(p, m.mod_id, m.version_id))
+                };
+                self.edit(profile_id, add).await.err()
+            }
+            None => None,
+        };
+        Ok(ImportedModsView {
+            mods,
+            profile_error,
         })
     }
 
@@ -962,6 +1028,34 @@ impl Core {
         if let Some(pending) = lock(&self.archives).remove(&id) {
             pending.cancel.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+fn add_to_profile(p: &mut Profile, mod_id: Uuid, version_id: Uuid) -> Result<()> {
+    if let Some(item) = p.mods.iter().find(|m| m.mod_id == mod_id) {
+        if item.version_id == version_id {
+            return Ok(());
+        }
+        return Err(Error::new(
+            "VERSION_PLAN_REQUIRED",
+            "В профиле уже есть другая версия этого мода",
+            mod_id,
+            "Смените версию на странице мода: Runekeeper покажет разницу и сохранит снимок",
+        ));
+    }
+    let enabled = p.mode != ProfileMode::Vanilla;
+    p.add_mod(mod_id, version_id, enabled)
+}
+
+fn imported(outcome: Outcome) -> ImportedView {
+    let (version, already_installed) = match outcome {
+        Outcome::Installed(version) => (version, false),
+        Outcome::AlreadyInstalled(version) => (version, true),
+    };
+    ImportedView {
+        mod_id: version.mod_id,
+        version_id: version.id,
+        already_installed,
     }
 }
 

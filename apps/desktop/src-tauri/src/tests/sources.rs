@@ -17,6 +17,22 @@ pub const LOOSE: &[(&str, &str)] = &[
     ("files/msg/engus/item.msgbnd.dcx", "loose"),
     ("files/setup.exe", "MZ"),
 ];
+/// Общая папка: несколько DLL со своими файлами, журналы, копия и второй загрузчик.
+pub const CROWD: &[(&str, &str)] = &[
+    ("adaptive_bosses.toml", "level = 1"),
+    ("er_adaptive_bosses.dll", "bosses"),
+    ("er_adaptive_bosses.log", "log"),
+    ("er_grace_sandbox.dll", "grace"),
+    ("er_grace_sandbox.dll.bak-20261220", "old"),
+    ("er_grace_sandbox.toml", "on = true"),
+    ("grace_maps/surface.rgba", "map"),
+    ("MapForGoblins.ini", "[map]"),
+    ("AdjustTheFov.dll", "fov"),
+    ("AdjustTheFov/config.ini", "[fov]"),
+    ("logs/modengine_2026-12-15.log", "log"),
+    ("lua.dll", "lua"),
+    ("modengine2.dll", "loader"),
+];
 /// Большой мод без профиля автора: состав описывает рецепт.
 pub const ASHEN: &[(&str, &str)] = &[
     ("ashen/pack/regulation.bin", "ashen"),
@@ -118,6 +134,79 @@ async fn ordinary_mod_comes_from_7z_and_from_folder() {
         assert_eq!(code(core.inspect_archive(ordinary, silent).await), expected);
         assert_eq!(code(core.inspect_overhaul(large, silent).await), expected);
     }
+}
+
+#[tokio::test]
+async fn crowded_folder_becomes_several_mods_in_one_step() {
+    let fixture = installed();
+    let core = open(&fixture).await.unwrap();
+    let main = profile(&core, "Основной").await.unwrap();
+    let folder = fixture.root.join("crowd");
+    for (path, text) in CROWD {
+        common::write(folder.join(path), text);
+    }
+    let id = core.add_archive(folder.clone());
+    let view = core.inspect_archive(id, silent).await.unwrap();
+    assert_eq!(view.optional.len(), 5);
+    let split = view.split.unwrap();
+    let names: Vec<_> = split.mods.iter().map(|m| (&*m.name, m.loader)).collect();
+    assert_eq!(
+        names,
+        [
+            ("AdjustTheFov", false),
+            ("er_adaptive_bosses", false),
+            ("er_grace_sandbox", false),
+            ("lua", true),
+            ("modengine2", true)
+        ]
+    );
+    assert_eq!(split.loose[0].path, "MapForGoblins.ini");
+
+    // Одним модом: в плане нет журналов, роли названы.
+    let whole = LayoutChoice {
+        native_root: Some(String::new()),
+        service_files: Some(Default::default()),
+        ..Default::default()
+    };
+    let plan = core.preview_install(id, &whole, None, None).await.unwrap();
+    assert_eq!(plan.total, CROWD.len() - 5);
+    assert_eq!((plan.counts["native"], plan.counts["unknown"]), (3, 1));
+
+    let chosen = || -> Vec<SplitMod> {
+        let own = split.mods.iter().filter(|m| !m.loader);
+        own.map(|m| SplitMod {
+            name: m.name.clone(),
+            files: m.files.iter().map(|f| f.path.clone()).collect(),
+        })
+        .collect()
+    };
+    let found = core.preview_mods(id, &chosen(), Some(main)).await.unwrap();
+    assert!(found.is_empty());
+    let request = |profile_id| InstallModsRequest {
+        mods: chosen(),
+        version: "1".into(),
+        profile_id,
+    };
+    let done = core.install_mods(id, request(Some(main)), silent).await;
+    let done = done.unwrap();
+    assert!(done.profile_error.is_none());
+    assert_eq!(done.mods.len(), 3);
+    let profiles = core.profiles().await.unwrap().profiles;
+    let added: Vec<_> = profiles[0].mods.iter().map(|m| m.mod_id).collect();
+    assert_eq!(
+        added,
+        done.mods.iter().map(|m| m.mod_id).collect::<Vec<_>>()
+    );
+
+    // Профиля больше нет: моды остались в библиотеке, причина названа.
+    let id = core.add_archive(folder);
+    core.inspect_archive(id, silent).await.unwrap();
+    let found = core.preview_mods(id, &chosen(), Some(main)).await.unwrap();
+    assert!(found.iter().all(|i| i.code == "DUPLICATE_NATIVE"));
+    let done = core.install_mods(id, request(Some(Uuid::new_v4())), silent);
+    let done = done.await.unwrap();
+    assert_eq!(done.profile_error.unwrap().code, "NOT_FOUND");
+    assert!(done.mods.iter().all(|m| m.already_installed));
 }
 
 #[tokio::test]

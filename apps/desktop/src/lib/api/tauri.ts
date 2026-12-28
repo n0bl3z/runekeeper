@@ -14,6 +14,7 @@ import {
   type Dependency,
   type Feature,
   type Id,
+  type ImportedMods,
   type Installation,
   type Issue,
   type Leftover,
@@ -209,6 +210,12 @@ export const createTauriBackend = (): Backend => ({
     call('preview_install', { id, layout, modId, profileId }),
   installMod: (id, request, onprogress) =>
     withProgress(id, onprogress, () => call('install_mod', { id, request })),
+  previewMods: (id, mods, profileId) => call('preview_mods', { id, mods, profileId }),
+  installMods: (id, request, onprogress) =>
+    withProgress(id, onprogress, async () => {
+      const done = await call<ImportedMods>('install_mods', { id, request });
+      return { ...done, profileError: done.profileError && toError(done.profileError) };
+    }),
   cancelTask: (id) => call('cancel_task', { id }),
   discardArchive: (id) => call('discard_archive', { id }),
   analyzeProfile: async (profileId, onprogress) => {

@@ -259,15 +259,34 @@ export interface Check {
   issues: Issue[];
 }
 
+/** Что это за файл. Вторая строка — по умолчанию не ставятся. */
+export type FileKind =
+  | 'package'
+  | 'native'
+  | 'proxy'
+  | 'config'
+  | 'readme'
+  | 'program'
+  | 'idle_dll'
+  | 'unknown'
+  | OptionalKind;
+export type OptionalKind = 'log' | 'backup' | 'dump' | 'system' | 'loader';
+
+export interface FileHint {
+  path: string;
+  role: FileKind;
+}
+
 export interface PlanItem {
   source: string;
-  role: 'package' | 'native' | 'proxy' | 'config' | 'readme' | 'unknown';
+  role: FileKind;
   target: string | null;
 }
 
 export interface InstallPlan {
-  /** Не больше 500 строк, всего их total. */
+  /** Не больше 500 строк каждого вида, всего их counts. */
   items: PlanItem[];
+  counts: Partial<Record<FileKind, number>>;
   total: number;
   warnings: Issue[];
   collisions: Issue[];
@@ -277,6 +296,15 @@ export interface InstallPlan {
 export interface LayoutChoice {
   package_root: string | null;
   native_root: string | null;
+  /** Какие файлы из Archive.optional взять. */
+  service_files?: string[];
+}
+
+/** Папка с несколькими модами: предложение, которое человек правит. */
+export interface Split {
+  mods: { name: string; loader: boolean; files: FileHint[] }[];
+  /** Файлы без понятного хозяина. */
+  loose: FileHint[];
 }
 
 export interface Archive {
@@ -289,6 +317,9 @@ export interface Archive {
   /** null — папки выбирает пользователь. */
   recommended: LayoutChoice | null;
   installed: { modId: Id; version: string }[];
+  /** Журналы, копии, дампы и другие загрузчики: по умолчанию не ставятся. */
+  optional: FileHint[];
+  split: Split | null;
 }
 
 export interface TaskProgress {
@@ -311,6 +342,23 @@ export interface Imported {
   modId: Id;
   versionId: Id;
   alreadyInstalled: boolean;
+}
+
+export interface SplitMod {
+  name: string;
+  files: string[];
+}
+
+export interface InstallModsRequest {
+  mods: SplitMod[];
+  version: string;
+  profileId: Id | null;
+}
+
+export interface ImportedMods {
+  mods: Imported[];
+  /** Моды в библиотеке, но профиль не изменился. */
+  profileError: BackendError | null;
 }
 
 export interface ModFiles {
@@ -877,6 +925,14 @@ export interface Backend {
     request: InstallRequest,
     onprogress: (p: TaskProgress) => void,
   ): Promise<Imported>;
+  /** Пересечения будущих модов с профилем. Отказ — какой-то мод нельзя собрать. */
+  previewMods(id: Id, mods: SplitMod[], profileId: Id | null): Promise<Issue[]>;
+  /** Все моды или ни одного, и в библиотеку, и в профиль. */
+  installMods(
+    id: Id,
+    request: InstallModsRequest,
+    onprogress: (p: TaskProgress) => void,
+  ): Promise<ImportedMods>;
   /** Прерывает проверку или установку: её вызов завершится ошибкой CANCELLED. */
   cancelTask(id: Id): Promise<void>;
   discardArchive(id: Id): Promise<void>;

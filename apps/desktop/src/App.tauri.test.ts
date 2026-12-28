@@ -236,6 +236,7 @@ test('импорт: ход проверки, пересечения, отказ 
   commands.inspect_archive = () => new Promise((done) => (inspected = done));
   commands.preview_install = () => ({
     items: [{ source: 'regulation.bin', role: 'package', target: 'package/regulation.bin' }],
+    counts: { package: 700 },
     total: 700,
     sizeBytes: 10,
     warnings: [],
@@ -262,9 +263,12 @@ test('импорт: ход проверки, пересечения, отказ 
     nativeRoots: [''],
     recommended: { package_root: '', native_root: null },
     installed: [],
+    optional: [{ path: 'old.log', role: 'log' }],
+    split: null,
   });
   await see(t.install.more(699));
   expect(text()).toContain(t.import.collisionsHint);
+  expect(text()).toContain(t.import.optional(1));
 
   button(t.import.confirm).click();
   await see('У мода уже есть версия. Укажите другую');
@@ -274,7 +278,11 @@ test('импорт: ход проверки, пересечения, отказ 
   await see(t.import.added('Второй мод', 'Основной'));
   expect(calls.find(([cmd]) => cmd === 'install_mod')?.[1]).toMatchObject({
     id: 'a1',
-    request: { layout: { package_root: '', native_root: null }, modId: null, name: 'Второй мод' },
+    request: {
+      layout: { package_root: '', native_root: null, service_files: [] },
+      modId: null,
+      name: 'Второй мод',
+    },
   });
   expect(calls).toContainEqual([
     'set_profile_mod',
@@ -282,6 +290,70 @@ test('импорт: ход проверки, пересечения, отказ 
   ]);
   await vi.waitFor(() => expect(calls.some(([cmd]) => cmd === 'discard_archive')).toBe(true));
   expect(location.hash).toBe('#/profiles/p1');
+});
+
+test('папка с несколькими модами: перенос, загрузчик выключен, журнал возвращён, один вызов', async () => {
+  const hint = (path: string, role: string) => ({ path, role });
+  commands.pick_archive = () => 'a1';
+  commands.inspect_archive = () => ({
+    id: 'a1',
+    suggestedName: 'mods',
+    sizeBytes: 10,
+    format: 'folder',
+    packageRoots: [''],
+    nativeRoots: [''],
+    recommended: { package_root: null, native_root: '' },
+    installed: [],
+    optional: [hint('one.log', 'log'), hint('lua.dll', 'loader')],
+    split: {
+      mods: [
+        { name: 'one', loader: false, files: [hint('one.dll', 'native'), hint('one.log', 'log')] },
+        { name: 'two', loader: false, files: [hint('two.dll', 'native')] },
+        { name: 'lua', loader: true, files: [hint('lua.dll', 'loader')] },
+      ],
+      loose: [hint('map.ini', 'config')],
+    },
+  });
+  commands.preview_mods = () => [conflict];
+  commands.install_mods = () => ({
+    mods: [
+      { modId: 'm2', versionId: 'v2', alreadyInstalled: false },
+      { modId: 'm3', versionId: 'v3', alreadyInstalled: false },
+    ],
+    profileError: { code: 'PROFILE_IN_SESSION', message: 'Профиль занят', fix: 'Подождите' },
+  });
+  location.hash = '#/browse';
+  open();
+  await see(t.browse.localTitle);
+  button(t.browse.pickFolder).click();
+  await see(t.import.split.loose(1));
+  expect(text()).toContain(t.import.loader);
+
+  const place = document.querySelector<HTMLSelectElement>('dialog .loose select')!;
+  place.value = [...place.options].find((o) => o.text === 'two')!.value;
+  place.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => expect(text()).not.toContain(t.import.split.loose(1)));
+
+  const optional = [...document.querySelectorAll('dialog details')].at(-1) as HTMLDetailsElement;
+  optional.open = true;
+  optional.dispatchEvent(new Event('toggle'));
+  await vi.waitFor(() => expect(box(t.import.take('one.log'))).not.toBeNull());
+  box(t.import.take('one.log'))!.click();
+  await see('one.dll, one.log');
+
+  button(t.import.split.confirm(2)).click();
+  await see('но профиль не изменился. Профиль занят. Подождите');
+  expect(calls.find(([cmd]) => cmd === 'install_mods')?.[1]).toMatchObject({
+    id: 'a1',
+    request: {
+      mods: [
+        { name: 'one', files: ['one.dll', 'one.log'] },
+        { name: 'two', files: ['map.ini', 'two.dll'] },
+      ],
+      profileId: 'p1',
+    },
+  });
+  expect(calls.some(([cmd]) => cmd === 'set_profile_mod')).toBe(false);
 });
 
 test('отмена системного диалога ничего не открывает', async () => {
@@ -904,6 +976,8 @@ test('RAR не принят: окно предлагает папку, и она
       nativeRoots: [''],
       recommended: null,
       installed: [],
+      optional: [],
+      split: null,
     };
   };
   location.hash = '#/browse';

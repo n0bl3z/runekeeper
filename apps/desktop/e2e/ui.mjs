@@ -2,6 +2,7 @@
  * Проверка собранного интерфейса в настоящем браузере и снимки всех экранов.
  *   npm run build && npm run test:ui            — проверки
  *   npm run test:ui -- --shots                  — ещё и docs/ui-screenshots/
+ *   npm run test:ui -- --matrix                 — все экраны в размерах окна × масштабах системы
  * Браузер: CHROMIUM или /usr/bin/chromium. CSP берётся из tauri.conf.json.
  */
 import assert from 'node:assert/strict';
@@ -11,6 +12,7 @@ import { preview } from 'vite';
 
 const root = new URL('../', import.meta.url);
 const shots = process.argv.includes('--shots');
+const matrix = process.argv.includes('--matrix');
 const out = new URL('../../docs/ui-screenshots/', root).pathname;
 const csp = JSON.parse(readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8')).app
   .security.csp;
@@ -18,6 +20,15 @@ const csp = JSON.parse(readFileSync(new URL('src-tauri/tauri.conf.json', root), 
 const sizes = [
   { width: 1280, height: 800 },
   { width: 1586, height: 992 },
+];
+/** Высокое окно, как у половины экрана в тайловом менеджере. */
+const tall = { width: 1221, height: 1355 };
+const windows = [
+  { width: 1100, height: 700 },
+  sizes[0],
+  tall,
+  { width: 1600, height: 1000 },
+  { width: 2560, height: 1440 },
 ];
 const click =
   (name, role = 'button') =>
@@ -41,6 +52,22 @@ const wizard = (steps) => async (page) => {
     await next(page);
     await page.getByLabel('Значение combat.damage_scale').selectOption({ index: 2 });
     await page.getByRole('button', { name: 'Вернуть значение автора' }).waitFor();
+  }
+};
+
+/** Окно импорта папки, где лежит несколько модов. */
+const crowd = async (page) => {
+  await click('Локальные', 'tab')(page);
+  await click('Выбрать папку')(page);
+  await page.getByText('Непонятно, чьи: 1 файл').waitFor();
+};
+/** Мастер первого запуска до шага: 0 — игра, 1 — среда, 2 — профиль. */
+const welcome = (step) => async (page) => {
+  await click('Найти игру')(page);
+  await page.locator('.choice').first().click();
+  for (let i = 0; i < step; i++) {
+    await click('Далее')(page);
+    if (i === 0) await page.locator('.choice').first().click();
   }
 };
 
@@ -175,8 +202,28 @@ const screens = [
     async (page) => {
       await click('Локальные', 'tab')(page);
       await click('Выбрать папку')(page);
-      await page.getByLabel('Папка с файлами игры').selectOption('Обычный');
+      await click(/^Одним модом/, 'radio')(page);
+      await page.getByText('Не нужно для работы').click();
       await page.getByText('Пересечения с профилем').waitFor();
+    },
+  ],
+  ['dialog-import-split', '#/browse', crowd],
+  [
+    'dialog-import-split-files',
+    '#/browse',
+    async (page) => {
+      await crowd(page);
+      await page.getByLabel('Файлы мода «grace_travel»').click();
+      await page.getByLabel('Объединить «grace_travel» с другим модом').scrollIntoViewIfNeeded();
+    },
+  ],
+  [
+    'dialog-import-split-loose',
+    '#/browse',
+    async (page) => {
+      await crowd(page);
+      await page.getByText('Не нужно для работы: 7 файлов').click();
+      await page.getByText('Не нужно для работы: 7 файлов').scrollIntoViewIfNeeded();
     },
   ],
   ['overhaul-source', '#/mods', wizard(0)],
@@ -299,6 +346,8 @@ const screens = [
   ['dialog-safe-finish', '?demo=safe-mode#/doctor/check-step', click('Отменить проверку…')],
   ['search', '#/home', (page) => page.keyboard.press('Control+k')],
   ['welcome', '?demo=first-run', click('Найти игру')],
+  ['welcome-runtime', '?demo=first-run', welcome(1)],
+  ['welcome-profile', '?demo=first-run', welcome(2)],
   ['empty-home', '?demo=empty#/home'],
   ['empty-mods', '?demo=empty#/mods'],
   ['empty-saves', '?demo=empty#/saves'],
@@ -306,12 +355,14 @@ const screens = [
   ['error', '?demo=error#/home'],
 ];
 
+// Другой порт нужен, когда рядом проверяется вторая копия репозитория.
+const port = Number(process.env.UI_PORT ?? 4317);
 const server = await preview({
   root: root.pathname,
   logLevel: 'error',
-  preview: { port: 4317, strictPort: true, headers: { 'Content-Security-Policy': csp } },
+  preview: { port, strictPort: true, headers: { 'Content-Security-Policy': csp } },
 });
-const base = 'http://localhost:4317/';
+const base = `http://localhost:${port}/`;
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM ?? '/usr/bin/chromium',
 });
@@ -354,6 +405,17 @@ const layout = () => {
     if (el.matches('button, .badge') && el.scrollWidth > el.clientWidth + 2)
       bad.push(`${name} обрезан`);
   }
+  for (const cell of scope.querySelectorAll('td')) {
+    const { right, width } = cell.getBoundingClientRect();
+    if (cell.textContent.trim() && width < 40)
+      bad.push(`колонка с «${cell.textContent.trim().slice(0, 40)}» схлопнулась`);
+    for (const el of cell.querySelectorAll('a, button, .badge')) {
+      const box = el.getBoundingClientRect();
+      const name = `«${el.textContent.trim().slice(0, 40)}»`;
+      if (box.width && box.right > right + 1) bad.push(`${name} вылезает из ячейки`);
+      if (el.matches('.name a') && box.width < 60) bad.push(`${name}: названию не хватает места`);
+    }
+  }
   for (const el of document.querySelectorAll('main button, main a, main select')) {
     const box = el.getBoundingClientRect();
     if (box.width && box.height < 24 && !el.closest('.hit'))
@@ -361,6 +423,83 @@ const layout = () => {
   }
   return bad;
 };
+
+/** Мастер заполняет окно, шаги и кнопки видны, прокручивается только содержимое шага. */
+const wizardFills = () => {
+  const bad = [];
+  const main = document.querySelector('main');
+  const card = document.querySelector('.welcome').getBoundingClientRect();
+  if (main.scrollHeight > main.clientHeight + 1) bad.push('страница мастера прокручивается');
+  if (main.getBoundingClientRect().bottom - card.bottom > 40) bad.push('под карточкой пусто');
+  if (innerWidth - card.right > 40) bad.push('справа от карточки пусто');
+  for (const el of document.querySelectorAll('.welcome li, .foot button, .welcome h2')) {
+    const { top, bottom } = el.getBoundingClientRect();
+    if (top < card.top || bottom > card.bottom + 1) bad.push(`не видно «${el.textContent.trim()}»`);
+  }
+  const foot = document.querySelector('.foot').getBoundingClientRect();
+  if (card.bottom - foot.bottom > 40) bad.push('кнопки не внизу');
+  return bad;
+};
+
+async function wizardSteps(size) {
+  const label = `мастер ${size.width}×${size.height}`;
+  for (let step = 0; step < 3; step++) {
+    const page = await open(size, '?demo=first-run');
+    await welcome(step)(page);
+    await page.waitForTimeout(400);
+    // Список сред у человека бывает длиннее окна.
+    if (step < 2)
+      await page.evaluate(() => {
+        const last = [...document.querySelectorAll('.choice')].at(-1);
+        for (let i = 0; i < 14; i++) last.after(last.cloneNode(true));
+      });
+    for (const bad of [...(await page.evaluate(wizardFills)), ...(await page.evaluate(layout))])
+      problems.push(`${label}, шаг ${step + 1}: ${bad}`);
+    if (step < 2) {
+      const reached = await page.evaluate(() => {
+        const list = document.querySelector('.content');
+        list.scrollTop = list.scrollHeight;
+        const last = [...list.querySelectorAll('.choice')].at(-1).getBoundingClientRect();
+        return list.scrollTop > 0 && last.top < list.getBoundingClientRect().bottom;
+      });
+      if (!reached) problems.push(`${label}, шаг ${step + 1}: до конца списка не долистать`);
+    }
+    await page.context().close();
+  }
+}
+
+/**
+ * Масштаб системы уменьшает окно в точках CSS, но не меньше, чем разрешает само окно.
+ * Экран открывается один раз и меняет размер: так проверяется и растягивание живого окна.
+ */
+async function everyWindow() {
+  const [minWidth, minHeight] = [1100, 700];
+  const all = windows.flatMap((w) =>
+    [1, 1.25, 1.5].map((scale) => ({
+      width: Math.max(minWidth, Math.round(w.width / scale)),
+      height: Math.max(minHeight, Math.round(w.height / scale)),
+    })),
+  );
+  const unique = [...new Map(all.map((s) => [`${s.width}×${s.height}`, s])).entries()];
+  const queue = [...screens];
+  const next = async () => {
+    for (let screen = queue.shift(); screen; screen = queue.shift()) {
+      const [name, url, act] = screen;
+      const page = await open(sizes[0], url);
+      if (act) await act(page);
+      for (const [label, size] of unique) {
+        await page.setViewportSize(size);
+        await page.waitForTimeout(80);
+        const bad = await page.evaluate(layout);
+        if (name.startsWith('welcome')) bad.push(...(await page.evaluate(wizardFills)));
+        problems.push(...bad.map((b) => `${label} ${name}: ${b}`));
+      }
+      await page.context().close();
+    }
+  };
+  await Promise.all([next(), next(), next(), next()]);
+  for (const [, size] of unique) await wizardSteps(size);
+}
 
 async function shoot(size) {
   const dir = `${out}${size.width}x${size.height}/`;
@@ -371,8 +510,11 @@ async function shoot(size) {
       await act(page);
       await page.waitForTimeout(400);
     }
-    for (const bad of await page.evaluate(layout)) problems.push(`${size.width} ${name}: ${bad}`);
-    if (shots) await page.screenshot({ path: `${dir}${name}.jpg`, quality: 88 });
+    for (const bad of await page.evaluate(layout))
+      problems.push(`${size.width}×${size.height} ${name}: ${bad}`);
+    // В высоком окне снимаем то, ради чего оно проверяется.
+    if (shots && (size !== tall || /^(welcome|dialog-import)/.test(name)))
+      await page.screenshot({ path: `${dir}${name}.jpg`, quality: 88 });
     await page.context().close();
   }
 }
@@ -448,7 +590,8 @@ async function keyboard() {
 }
 
 try {
-  await Promise.all([...sizes.map(shoot), keyboard()]);
+  if (matrix) await everyWindow();
+  else await Promise.all([...[...sizes, tall].map((s) => shoot(s)), wizardSteps(tall), keyboard()]);
 } finally {
   await browser.close();
   await server.close();
@@ -458,5 +601,5 @@ if (problems.length) {
   process.exit(1);
 }
 console.log(
-  `UI: ${screens.length} состояний × ${sizes.length} размера, клавиатура — без замечаний`,
+  `UI: ${screens.length} состояний × ${matrix ? 'все окна и масштабы' : '3 размера, клавиатура'} — без замечаний`,
 );

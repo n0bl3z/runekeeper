@@ -47,7 +47,7 @@
 | `apps/desktop/src/App.tauri.test.ts` | интерфейс поверх подменённых команд Tauri |
 | `apps/desktop/src/lib/i18n/ru.ts` | все строки интерфейса |
 | `apps/desktop/src/styles/tokens.css` | цвета, кегли, отступы |
-| `apps/desktop/e2e/ui.mjs` | проверка собранного UI в Chromium и снимки |
+| `apps/desktop/e2e/ui.mjs` | проверка собранного UI в Chromium и снимки; `--matrix` — все экраны во всех размерах и масштабах, `UI_PORT` — если порт занят |
 | `apps/desktop/e2e/gate.py` | gate MVP, сбои, большие моды (`overhaul`), версии (`versions`), импорт (`import`) и безопасный режим (`safemode`): release-сборка под Xvfb в песочнице |
 | `docs/DESIGN.md`, `docs/ui-screenshots/` | правила дизайна и снимки экранов |
 | `.github/workflows/ci.yml` | UI и Rust на Linux и Windows; ещё не запускался |
@@ -91,7 +91,7 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 
 - Ядро открывает первая команда (`App::core`), после ошибки следующая команда пробует снова.
 - `get_app_info` запускает поиск игры в фоне, по окончании приходит событие `installation/changed`.
-- Долгие команды (`inspect_archive`, `install_mod`) возвращают результат, а ход шлют событием `task/progress` с `id` архива. `cancel_task(id)` завершает их ошибкой `CANCELLED`.
+- Долгие команды (`inspect_archive`, `install_mod`, `install_mods`) возвращают результат, а ход шлют событием `task/progress` с `id` архива. `cancel_task(id)` завершает их ошибкой `CANCELLED`.
 - Путь к файлу или папке окно не передаёт: диалог открывает Rust, окно получает номер архива.
 - `get_app_info` до ответа вызывает `recover_sessions`; завершённые им сессии приходят в `finished`.
 - **События сессии:** `session/state` с `SessionView` на каждое записанное состояние, `recovery/required` — если нужно действие. Интерфейс хранит незавершённые сессии в `app.sessions`, `app.lockReason(profileId)` объясняет, почему профиль закрыт, компонент `Locked` выключает поля внутри себя.
@@ -317,6 +317,7 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 | `get_overhaul(profileId)` | Дополнительно `drift` — файлы настроек, изменённые вне Runekeeper. |
 | `pick_recipe` → `save_recipe(id)` | Диалог и предпросмотр чужого рецепта, затем запись по одноразовому номеру. Отказы: `RECIPE_REJECTED`, `RECIPE_UNREADABLE`. |
 
+- **Папка с несколькими модами.** `inspect_archive` возвращает `optional` (файлы, которые не ставятся без отметки) и `split` (моды с файлами и `loose` — файлы без хозяина; `null` — делить нечего). `preview_mods(id, mods, profileId)` проверяет, что каждый мод собирается, и возвращает пересечения. `install_mods(id, { mods, version, profileId })` ставит все или ни одного → `{ mods, profileError }`. Отказы: `LAYOUT_TWO_PACKAGES`, `LAYOUT_FILES_LEFT`, `LAYOUT_FILE_TWICE`, `MOD_FILES_DAMAGED`. Правила — `er-providers/src/split.rs`, установка — `import_mods` в `import.rs`, правки человека — `SplitDraft` в `src/lib/split.svelte.ts`, окно — `SplitEditor.svelte` и `OptionalFiles.svelte`. Тесты — `er-providers/tests/split.rs`.
 - **Папка обычного мода** — ещё один вариант `Archive` (`er-providers/src/archive/folder_fmt.rs`): те же `validate_entries` и `extract_one`. Хеш папки совпадает с хешем мастера O02. `ModVersion.manifest.format` хранит вид источника, по нему «Восстановить» открывает нужный диалог.
 - **Правка сборки** — `er_providers::managed::reconfigure` (`managed/configure.rs`). Конфиги собираются из библиотеки в новый слот `runtime-<хеш>`, профиль и снимок пишет `Storage::commit_version_change`. Прежний слот остаётся снимку. Изменённый вручную слот переносится в `changed-config-*`, а на его место публикуются исходные файлы снимка. `config_dir` и `config_drift` открыты для приложения.
 - **Рецепт:** `src-tauri/src/recipes.rs`, окно `RecipeDialog.svelte`. Из мастера рецепт с тем же хешем сразу становится выбором, без повторной распаковки. `verification` из файла сбрасывается в `untested`.
