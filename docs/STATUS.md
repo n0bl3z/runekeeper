@@ -49,10 +49,10 @@ Linux x64, 2026-12-28, срез C03: `cargo fmt --all --check`, `cargo clippy --
 | Платформа | Состояние |
 |---|---|
 | Linux x64 (CachyOS, niri/Wayland, WebKitGTK 2.54.6) | lint, check, тесты, clippy, сборка проверены; окно открывалось в release и `tauri dev` |
-| Windows | не проверено. `er-platform` прошёл `cargo clippy --target x86_64-pc-windows-msvc`; запуск, операции с сейвами и установка ME3 там закрыты с пояснением |
+| Windows | в CI (windows-2025) проходят clippy, тесты и сборка приложения; окно и работа на настоящей машине не проверены. Список процессов не читается, поэтому смена версий и всё, что требует закрытой игры, отвечает `GAME_STATE_UNKNOWN`; запуск, операции с сейвами и установка ME3 там закрыты с пояснением |
 | SteamOS / Steam Deck | не проверено |
 
-**CI ни разу не запускался:** репозитория на GitHub нет. `.github/workflows/ci.yml` проверен только `actionlint`.
+**CI:** GitHub Actions, Linux и Windows, на каждый push.
 
 ## Не проверено
 

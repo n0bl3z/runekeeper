@@ -95,8 +95,43 @@ fn write_fixture() {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn open(fixture: &Fixture) -> Result<Core> {
     Core::open(locations(fixture), fixture.sources()).await
+}
+
+/// Вне Linux приложение не видит процессы и закрывает всё, что требует закрытой игры.
+/// Пустой список открывает тестам эти операции: файлы, версии, откат.
+#[cfg(not(target_os = "linux"))]
+async fn open(fixture: &Fixture) -> Result<Core> {
+    let mut core = Core::open(locations(fixture), fixture.sources()).await?;
+    core.launcher = er_launch::Launcher::new(core.workspace.clone(), core.db.clone())
+        .with_process_source(std::sync::Arc::new(NoProcesses));
+    Ok(core)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct NoProcesses;
+
+#[cfg(not(target_os = "linux"))]
+impl er_launch::ProcessSource for NoProcesses {
+    fn pids(&self) -> std::io::Result<Vec<u32>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Настоящее поведение Windows: без списка процессов игра не считается закрытой.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_cannot_confirm_the_game_is_closed() {
+    let fixture = installed();
+    let core = Core::open(locations(&fixture), fixture.sources())
+        .await
+        .unwrap();
+    let id = profile(&core, "П").await.unwrap();
+    let checks = core.analyze_profile(id, quiet).await.unwrap();
+    assert_eq!(codes(&checks, "game"), ["GAME_STATE_UNKNOWN"]);
 }
 
 /// Steam с игрой, Proton и prefix.
@@ -406,7 +441,14 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
             cmd: cmd.into(),
             callback: CallbackFn(0),
             error: CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
+            // Адрес окна в Windows другой, чужой адрес Tauri отклоняет до команды.
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
             body: InvokeBody::Json(args),
             headers: Default::default(),
             invoke_key: INVOKE_KEY.into(),
