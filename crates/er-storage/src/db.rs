@@ -497,6 +497,39 @@ impl Storage {
     }
 }
 
+/// Миграция младше 0009 может пересоздать `launch_sessions` и каскадом стереть журнал proxy.
+/// Такое бывает только с базой промежуточной сборки, где 0009 применили раньше.
+async fn keep_proxy_journal(pool: &SqlitePool) -> Result<()> {
+    let exists = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'proxy_journal')";
+    let exists: bool = sqlx::query_scalar(exists)
+        .fetch_one(pool)
+        .await
+        .map_err(db_error)?;
+    if !exists {
+        return Ok(());
+    }
+    let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+        .fetch_all(pool)
+        .await
+        .map_err(db_error)?;
+    let late = MIGRATOR
+        .iter()
+        .any(|m| m.version < 9 && !applied.contains(&m.version));
+    let pending: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM proxy_journal)")
+        .fetch_one(pool)
+        .await
+        .map_err(db_error)?;
+    if late && pending {
+        return Err(Error::new(
+            "DB_PROXY_PENDING",
+            "В папке игры остались временные файлы прошлой сессии",
+            "обновление базы стёрло бы журнал их восстановления",
+            "Откройте прежнюю версию приложения, завершите восстановление и повторите. База не изменена",
+        ));
+    }
+    Ok(())
+}
+
 async fn prepare(pool: &SqlitePool, path: &Path) -> Result<()> {
     let check: String = sqlx::query_scalar("PRAGMA quick_check(1)")
         .fetch_one(pool)
@@ -505,8 +538,9 @@ async fn prepare(pool: &SqlitePool, path: &Path) -> Result<()> {
     if check != "ok" {
         return Err(corrupt(check));
     }
+    keep_proxy_journal(pool).await?;
     backup::before_migration(pool, path).await?;
-    MIGRATOR.run(pool).await.map_err(|error| match error {
+    let migrated = MIGRATOR.run(pool).await.map_err(|error| match error {
         MigrateError::Execute(e) | MigrateError::ExecuteMigration(e, _) => db_error(e),
         MigrateError::VersionMissing(version)
             if MIGRATOR.iter().all(|known| known.version < version) =>
@@ -524,7 +558,18 @@ async fn prepare(pool: &SqlitePool, path: &Path) -> Result<()> {
             error,
             "Сохраните копию файла базы и установите версию приложения, которая её создала",
         ),
-    })
+    });
+    migrated?;
+    // Пересоздание `launch_sessions` убирает и её триггеры. Возвращаем тот же, что в 0009.
+    let (_, trigger) = include_str!("../migrations/0009_proxy.sql")
+        .split_once("CREATE TRIGGER")
+        .expect("триггер в 0009");
+    let trigger = sqlx::AssertSqlSafe(format!("CREATE TRIGGER IF NOT EXISTS{trigger}"));
+    sqlx::raw_sql(trigger)
+        .execute(pool)
+        .await
+        .map_err(db_error)?;
+    Ok(())
 }
 
 pub(crate) async fn write_profile(

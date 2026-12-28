@@ -281,8 +281,10 @@ fn user_wine_rules_are_never_replaced() {
         ("*=b", None),
         ("dxgi=", None),
         ("dxgi", None),
-        // R10: то же самое правило в полной записи Wine тоже отклоняется.
-        ("dxgi=native,builtin", None),
+        // R10: то же самое правило в полной записи Wine.
+        ("dxgi=native,builtin", Some("dxgi=native,builtin")),
+        ("dxgi=native", None),
+        ("dxgi=builtin,native", None),
     ] {
         assert_eq!(merge(old).as_deref(), new, "{old:?}");
     }

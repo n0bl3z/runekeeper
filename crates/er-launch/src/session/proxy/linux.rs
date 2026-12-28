@@ -16,7 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 
-use super::{Journal, Operation, Placement, ProxyPlan, invalid, read};
+use super::{FOLDER_MISSING, Journal, Operation, Placement, ProxyPlan, invalid, read};
 
 #[cfg(test)]
 mod crash;
@@ -61,6 +61,15 @@ fn changed(name: &str) -> Error {
         "Файл занят или изменён извне",
         name,
         "Файл оставлен на диске. Закройте игру, сохраните конфликтные данные отдельно и повторите восстановление",
+    )
+}
+
+fn folder_missing() -> Error {
+    Error::new(
+        FOLDER_MISSING,
+        "Папка игры с временными файлами не найдена",
+        "Game",
+        "Подключите диск с игрой и повторите восстановление. Если игра удалена, закройте сессию",
     )
 }
 
@@ -327,7 +336,6 @@ fn owned(dir: &File, name: &str, id: Uuid, inode: u64, hash: Sha256) -> Result<b
     let mut tag = [0; 16];
     let meta = input.metadata().map_err(io_error)?;
     if meta.ino() != inode
-        || meta.nlink() != 1
         || fgetxattr(&input, OWNER, &mut tag[..]) != Ok(16)
         || tag != *id.as_bytes()
         || Sha256::read(&input).map_err(io_error)? != hash
@@ -378,7 +386,14 @@ pub(in crate::session) async fn deploy(
         let inode = tmp.metadata().map_err(io_error)?.ino();
         j.inodes[index] = Some(inode);
         j.save(db, id, Operation::Publish(index)).await?;
-        publish(&dir, &tmp, &file.name)?;
+        if let Err(e) = publish(&dir, &tmp, &file.name) {
+            // Место заняли раньше нас: файл там чужой, восстановлению нечего с ним делать.
+            if e.code == "PROXY_CHANGED" {
+                j.inodes[index] = None;
+                j.save(db, id, Operation::Stage(index)).await?;
+            }
+            return Err(e);
+        }
         if !owned(&dir, &file.name, id, inode, file.sha256)? {
             return Err(changed(&file.name));
         }
@@ -420,6 +435,20 @@ pub(in crate::session) async fn verify(
     Ok(())
 }
 
+/// Для уборки не нужен `eldenring.exe`: игру могли удалить, а наши файлы остаться.
+fn restore_root(path: &Path) -> Result<(File, u64)> {
+    use rustix::io::Errno;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let dir = openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)
+        .map(File::from)
+        .map_err(|e| match e {
+            Errno::NOENT | Errno::NOTDIR => folder_missing(),
+            e => io_error(e),
+        })?;
+    let inode = dir.metadata().map_err(io_error)?.ino();
+    Ok((dir, inode))
+}
+
 pub(in crate::session) async fn restore(
     db: &Storage,
     id: Uuid,
@@ -428,57 +457,96 @@ pub(in crate::session) async fn restore(
     let Some(mut j) = read(db, id).await? else {
         return Ok(());
     };
-    let (dir, identity) = root(game)?;
-    if identity != j.identity || game.game_root != j.root || j.files.len() != j.inodes.len() {
-        return Err(changed("Game"));
+    if j.files.len() != j.inodes.len() {
+        return Err(invalid("journal"));
     }
-    while let Some(file) = j.files.last().cloned() {
-        if !valid_name(&file.name) {
-            return Err(invalid(&file.name));
-        }
-        if let Some(inode) = j.inodes.last().copied().flatten() {
-            let temp = format!(".runekeeper-{id}-{}", j.files.len());
-            if owned(&dir, &file.name, id, inode, file.sha256)? {
-                j.save(db, id, Operation::Quarantine).await?;
-                renameat_with(&dir, &file.name, &dir, &temp, RenameFlags::NOREPLACE)
-                    .map_err(io_error)?;
-                #[cfg(test)]
-                crash::checkpoint();
-                dir.sync_all().map_err(io_error)?;
+    let (dir, inode) = restore_root(&game.game_root)?;
+    // Путь меняется при переносе библиотеки, st_dev — при каждом подключении раздела (btrfs).
+    // Удаляем всё равно только файлы с меткой этой сессии, их inode и SHA-256.
+    let same = inode == j.identity.1;
+    let mut failed: Option<Error> = None;
+    for index in (0..j.files.len()).rev() {
+        match restore_file(db, id, &dir, &mut j, index, same).await {
+            Ok(()) => {
+                j.files.remove(index);
+                j.inodes.remove(index);
             }
-            // После падения между rename и unlink продолжаем с временного имени.
-            if owned(&dir, &temp, id, inode, file.sha256)? {
-                j.save(db, id, Operation::Remove).await?;
-                if owned(&dir, &temp, id, inode, file.sha256)? {
-                    unlinkat(&dir, &temp, AtFlags::empty()).map_err(io_error)?;
-                    #[cfg(test)]
-                    crash::checkpoint();
+            // Спорный файл не мешает убрать остальные. Конфликт важнее пропажи папки.
+            Err(e) => {
+                if failed.as_ref().is_none_or(|f| f.code == FOLDER_MISSING) {
+                    failed = Some(e);
                 }
             }
-            dir.sync_all().map_err(io_error)?;
-            if lookup(&dir, &file.name)?.is_some() || lookup(&dir, &temp)?.is_some() {
-                return Err(changed(&file.name));
-            }
-        } else if file.keep_existing {
-            if lookup(&dir, &file.name)?.is_some() {
-                checked(&dir, &file)?;
-            } else if let Some(bytes) = db.proxy_config(id, &file.name).await? {
-                // Изменённый конфиг убрали вручную, место свободно: возвращаем оригинал.
-                if Sha256::of(&bytes) != file.sha256 {
-                    return Err(changed(&file.name));
-                }
-                j.save(db, id, Operation::Return).await?;
-                let mut tmp = unnamed(&dir)?;
-                tmp.write_all(&bytes).map_err(io_error)?;
-                tmp.sync_all().map_err(io_error)?;
-                publish(&dir, &tmp, &file.name)?;
-                checked(&dir, &file)?;
-            }
         }
-        j.files.pop();
-        j.inodes.pop();
+    }
+    if let Some(e) = failed {
+        j.save(db, id, Operation::Remove).await?;
+        return Err(e);
     }
     #[cfg(test)]
     crash::checkpoint();
     db.finish_proxy(id).await
+}
+
+/// `same` — это та же папка Game. В другой пропажа файла ничего не доказывает.
+async fn restore_file(
+    db: &Storage,
+    id: Uuid,
+    dir: &File,
+    j: &mut Journal,
+    index: usize,
+    same: bool,
+) -> Result<()> {
+    let file = j.files[index].clone();
+    if !valid_name(&file.name) {
+        return Err(invalid(&file.name));
+    }
+    if let Some(inode) = j.inodes[index] {
+        // Имя не зависит от места в списке: он сокращается, пока спорные файлы ждут решения.
+        let temp = format!(".runekeeper-{id}-{inode}");
+        let mut found = false;
+        if owned(dir, &file.name, id, inode, file.sha256)? {
+            found = true;
+            j.save(db, id, Operation::Quarantine).await?;
+            renameat_with(dir, &file.name, dir, &temp, RenameFlags::NOREPLACE).map_err(io_error)?;
+            #[cfg(test)]
+            crash::checkpoint();
+            dir.sync_all().map_err(io_error)?;
+        }
+        // После падения между rename и unlink продолжаем с временного имени.
+        if owned(dir, &temp, id, inode, file.sha256)? {
+            found = true;
+            j.save(db, id, Operation::Remove).await?;
+            if owned(dir, &temp, id, inode, file.sha256)? {
+                unlinkat(dir, &temp, AtFlags::empty()).map_err(io_error)?;
+                #[cfg(test)]
+                crash::checkpoint();
+            }
+        }
+        dir.sync_all().map_err(io_error)?;
+        if lookup(dir, &file.name)?.is_some() || lookup(dir, &temp)?.is_some() {
+            return Err(changed(&file.name));
+        }
+        if !found && !same {
+            return Err(folder_missing());
+        }
+    } else if file.keep_existing {
+        if lookup(dir, &file.name)?.is_some() {
+            checked(dir, &file)?;
+        } else if !same {
+            return Err(folder_missing());
+        } else if let Some(bytes) = db.proxy_config(id, &file.name).await? {
+            // Изменённый конфиг убрали вручную, место свободно: возвращаем оригинал.
+            if Sha256::of(&bytes) != file.sha256 {
+                return Err(changed(&file.name));
+            }
+            j.save(db, id, Operation::Return).await?;
+            let mut tmp = unnamed(dir)?;
+            tmp.write_all(&bytes).map_err(io_error)?;
+            tmp.sync_all().map_err(io_error)?;
+            publish(dir, &tmp, &file.name)?;
+            checked(dir, &file)?;
+        }
+    }
+    Ok(())
 }

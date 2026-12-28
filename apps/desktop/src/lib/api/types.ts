@@ -657,6 +657,7 @@ export interface Session {
   /** Сессия не завершена, и за ней никто не следит. */
   needsRecovery: boolean;
   proxyFiles?: string[];
+  proxyRoot?: string | null;
 }
 
 export type Verdict = 'works' | 'broken' | 'unclear';

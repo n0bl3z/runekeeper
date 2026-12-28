@@ -54,6 +54,7 @@ fn session(record: &SessionRecord, watched: bool) -> SessionView {
         error_code: record.error_code.clone(),
         needs_recovery: !record.status.is_finished() && !watched,
         proxy_files: vec![],
+        proxy_root: None,
     }
 }
 
@@ -317,7 +318,10 @@ impl Core {
         let mut views = Vec::new();
         for record in found {
             let mut view = session(&record, lock(&self.watched).contains(&record.id));
-            view.proxy_files = self.launcher.pending_proxy(record.id).await?;
+            if let Some((root, files)) = self.launcher.pending_proxy(record.id).await? {
+                view.proxy_root = Some(root.display().to_string());
+                view.proxy_files = files;
+            }
             views.push(view);
         }
         Ok(views)

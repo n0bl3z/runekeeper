@@ -20,6 +20,9 @@
       ? t.session.unwatched
       : (t.session.codes[errorCode] ?? t.session.otherCode(errorCode));
 
+  /** Без папки игры убирать нечего, поэтому сессию можно закрыть. */
+  const folderMissing = (session: Session) => session.errorCode === 'PROXY_FOLDER_MISSING';
+
   async function recover() {
     working = true;
     const result = await app.act(() => backend.recoverSession());
@@ -47,8 +50,11 @@
       </div>
       {#if session.proxyFiles?.length}
         <p>{t.launch.proxyList} · {session.proxyFiles.join(', ')}</p>
+        <code>{session.proxyRoot}</code>
       {/if}
-      <p class="muted">{t.recovery.body}</p>
+      <p class="muted">
+        {session.proxyFiles?.length ? t.recovery.proxyBody : t.recovery.body}
+      </p>
       <div class="row wrap">
         <Button variant="primary" icon={RefreshCw} disabled={working} onclick={recover}>
           {t.recovery.retry}
@@ -58,7 +64,7 @@
         </Button>
         <Button
           variant="danger"
-          disabled={working || !!session.proxyFiles?.length}
+          disabled={working || (!!session.proxyFiles?.length && !folderMissing(session))}
           onclick={() => (dismissing = session)}
         >
           {t.recovery.dismiss}
@@ -73,9 +79,10 @@
 
 {#if dismissing}
   {const { id } = $derived(dismissing)}
+  {const missing = $derived(folderMissing(dismissing))}
   <Confirm
     title={t.recovery.dismissTitle}
-    body={t.recovery.dismissBody}
+    body={missing ? t.recovery.dismissMissing : t.recovery.dismissBody}
     action={t.recovery.dismissAction}
     onconfirm={() => void app.act(() => backend.dismissSession(id), t.recovery.dismissed)}
     onclose={() => (dismissing = null)}

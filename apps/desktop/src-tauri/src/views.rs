@@ -269,6 +269,7 @@ pub struct SessionView {
     /// Сессия не завершена, и за ней никто не следит.
     pub needs_recovery: bool,
     pub proxy_files: Vec<String>,
+    pub proxy_root: Option<String>,
 }
 
 #[derive(Serialize)]

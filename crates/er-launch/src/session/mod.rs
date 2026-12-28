@@ -356,6 +356,12 @@ impl Launcher {
                 "Закройте Elden Ring и ME3 и повторите",
             ));
         }
+        // Папки с временными файлами больше нет, и человек решил закрыть сессию.
+        if let Err(e) = self.restore_proxy(&record).await
+            && e.code == proxy::FOLDER_MISSING
+        {
+            self.db.finish_proxy(id).await?;
+        }
         let mut session = Session {
             launcher: self.clone(),
             record,
@@ -545,7 +551,16 @@ impl Launcher {
             .flatten()
             .any(is_alive)
         {
-            return Err(start_timeout_error(record.id));
+            return Err(if record.game.is_some() {
+                Error::new(
+                    "LAUNCHER_STILL_RUNNING",
+                    "Игра закрыта, но ME3 или Proton ещё работает",
+                    record.id,
+                    "Закройте окна ME3 и Proton, затем повторите восстановление",
+                )
+            } else {
+                start_timeout_error(record.id)
+            });
         }
         proxy::restore(&self.db, record.id, &game).await
     }
@@ -632,7 +647,20 @@ impl Session {
                 game_gone = None;
                 continue;
             }
-            if game_gone.get_or_insert_with(Instant::now).elapsed() >= timing.settle {
+            let gone = game_gone.get_or_insert_with(Instant::now).elapsed();
+            if gone >= timing.settle {
+                // ME3 и Proton иногда завершаются позже игры. Раньше них файлы не убираем.
+                if launcher_gone.is_none()
+                    && gone < timing.start_timeout
+                    && self
+                        .launcher
+                        .db
+                        .proxy_journal(self.record.id)
+                        .await?
+                        .is_some()
+                {
+                    continue;
+                }
                 self.clean(observe).await?;
                 return Ok(self.record);
             }

@@ -437,6 +437,31 @@ test('незавершённая сессия занимает Главную, �
   await see(t.home.blocked);
 });
 
+test('proxy-файлы в папке игры: честный текст, закрыть сессию можно только без папки', async () => {
+  const lost = (errorCode: string) =>
+    session('recovery_required', {
+      errorCode,
+      needsRecovery: true,
+      proxyFiles: ['dxgi.dll'],
+      proxyRoot: '/игры/Game',
+    });
+  commands.list_sessions = () => [lost('PROXY_CHANGED')];
+  commands.recover_session = () => {
+    commands.list_sessions = () => [lost('PROXY_FOLDER_MISSING')];
+    return { finished: [], issues: [] };
+  };
+  open();
+  await see(t.recovery.proxyBody);
+  expect(text()).toContain('/игры/Game');
+  expect(text()).not.toContain(t.recovery.body);
+  expect(button(t.recovery.dismiss).disabled).toBe(true);
+  button(t.recovery.retry).click();
+  await see(t.session.codes.PROXY_FOLDER_MISSING);
+  await vi.waitFor(() => expect(button(t.recovery.dismiss).disabled).toBe(false));
+  button(t.recovery.dismiss).click();
+  await see(t.recovery.dismissMissing);
+});
+
 test('ME3 ставится только по кнопке, ошибка хеша видна, отмена доходит до ядра', async () => {
   commands.analyze_profile = () => [
     {

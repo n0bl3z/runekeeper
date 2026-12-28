@@ -108,43 +108,33 @@ async fn migration_keeps_data_and_guards_the_journal() {
     assert!(bad.is_empty());
 }
 
-/// R9. База уже с 0009, затем приходит 0008 из ветки history-delete (её SQL передаётся путём).
+/// R9. Миграция младше 0009 приходит позже неё: с непустым журналом база не открывается и не
+/// меняется, а потерянный вместе с таблицей триггер возвращается.
 #[tokio::test]
-#[ignore = "C04-REVIEW R9, нужен RK_0008=<путь к 0008_snapshot_removal.sql>"]
-async fn r9_late_0008_erases_the_journal() {
+async fn late_migration_does_not_erase_the_journal() {
     let dir = tempfile::tempdir().unwrap();
     let (path, id) = old_database(dir.path()).await;
     let db = Storage::open(&path).await.unwrap();
     db.record_proxy(id, "{}").await.unwrap();
     db.close().await;
 
-    let all = dir.path().join("all");
-    std::fs::create_dir(&all).unwrap();
-    for item in std::fs::read_dir("migrations").unwrap() {
-        let item = item.unwrap();
-        std::fs::copy(item.path(), all.join(item.file_name())).unwrap();
-    }
-    let late = std::env::var_os("RK_0008").expect("RK_0008");
-    std::fs::copy(late, all.join("0008_snapshot_removal.sql")).unwrap();
-    // Как в Storage::open: внешние ключи включены.
-    let options = SqliteConnectOptions::new()
-        .filename(&path)
-        .foreign_keys(true);
-    let mut next = SqliteConnection::connect_with(&options).await.unwrap();
-    Migrator::new(all)
-        .await
-        .unwrap()
-        .run(&mut next)
+    let mut edit = raw(&path).await;
+    edit.execute("UPDATE _sqlx_migrations SET version = 700 WHERE version = 7")
         .await
         .unwrap();
-    let journal: i64 = sqlx::query_scalar("SELECT count(*) FROM proxy_journal")
-        .fetch_one(&mut next)
+    assert_eq!(
+        Storage::open(&path).await.unwrap_err().code,
+        "DB_PROXY_PENDING"
+    );
+    edit.execute("UPDATE _sqlx_migrations SET version = 7 WHERE version = 700")
         .await
         .unwrap();
-    let trigger: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name = 'proxy_pending'")
-            .fetch_one(&mut next)
-            .await
-            .unwrap();
-    assert_eq!((journal, trigger), (1, 1), "записей журнала и триггеров");
+    edit.execute("DROP TRIGGER proxy_pending").await.unwrap();
+    edit.close().await.unwrap();
+
+    let db = Storage::open(&path).await.unwrap();
+    let mut open = db.unfinished_sessions().await.unwrap();
+    open[0].status = SessionStatus::Completed;
+    assert!(db.proxy_journal(id).await.unwrap().is_some());
+    assert!(db.update_session(&open[0]).await.is_err());
 }
