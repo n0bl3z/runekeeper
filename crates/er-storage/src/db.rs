@@ -800,7 +800,7 @@ pub(crate) fn db_error(error: sqlx::Error) -> Error {
     if db.message().contains("OVERHAUL_BASE_CONFLICT") {
         return er_core::base_conflict(db);
     }
-    // Текст триггеров миграций 0004, 0005 и 0008.
+    // Текст триггеров миграций 0004, 0005, 0008 и 0012.
     if db.message().contains("PROFILE_IN_SESSION") {
         return Error::new(
             "PROFILE_IN_SESSION",

@@ -764,6 +764,38 @@ fn foreign_dlls(game: &GameInstallation, names: Vec<String>) -> Result<ForeignDl
     })
 }
 
+/// Прямо перед стартом: чужие DLL те же, на которые согласились. Только что размещённые — наши.
+pub(super) fn recheck_dlls(game: &GameInstallation, plan: &SessionPlan) -> Result<()> {
+    let mut issues = Issues::default();
+    let mut names = check_game(game, false, &mut issues);
+    if let Some(e) = issues
+        .0
+        .into_iter()
+        .map(|i| i.error)
+        .find(|e| e.severity == Severity::Blocker)
+    {
+        return Err(e);
+    }
+    if let Some(proxy) = &plan.proxy {
+        names.retain(|name| {
+            !proxy
+                .files
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(name))
+        });
+    }
+    let agreed = plan.foreign_dlls.as_ref().map_or(&[][..], |f| &f.files);
+    if foreign_dlls(game, names)?.files != agreed {
+        return Err(Error::new(
+            "FOREIGN_DLL_CONFIRMATION",
+            "Посторонние DLL в папке игры изменились во время подготовки",
+            game.id,
+            "Сверьте список файлов и подтвердите запуск ещё раз",
+        ));
+    }
+    Ok(())
+}
+
 /// Vanilla запускает сам Steam, со своими проверками и античитом. ME3 не участвует.
 fn vanilla_plan(
     game: &GameInstallation,

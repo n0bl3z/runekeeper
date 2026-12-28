@@ -767,7 +767,6 @@ async fn ok_r1_r2_r3_really_clean_the_folder() {
 /// Питание пропало между переименованием и удалением последнего файла. После загрузки номер
 /// раздела другой, а под прежними именами в папке ничего нет.
 #[tokio::test]
-#[ignore = "C04-REVIEW N1"]
 async fn n1_power_loss_during_cleanup() {
     let (env, req) = pair().await;
     let id = abandoned(&env, &req).await.id;
@@ -790,7 +789,6 @@ async fn n1_power_loss_during_cleanup() {
 
 /// Питание пропало во время игры, после загрузки человек сам убрал все файлы.
 #[tokio::test]
-#[ignore = "C04-REVIEW N1"]
 async fn n1_files_removed_by_hand_after_reboot() {
     let (env, req) = pair().await;
     let id = abandoned(&env, &req).await.id;
@@ -803,7 +801,6 @@ async fn n1_files_removed_by_hand_after_reboot() {
 
 /// Библиотеку перенесли без ссылки. Поиск завёл новую установку, папка та же (inode прежний).
 #[tokio::test]
-#[ignore = "C04-REVIEW N2"]
 async fn n2_library_moved_without_link() {
     let (env, req) = pair().await;
     let id = abandoned(&env, &req).await.id;
@@ -838,7 +835,6 @@ async fn n2_library_moved_without_link() {
 
 /// Чужую DLL подменили, пока лаунчер делал копию сейва: согласия на неё не было.
 #[tokio::test]
-#[ignore = "C04-REVIEW N3"]
 async fn n3_foreign_dll_swapped_while_preparing() {
     for (name, when) in [
         (DLL, Status::Preparing),
@@ -904,7 +900,6 @@ async fn n4_settings_saved_in_another_case() {
 
 /// Настройки к прежнему файлу мода не должны пропасть после обновления и возврата к нему.
 #[tokio::test]
-#[ignore = "C04-REVIEW N5"]
 async fn n5_settings_survive_update_and_rollback() {
     let env = Env::new().await;
     let mut item = proxy::own(&env, "fx", "winmm.dll", "v1").await;
@@ -942,7 +937,6 @@ async fn n5_settings_survive_update_and_rollback() {
 
 /// Раздел 6.2, п. 6: во время игры активный профиль не меняется.
 #[tokio::test]
-#[ignore = "C04-REVIEW N6"]
 async fn n6_own_dll_is_switched_during_the_game() {
     let (env, req) = pair().await;
     let item = proxy::own(&env, "fx", "winmm.dll", "x").await;

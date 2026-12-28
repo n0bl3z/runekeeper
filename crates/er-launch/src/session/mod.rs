@@ -321,6 +321,7 @@ impl Launcher {
             proxy::verify(&self.db, record.id, &game).await?;
             self.require_stopped(&game)?;
         }
+        preflight::recheck_dlls(&game, &plan)?;
         let child = spawn(&plan, &log::raw_path(&self.workspace, record))?;
         Ok((game, child))
     }
@@ -404,6 +405,18 @@ impl Launcher {
                     "Папка игры изменилась",
                     id,
                     "Посмотрите новый список файлов и повторите",
+                ));
+            }
+            // Файлы в папке другой установки «закрыть» не убирает: для этого есть повтор.
+            if leave.is_none()
+                && report.state == proxy::FolderState::Found
+                && report.folder != game.game_root
+            {
+                return Err(Error::new(
+                    "PROXY_GAME_MOVED",
+                    "Папка игры переехала, временные файлы лежат на новом месте",
+                    report.folder.display(),
+                    "Повторите восстановление: Runekeeper уберёт свои файлы оттуда",
                 ));
             }
             // Папки нет, убирать нечего. Это явное решение человека, а не вывод программы.

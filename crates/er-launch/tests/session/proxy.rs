@@ -811,3 +811,20 @@ async fn proxy_collision_blocks_only_deployment() {
     req.mod_proxies = true;
     assert!(env.blockers(&req).await.contains(&"PROXY_SAME_NAME"));
 }
+
+/// Перенос без ссылки: первое восстановление называет новое место, второе убирает файлы.
+#[tokio::test]
+async fn moved_library_is_cleaned_on_the_second_recovery() {
+    let (env, req) = fixture().await;
+    let id = super::c04_review::abandoned(&env, &req).await.id;
+    let old = env.game.game_root.parent().unwrap().to_path_buf();
+    let new = env.fx.root.join("ELDEN RING");
+    fs::rename(&old, &new).unwrap();
+    let root = new.join("Game");
+    er_platform::add_manual(&env.db, &root).await.unwrap();
+    assert!(matches!(env.recover().await, Recovered::Unresolved(..)));
+    assert!(root.join("dxgi.dll").exists());
+    finished(env.recover().await);
+    assert!(!root.join("dxgi.dll").exists() && !root.join("screen.ini").exists());
+    assert!(env.db.session(id).await.unwrap().status.is_finished());
+}

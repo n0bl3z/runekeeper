@@ -81,9 +81,11 @@
               kind="switch"
               checked={item.profiles.includes(profile.id)}
               label={t.ownProxy.enable(item.title, profile.name)}
+              disabled={!!app.sessionOf(profile.id)}
               onchange={(on) => toggle(list, item, profile, on)}
             />
           </div>
+          {#if app.sessionOf(profile.id)}<p class="small muted">{t.ownProxy.busy}</p>{/if}
         {:else}<p class="small muted">{t.ownProxy.noProfiles}</p>{/each}
         <div class="row wrap">
           <Button small disabled={!!item.changes} onclick={() => (editing = item)}>

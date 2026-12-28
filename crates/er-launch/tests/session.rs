@@ -263,7 +263,10 @@ impl Env {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         self.stop();
-        task.await.unwrap()
+        let ended = task.await.unwrap();
+        // Иначе следующая поддельная игра закроется раньше, чем её заметят.
+        let _ = fs::remove_file(self.ctl.join("stop"));
+        ended
     }
 
     /// Закрывает поддельную игру.
@@ -272,7 +275,7 @@ impl Env {
     }
 
     fn restart(&self) {
-        fs::remove_file(self.ctl.join("stop")).unwrap();
+        let _ = fs::remove_file(self.ctl.join("stop"));
     }
 
     fn game_state(&self) -> GameProcessState {

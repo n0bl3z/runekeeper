@@ -4,11 +4,13 @@
     checked,
     label,
     kind = 'check',
+    disabled = false,
     onchange,
   }: {
     checked: boolean;
     label: string;
     kind?: 'check' | 'switch';
+    disabled?: boolean;
     onchange: (checked: boolean) => void;
   } = $props();
 </script>
@@ -19,6 +21,7 @@
     role={kind === 'switch' ? 'switch' : undefined}
     class={kind}
     {checked}
+    {disabled}
     aria-label={label}
     onchange={(e) => {
       const next = e.currentTarget.checked;
@@ -92,5 +95,9 @@
   .switch:checked::before {
     translate: 22px 0;
     background: #fff8e6;
+  }
+  input:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 </style>
