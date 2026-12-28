@@ -225,7 +225,18 @@
                         {formatDateTime(snapshot.createdAt)}, {t.common.nMods(snapshot.modCount)}
                       </span>
                     </span>
-                    <Button small icon={History} feature="rollback">{t.profiles.rollback}</Button>
+                    <Button
+                      small
+                      icon={History}
+                      feature="rollback"
+                      onclick={() =>
+                        (app.changing = {
+                          profileId: selected.id,
+                          change: { kind: 'rollback', snapshotId: snapshot.id, modId: null },
+                        })}
+                    >
+                      {t.profiles.rollback}
+                    </Button>
                   </li>
                 {:else}<li class="muted">{t.profiles.noHistory}</li>{/each}
               </ol>

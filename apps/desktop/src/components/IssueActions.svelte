@@ -23,9 +23,11 @@
 
   const links: Partial<Record<Action, string>> = $derived({
     edit_profile: href('profiles', profileId),
-    create_separate_profile: href('mods'),
+    // Для второй основы профиль создают из библиотеки, для проверки сбоя нужен чистый.
+    create_separate_profile: href(issue.code === 'OVERHAUL_BASE_CONFLICT' ? 'mods' : 'profiles'),
     refresh_installations: href('settings'),
-    reinstall_mod: href('browse'),
+    reinstall_mod: issue.modIds.length ? href('mods', issue.modIds[0]) : href('mods'),
+    install_dependency: href('browse'),
     restore_backup: href('saves'),
     recover_session: href('home'),
   });
@@ -40,6 +42,7 @@
     if (action === 'retry') return retry?.();
     onleave?.();
     if (action === 'install_engine') app.engineOpen = true;
+    if (action === 'view_log') app.logOf = profileId;
   }
 </script>
 
@@ -51,6 +54,8 @@
     feature={action === 'install_engine' ? 'engine' : undefined}
     onclick={() => run(action)}
   >
-    {t.errors.actions[action]}
+    {action === 'create_separate_profile' && issue.code !== 'OVERHAUL_BASE_CONFLICT'
+      ? t.profiles.create
+      : t.errors.actions[action]}
   </Button>
 {/each}

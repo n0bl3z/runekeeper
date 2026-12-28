@@ -24,6 +24,7 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 use crate::{
     commands::{App, handler},
     core::{Core, InstallRequest, NewProfile, ProfilePatch, Template},
+    versions::ChangeInput,
     views::CheckView,
 };
 
@@ -35,8 +36,13 @@ use common::Fixture;
 mod overhaul;
 #[cfg(target_os = "linux")]
 mod play;
+mod versions;
+
+/// Поддельная игра видна всем тестам через /proc, поэтому такие тесты и смена версии идут по одному.
+static ONE_GAME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn silent(_: Progress) {}
+fn quiet(_: &'static str, _: u64, _: u64) {}
 
 fn locations(fixture: &Fixture) -> Locations {
     let root = fixture.root.join("app");
@@ -193,7 +199,7 @@ async fn first_run_to_conflict_survives_restart() {
     core.set_profile_mod(id, b, done.version_id).await.unwrap();
     core.set_load_order(id, &[b, a]).await.unwrap();
 
-    let checks = core.analyze_profile(id).await.unwrap();
+    let checks = core.analyze_profile(id, quiet).await.unwrap();
     assert_eq!(codes(&checks, "conflicts"), ["MERGE_REQUIRED"]);
     assert_eq!(codes(&checks, "folder"), [""; 0]);
     assert_eq!(codes(&checks, "engine"), ["ENGINE_NOT_SELECTED"]);
@@ -212,15 +218,23 @@ async fn first_run_to_conflict_survives_restart() {
     let mods: Vec<_> = saved.mods.iter().map(|m| (m.mod_id, m.enabled)).collect();
     assert_eq!(mods, [(b, true), (a, false)]);
     assert_eq!(core.mods().await.unwrap().len(), 2);
-    let checks = core.analyze_profile(id).await.unwrap();
+    let checks = core.analyze_profile(id, quiet).await.unwrap();
     assert_eq!(codes(&checks, "conflicts"), [""; 0]);
 
     core.remove_profile(id).await.unwrap();
     assert_eq!(core.profiles().await.unwrap().active_id, Some(other));
 }
 
+async fn switch(core: &Core, id: Uuid, mod_id: Uuid, version_id: Uuid) {
+    let change = ChangeInput::Set { mod_id, version_id };
+    let plan = core.plan_change(id, change, quiet).await.unwrap();
+    assert!(!plan.blocked, "{:?}", plan.checks);
+    core.apply_change(id, plan.id, quiet).await.unwrap();
+}
+
 #[tokio::test]
 async fn versions_switch_in_place_and_profile_rules_hold() {
+    let _one = ONE_GAME.lock().await;
     let fixture = installed();
     let core = open(&fixture).await.unwrap();
     let id = profile(&core, "П").await.unwrap();
@@ -245,7 +259,10 @@ async fn versions_switch_in_place_and_profile_rules_hold() {
     );
     next.version = "2.0".into();
     let v2 = core.install_mod(archive, next, silent).await.unwrap();
-    core.set_profile_mod(id, a, v2.version_id).await.unwrap();
+    // Другую версию молча не поставить: нужен план и снимок.
+    let silent_switch = core.set_profile_mod(id, a, v2.version_id).await;
+    assert_eq!(silent_switch.unwrap_err().code, "VERSION_PLAN_REQUIRED");
+    switch(&core, id, a, v2.version_id).await;
     let list = core.profiles().await.unwrap();
     assert_eq!(list.profiles[0].mods.len(), 1);
     assert_eq!(list.profiles[0].mods[0].version_id, v2.version_id);
@@ -318,11 +335,11 @@ async fn missing_game_is_reported_and_recovers() {
     let game = PathBuf::from(&core.installations().await.unwrap()[0].path);
     let hidden = game.with_extension("away");
     fs::rename(&game, &hidden).unwrap();
-    let checks = core.analyze_profile(id).await.unwrap();
+    let checks = core.analyze_profile(id, quiet).await.unwrap();
     assert_eq!(codes(&checks, "game"), ["GAME_NOT_FOUND"]);
     assert_eq!(core.installations().await.unwrap()[0].status, "missing");
     fs::rename(&hidden, &game).unwrap();
-    let checks = core.analyze_profile(id).await.unwrap();
+    let checks = core.analyze_profile(id, quiet).await.unwrap();
     assert_eq!(codes(&checks, "game"), [""; 0]);
 
     let empty = fixture.root.join("пусто");
@@ -386,7 +403,16 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
 
     fs::remove_file(&db).unwrap();
     let info = call("get_app_info", json!({})).unwrap();
-    let ready = ["install", "filePicker", "launch", "saves", "engine", "logs"];
+    let ready = [
+        "install",
+        "filePicker",
+        "launch",
+        "saves",
+        "engine",
+        "logs",
+        "rollback",
+        "report",
+    ];
     assert_eq!(info["features"], json!(ready));
     assert_eq!(info["finished"], json!([]));
     for (cmd, args) in [

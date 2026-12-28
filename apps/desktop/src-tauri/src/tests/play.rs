@@ -29,8 +29,6 @@ const TIMING: Timing = Timing {
     settle: Duration::from_millis(150),
     start_timeout: Duration::from_secs(3),
 };
-/// Поддельная игра видна всем тестам через /proc, поэтому они идут по одному.
-static ONE_GAME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Играет роль и `me3`, и `steam.sh`. Поведение задают файлы в папке `ctl` фикстуры.
 const FAKE: &str = r#"#!/bin/bash
@@ -175,13 +173,13 @@ impl Drop for Env {
 async fn cycle_locks_the_profile_and_restores_the_save() {
     let env = Env::new().await;
     let core = &env.core;
-    let checks = core.analyze_profile(env.modded).await.unwrap();
+    let checks = core.analyze_profile(env.modded, quiet).await.unwrap();
     assert_eq!(codes(&checks, "engine"), [""; 0]);
     // Аккаунт выбирают в окне запуска: до этого он не ошибка.
     let saves = checks.iter().find(|c| c.id == "saves").unwrap();
     assert_eq!(saves.severity, "info");
     assert_eq!(saves.issues[0].code, "ACCOUNT_NOT_SELECTED");
-    let checks = core.analyze_profile(env.vanilla).await.unwrap();
+    let checks = core.analyze_profile(env.vanilla, quiet).await.unwrap();
     assert!(checks.iter().all(|c| c.severity != "blocker"));
 
     let mut request = env.request(env.modded);
@@ -249,7 +247,7 @@ async fn cycle_locks_the_profile_and_restores_the_save() {
     fs::remove_file(env.ctl.join("stop")).unwrap();
     fs::remove_file(env.ctl.join("save")).unwrap();
     let request = env.request(env.vanilla);
-    let plan = core.preflight(&request).await.unwrap().plan.unwrap();
+    let plan = core.preflight(&request, quiet).await.unwrap().plan.unwrap();
     assert!(plan.program.ends_with("steam.sh"));
     core.start_session(&request, env.emit()).await.unwrap();
     env.until("running").await;
@@ -450,7 +448,7 @@ async fn installation_outside_steam_is_for_mods_only() {
     let path = zip(&fx, "a.zip", &[("parts/x", "1")]);
     let (a, v) = install(&core, &path, "А").await;
     core.set_profile_mod(id, a, v).await.unwrap();
-    let checks = core.analyze_profile(id).await.unwrap();
+    let checks = core.analyze_profile(id, quiet).await.unwrap();
     let runtime = codes(&checks, "runtime");
     assert!(runtime.contains(&"LAUNCH_NOT_SUPPORTED"), "{runtime:?}");
     // Причина отказа стоит первой, сведения и предупреждения — после неё.
@@ -461,7 +459,13 @@ async fn installation_outside_steam_is_for_mods_only() {
         account_ref: None,
         confirm_first_copy: false,
     };
-    assert!(core.preflight(&request).await.unwrap().plan.is_none());
+    assert!(
+        core.preflight(&request, quiet)
+            .await
+            .unwrap()
+            .plan
+            .is_none()
+    );
     let emit: Emit = Arc::new(|_| {});
     assert!(core.start_session(&request, emit).await.is_err());
 }

@@ -16,8 +16,10 @@ import {
   type Id,
   type Installation,
   type Issue,
+  type Leftover,
   type Mod,
   type ModSource,
+  type OnProgress,
   type Profile,
   type Runtime,
   type SaveBackup,
@@ -76,9 +78,10 @@ const call = <T>(command: string, args?: InvokeArgs) =>
 
 async function withProgress<T>(
   id: Id,
-  onprogress: (p: TaskProgress) => void,
+  onprogress: OnProgress | undefined,
   run: () => Promise<T>,
 ): Promise<T> {
+  if (!onprogress) return run();
   const stop = await listen<TaskProgress & { id: Id }>('task/progress', ({ payload }) => {
     if (payload.id === id) onprogress(payload);
   });
@@ -113,9 +116,10 @@ function toMod({ versions, ...raw }: RawMod): Mod {
     summary: from,
     description: from,
     version: latest.label,
-    versions: versions.map(({ id, label, managed, addonTarget }) => ({
+    versions: versions.map(({ id, label, installedAt, managed, addonTarget }) => ({
       id,
       label,
+      installedAt: toIso(installedAt),
       managed,
       addonTarget,
     })),
@@ -190,15 +194,41 @@ export const createTauriBackend = (): Backend => ({
     withProgress(id, onprogress, () => call('install_mod', { id, request })),
   cancelTask: (id) => call('cancel_task', { id }),
   discardArchive: (id) => call('discard_archive', { id }),
-  analyzeProfile: async (profileId) =>
-    (await call<Check[]>('analyze_profile', { profileId })).map((check) =>
+  analyzeProfile: async (profileId, onprogress) => {
+    const run = () => call<Check[]>('analyze_profile', { profileId });
+    return (await withProgress(profileId, onprogress, run)).map((check) =>
       check.id === 'game' && check.value
         ? { ...check, value: t.common.exeVersion(check.value) }
         : check,
+    );
+  },
+  planVersionChange: (profileId, change, onprogress) =>
+    withProgress(profileId, onprogress, () => call('plan_version_change', { profileId, change })),
+  applyVersionChange: (profileId, planId, onprogress) =>
+    withProgress(profileId, onprogress, () => call('apply_version_change', { profileId, planId })),
+  verifyModVersion: (versionId, onprogress) =>
+    withProgress(versionId, onprogress, () => call('verify_mod_version', { versionId })),
+  repairModVersion: (versionId, sourceId, managed, onprogress) =>
+    withProgress(sourceId, onprogress, () =>
+      call('repair_mod_version', { versionId, sourceId, managed }),
     ),
+  planVersionRemoval: (versionId, onprogress) =>
+    withProgress(versionId, onprogress, () => call('plan_version_removal', { versionId })),
+  removeModVersion: (planId, onprogress) =>
+    withProgress(planId, onprogress, () => call('remove_mod_version', { planId })),
+  async listLeftovers() {
+    type Raw = Omit<Leftover, 'modified'> & { modified: number | null };
+    const list = await call<Raw[]>('list_leftovers');
+    return list.map((x) => ({ ...x, modified: x.modified === null ? null : toIso(x.modified) }));
+  },
+  removeLeftover: (id) => call('remove_leftover', { id }),
+  previewReport: (profileId, onprogress) =>
+    withProgress(profileId, onprogress, () => call('preview_report', { profileId })),
+  saveReport: (id) => call('save_report', { id }),
   getEngine: () => call('get_engine'),
   installEngine: (id, onprogress) => withProgress(id, onprogress, () => call('install_engine')),
-  preflight: (request) => call('preflight', { request }),
+  preflight: (request, onprogress) =>
+    withProgress(request.profileId, onprogress, () => call('preflight', { request })),
   startSession: (request) => call('start_session', { request }),
   listSessions: () => call('list_sessions'),
   recoverSession: () => call('recover_session'),

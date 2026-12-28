@@ -659,3 +659,137 @@ test('мастер ведёт незнакомый мод до сборки и �
   ]);
   await vi.waitFor(() => expect(calls).toContainEqual(['discard_overhaul', { id: 's1' }]));
 });
+
+const none = { total: 0, paths: [] };
+const older = { ...version, id: 'v0', label: '0.9' };
+const withTwo = () => {
+  commands.list_mods = () => [
+    {
+      id: 'm1',
+      name: 'Первый мод',
+      author: null,
+      source: 'local',
+      kind: 'unknown',
+      versions: [version, older],
+    },
+  ];
+  commands.list_leftovers = () => [];
+};
+
+test('смена версии: разница, ход сверки, блокировка и одноразовый план', async () => {
+  withTwo();
+  let number = 0;
+  let blocked = true;
+  let answer: () => void = () => {};
+  commands.plan_version_change = async () => {
+    await new Promise<void>((done) => (answer = done));
+    return {
+      id: `plan-${++number}`,
+      mods: [
+        {
+          modId: 'm1',
+          base: false,
+          before: { label: '1.0', enabled: true, dependencies: [] },
+          after: { label: '0.9', enabled: true, dependencies: ['Библиотека'] },
+          files: { added: none, removed: none, changed: { total: 1, paths: ['package/x'] } },
+        },
+      ],
+      other: [],
+      orderChanged: false,
+      settingsChanged: false,
+      gameChanged: false,
+      checks: blocked ? [{ ...conflict, actions: ['retry'] }] : [],
+      blocked,
+    };
+  };
+  commands.apply_version_change = fail('PROFILE_CHANGED', 'План изменения устарел');
+  location.hash = '#/mods/m1';
+  open();
+  await see(t.versions.installed);
+  button(t.versions.open).click();
+  await see(t.versions.changeTitle('Первый мод'));
+  await emit('task/progress', { id: 'p1', stage: 'verifying', done: 1024, total: 4096 });
+  await see(t.import.stages.verifying);
+  answer();
+  await see('package/x');
+  expect(text()).toContain('Библиотека');
+  expect(text()).toContain(t.versions.changeSaves);
+  const apply = () =>
+    [...document.querySelectorAll<HTMLButtonElement>('dialog footer button')].at(-1)!;
+  expect(apply().disabled).toBe(true);
+  expect(calls).toContainEqual([
+    'plan_version_change',
+    { profileId: 'p1', change: { kind: 'set', modId: 'm1', versionId: 'v0' } },
+  ]);
+
+  blocked = false;
+  button(t.errors.actions.retry).click();
+  await vi.waitFor(() =>
+    expect(calls.filter(([c]) => c === 'plan_version_change')).toHaveLength(2),
+  );
+  answer();
+  await vi.waitFor(() => expect(apply().disabled).toBe(false));
+  // Отказ ничего не меняет: окно объясняет причину и строит новый план.
+  apply().click();
+  await see('План изменения устарел');
+  expect(calls).toContainEqual(['apply_version_change', { profileId: 'p1', planId: 'plan-2' }]);
+  await vi.waitFor(() =>
+    expect(calls.filter(([c]) => c === 'plan_version_change')).toHaveLength(3),
+  );
+  answer();
+  commands.apply_version_change = () => [conflict];
+  await vi.waitFor(() => expect(apply().disabled).toBe(false));
+  apply().click();
+  await see(t.versions.updated);
+  await see(t.versions.afterwards(1));
+  expect(document.querySelector('dialog')).toBeNull();
+});
+
+test('удаление версии: ссылки закрывают кнопку, посторонние файлы видны до подтверждения', async () => {
+  withTwo();
+  const removal = {
+    id: 'r1',
+    removable: false,
+    profiles: ['p1'],
+    snapshots: [{ id: 's1', profileId: 'p1', createdAt: '2026-12-28T00:00:00Z' }],
+    sessions: [],
+    sizeBytes: 2048,
+    fileCount: 2,
+    files: null as unknown,
+  };
+  commands.plan_version_removal = () => removal;
+  commands.remove_mod_version = () => ({
+    ...conflict,
+    code: 'CLEANUP_STUCK',
+    message: 'Папку не стереть',
+    fix: 'Верните права',
+  });
+  location.hash = '#/mods/m1';
+  open();
+  await see(t.versions.installed);
+  const ask = () =>
+    document
+      .querySelector<HTMLButtonElement>(`button[aria-label="${t.removal.open('0.9')}"]`)!
+      .click();
+  const last = () =>
+    [...document.querySelectorAll<HTMLButtonElement>('dialog footer button')].at(-1)!;
+  ask();
+  await see(t.removal.used);
+  expect(text()).toContain(t.removal.snapshots);
+  expect(last().disabled).toBe(true);
+  button(t.common.cancel).click();
+
+  Object.assign(removal, {
+    removable: true,
+    profiles: [],
+    snapshots: [],
+    files: { intact: false, missing: none, changed: none, extra: { total: 1, paths: ['моё.txt'] } },
+  });
+  ask();
+  await see('моё.txt');
+  expect(calls.some(([c]) => c === 'remove_mod_version')).toBe(false);
+  last().click();
+  await see(t.removal.done('Первый мод', '0.9'));
+  await see('Папку не стереть. Верните права');
+  expect(calls).toContainEqual(['remove_mod_version', { planId: 'r1' }]);
+});

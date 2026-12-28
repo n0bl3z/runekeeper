@@ -4,9 +4,31 @@ use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs, io,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::UNIX_EPOCH,
 };
 use uuid::Uuid;
+
+use crate::Workspace;
+
+static VERIFIED: AtomicU64 = AtomicU64::new(0);
+
+/// Сколько байтов сверки прочитали с начала процесса. Ход одной сверки — разница двух значений.
+// shortcut: счётчик общий, одновременные сверки ускоряют показ хода друг друга; свой нужен, если их станет много.
+pub fn verified_bytes() -> u64 {
+    VERIFIED.load(Ordering::Relaxed)
+}
+
+struct Counted(fs::File);
+
+impl io::Read for Counted {
+    fn read(&mut self, block: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(block)?;
+        VERIFIED.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
 
 #[derive(Debug, Default, Clone, Eq, PartialEq, Serialize)]
 pub struct Integrity {
@@ -153,6 +175,103 @@ pub fn remove_dir_bounded(path: &Path, allowed_parent: &Path) -> Result<()> {
     }
 }
 
+/// Чья копия сохранена.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptOwner {
+    /// `staging/damaged-<версия>-*`: повреждённая папка, которую заменил ремонт.
+    Version(Uuid),
+    /// `profiles/<профиль>/changed-config-*`: настройки с чужими правками.
+    Profile(Uuid),
+}
+
+/// Папка, которую программа отложила, чтобы не стереть чужие файлы.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptCopy {
+    /// Из имени папки, поэтому не меняется между списками.
+    pub id: Uuid,
+    pub path: PathBuf,
+    pub owner: KeptOwner,
+    pub size: u64,
+    /// Время последнего изменения папки, секунды Unix.
+    pub modified: i64,
+}
+
+fn dirs(parent: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let mut found = vec![];
+    let items = match parent.read_dir() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
+        items => items.map_err(|e| invalid(format!("{}: {e}", parent.display())))?,
+    };
+    for item in items {
+        let item = item.map_err(invalid)?;
+        if is_safe_dir(&item.metadata().map_err(invalid)?)
+            && let Ok(name) = item.file_name().into_string()
+        {
+            found.push((item.path(), name));
+        }
+    }
+    Ok(found)
+}
+
+/// Недоступные вложенные папки в размер не входят: список важнее точного числа.
+fn size(dir: &Path) -> u64 {
+    let items = dir.read_dir().into_iter().flatten().flatten();
+    let sizes = items.map(|item| match item.metadata() {
+        Ok(m) if is_safe_dir(&m) => size(&item.path()),
+        Ok(m) if m.is_file() => m.len(),
+        _ => 0,
+    });
+    sizes.sum()
+}
+
+/// Блокирующая операция. Удаляет такие папки только [`remove_kept`].
+pub fn kept_copies(workspace: &Workspace) -> Result<Vec<KeptCopy>> {
+    let mut found = vec![];
+    for (path, name) in dirs(&workspace.staging_dir())? {
+        let id = name
+            .strip_prefix("damaged-")
+            .and_then(|rest| rest.get(..36));
+        if let Some(id) = id.and_then(|id| Uuid::parse_str(id).ok()) {
+            found.push((path, KeptOwner::Version(id)));
+        }
+    }
+    for (profile, name) in dirs(&workspace.locations().data.join("profiles"))? {
+        let Ok(id) = Uuid::parse_str(&name) else {
+            continue;
+        };
+        for (path, name) in dirs(&profile)? {
+            if name.starts_with("changed-config-") {
+                found.push((path, KeptOwner::Profile(id)));
+            }
+        }
+    }
+    let copy = |(path, owner): (PathBuf, KeptOwner)| {
+        let name = path.file_name()?.to_str()?;
+        let id = Uuid::parse_str(name.get(name.len().checked_sub(36)?..)?).ok()?;
+        let changed = path.metadata().and_then(|m| m.modified()).ok();
+        let since = changed.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+        Some(KeptCopy {
+            id,
+            size: size(&path),
+            modified: since.map_or(0, |d| d.as_secs() as i64),
+            path,
+            owner,
+        })
+    };
+    let mut found: Vec<_> = found.into_iter().filter_map(copy).collect();
+    found.sort_by_key(|copy| std::cmp::Reverse(copy.modified));
+    Ok(found)
+}
+
+/// Удаляет одну копию из списка [`kept_copies`] по решению пользователя.
+pub fn remove_kept(copy: &KeptCopy) -> Result<()> {
+    let parent = copy
+        .path
+        .parent()
+        .ok_or_else(|| invalid(copy.path.display()))?;
+    remove_dir_bounded(&copy.path, parent)
+}
+
 /// Блокирующая операция. Путь строится Rust через Workspace::mod_version_dir.
 pub fn verify_files(root: &Path, files: &[ModFile]) -> Result<Integrity> {
     check_library_parent(root)?;
@@ -194,7 +313,7 @@ pub fn verify_files(root: &Path, files: &[ModFile]) -> Result<Integrity> {
             if !opened_meta.is_file()
                 || linked(&opened_meta)
                 || opened_meta.len() != file.size
-                || Sha256::read(opened).map_err(invalid)? != file.content_hash
+                || Sha256::read(Counted(opened)).map_err(invalid)? != file.content_hash
             {
                 report.changed.push(name.to_owned());
             }

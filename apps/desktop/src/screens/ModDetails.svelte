@@ -1,12 +1,11 @@
 <script lang="ts">
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
-  import Confirm from '../components/Confirm.svelte';
   import Cover from '../components/Cover.svelte';
   import Empty from '../components/Empty.svelte';
   import Loader from '../components/Loader.svelte';
   import Locked from '../components/Locked.svelte';
-  import Select from '../components/Select.svelte';
+  import ModVersions from '../components/ModVersions.svelte';
   import ModPurpose from '../components/ModPurpose.svelte';
   import InstallDialog from '../components/InstallDialog.svelte';
   import Toggle from '../components/Toggle.svelte';
@@ -20,12 +19,30 @@
 
   let { id }: { id: Id } = $props();
   let installing = $state(false);
-  let removing = $state(false);
 
   const mod = $derived(app.mod(id));
   const users = $derived(app.profiles.filter((p) => p.mods.some((m) => m.modId === id)));
   const builds = $derived(app.profiles.filter((p) => p.overhaul?.modId === id));
+
+  /** Открывает окно с разницей. Предлагается самая новая из остальных версий. */
+  function change(profileId: Id, current: Id | undefined) {
+    const other = mod?.versions.find((v) => v.id !== current);
+    if (other)
+      app.changing = { profileId, change: { kind: 'set', modId: id, versionId: other.id } };
+  }
 </script>
+
+{#snippet switcher(profileId: Id, current: Id | undefined)}
+  {#if mod && mod.versions.length > 1}
+    <Button
+      small
+      label={t.mod.versionIn(app.nameOf(profileId))}
+      onclick={() => change(profileId, current)}
+    >
+      {t.versions.open}
+    </Button>
+  {/if}
+{/snippet}
 
 {#if !mod}
   <Empty icon={Puzzle} title={t.mod.notFound} body={t.mod.notFoundBody}>
@@ -61,7 +78,6 @@
       {/if}
       {#if mod.installed}
         <Button icon={Settings} feature="modConfig">{t.mod.config}</Button>
-        <Button variant="danger" onclick={() => (removing = true)}>{t.mod.remove}</Button>
       {/if}
     </div>
 
@@ -106,7 +122,12 @@
             <dd>{formatDate(mod.updatedAt)}</dd>
           </dl>
         </section>
-        {#if mod.installed}{#key mod.id}<ModPurpose {mod} />{/key}{/if}
+        {#if mod.installed}
+          {#key mod.id}
+            <ModVersions {mod} />
+            <ModPurpose {mod} />
+          {/key}
+        {/if}
         <section class="card pad stack">
           <h2>{t.mod.dependencies}</h2>
           {#each mod.dependencies as d (d.name)}
@@ -129,6 +150,7 @@
               <span class="small muted">
                 {mod.versions.find((v) => v.id === profile.overhaul?.versionId)?.label}
               </span>
+              {@render switcher(profile.id, profile.overhaul?.versionId)}
             </div>
           {/each}
           {#each users as profile (profile.id)}
@@ -154,15 +176,13 @@
                     )}
                 />
               </div>
-              {#if mod.versions.length > 1}
-                <Select
-                  label={t.mod.versionIn(profile.name)}
-                  value={profile.mods.find((m) => m.modId === id)?.versionId ?? ''}
-                  options={mod.versions.map((v) => ({ value: v.id, label: v.label }))}
-                  onchange={(version) =>
-                    app.act(() => backend.setProfileMod(profile.id, id, version), app.changed())}
-                />
-              {/if}
+              {const current = $derived(profile.mods.find((m) => m.modId === id)?.versionId)}
+              <div class="row wrap">
+                <span class="grow small muted">
+                  {t.common.version}: {mod.versions.find((v) => v.id === current)?.label}
+                </span>
+                {@render switcher(profile.id, current)}
+              </div>
             </Locked>
           {:else}{#if !builds.length}<p class="muted">{t.mod.unused}</p>{/if}{/each}
         </section>
@@ -171,15 +191,6 @@
   </div>
 
   {#if installing}<InstallDialog {mod} onclose={() => (installing = false)} />{/if}
-  {#if removing}
-    <Confirm
-      title={t.mod.removeTitle(mod.name)}
-      body={t.mod.removeBody(users.length)}
-      action={t.common.delete}
-      feature="removeMod"
-      onclose={() => (removing = false)}
-    />
-  {/if}
 {/if}
 
 <style>

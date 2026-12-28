@@ -10,6 +10,7 @@ import {
   type Runtime,
   type Session,
   type Settings,
+  type VersionChange,
 } from './api/types';
 import { t } from './i18n';
 import { errorText, issueText } from './text';
@@ -48,6 +49,8 @@ class AppState {
   building = $state<Mod | null>(null);
   /** Отказ добавить основу в этот профиль. */
   baseConflict = $state<{ profileId: Id; modId: Id } | null>(null);
+  /** Смена версии или откат: разница и последствия показываются до изменения. */
+  changing = $state<{ profileId: Id; change: VersionChange } | null>(null);
   /** Растёт после каждого изменения: по нему экраны перечитывают свои данные. */
   revision = $state(0);
   #toastId = 0;
@@ -97,6 +100,13 @@ class AppState {
 
   /** Добавляет мод в профиль. Вторая основа открывает окно с выбором, а не заменяет первую. */
   async addMod(profileId: Id, modId: Id, versionId: Id, done: string) {
+    const entry = this.profiles
+      .find((p) => p.id === profileId)
+      ?.mods.find((m) => m.modId === modId);
+    if (entry && entry.versionId !== versionId) {
+      this.changing = { profileId, change: { kind: 'set', modId, versionId } };
+      return true;
+    }
     let conflict = false;
     const added = await this.act(
       () =>

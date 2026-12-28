@@ -9,6 +9,7 @@ mod play;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod versions;
 mod views;
 
 use tauri::{Manager, RunEvent};

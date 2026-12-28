@@ -12,6 +12,7 @@
   import Sidebar from './components/Sidebar.svelte';
   import Skeleton from './components/Skeleton.svelte';
   import TitleBar from './components/TitleBar.svelte';
+  import VersionDialog from './components/VersionDialog.svelte';
   import Toasts from './components/Toasts.svelte';
   import { app } from './lib/app.svelte';
   import { t } from './lib/i18n';
@@ -119,6 +120,12 @@
 {/if}
 {#if app.building}
   <BuildDialog mod={app.building} onclose={() => (app.building = null)} />
+{/if}
+{#if app.changing}
+  {const profile = $derived(app.profiles.find((p) => p.id === app.changing?.profileId))}
+  {#if profile}
+    <VersionDialog {profile} change={app.changing.change} onclose={() => (app.changing = null)} />
+  {/if}
 {/if}
 {#if app.baseConflict}
   {const profile = $derived(app.profiles.find((p) => p.id === app.baseConflict?.profileId))}

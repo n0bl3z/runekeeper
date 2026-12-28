@@ -206,7 +206,7 @@ async fn two_overhauls_live_apart_and_unknown_one_is_reused_by_recipe() {
     let common = common.await.unwrap();
     assert_eq!(common[0].code, "MERGE_REQUIRED");
 
-    let checks = core.analyze_profile(first.profile_id).await.unwrap();
+    let checks = core.analyze_profile(first.profile_id, quiet).await.unwrap();
     assert_eq!(checks[0].id, "overhaul");
     assert_eq!(checks[0].value.as_deref(), Some("Сумеречный предел, 1.0"));
     assert!(codes(&checks, "overhaul").contains(&"OVERHAUL_RECIPE_MISSING"));
@@ -296,7 +296,7 @@ async fn settings_keep_layers_and_mandatory_values() {
     };
     let again = core.create_overhaul_profile(input("Ещё одна")).await;
     for id in [copy, again.unwrap()] {
-        let checks = core.analyze_profile(id).await.unwrap();
+        let checks = core.analyze_profile(id, quiet).await.unwrap();
         assert!(!codes(&checks, "overhaul").contains(&"OVERHAUL_CONFIG_DRIFT"));
         let own = workspace
             .profile_dir(id)
@@ -304,7 +304,7 @@ async fn settings_keep_layers_and_mandatory_values() {
             .join(INI);
         assert!(fs::read_to_string(&own).unwrap().contains("scale = 2.0"));
         fs::write(own, "чужая правка").unwrap();
-        let checks = core.analyze_profile(id).await.unwrap();
+        let checks = core.analyze_profile(id, quiet).await.unwrap();
         assert!(codes(&checks, "overhaul").contains(&"OVERHAUL_CONFIG_DRIFT"));
         core.remove_profile(id).await.unwrap();
     }
@@ -329,7 +329,7 @@ async fn purpose_is_chosen_by_hand_and_addon_names_its_base() {
         .await
         .unwrap();
     let dependencies = async || {
-        let checks = core.analyze_profile(base.profile_id).await.unwrap();
+        let checks = core.analyze_profile(base.profile_id, quiet).await.unwrap();
         codes(&checks, "dependencies")
     };
     assert_eq!(dependencies().await, ["OVERHAUL_ADDON_UNKNOWN"]);
@@ -379,7 +379,7 @@ async fn purpose_is_chosen_by_hand_and_addon_names_its_base() {
     };
     let id = core.create_overhaul_profile(own).await.unwrap();
     assert!(core.overhaul(id).await.unwrap().is_none());
-    let checks = core.analyze_profile(id).await.unwrap();
+    let checks = core.analyze_profile(id, quiet).await.unwrap();
     assert_eq!(
         codes(&checks, "saves"),
         ["OVERHAUL_SAVE_ISOLATION_UNVERIFIED"]

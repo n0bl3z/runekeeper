@@ -7,6 +7,7 @@
     Issue,
     LaunchPlan,
     LaunchRequest,
+    OnProgress,
     Profile,
   } from '../lib/api/types';
   import { app, toBackendError } from '../lib/app.svelte';
@@ -55,11 +56,11 @@
     });
 
   /** Повторяется при каждом изменении выбора: старый план с новыми ответами не запустить. */
-  async function load() {
+  async function load(onprogress: OnProgress) {
     void attempt;
     const current = request;
     plan = null;
-    const result = await backend.preflight(current);
+    const result = await backend.preflight(current, onprogress);
     if (current !== request) return result.checks;
     plan = result.plan;
     warned = result.checks.some((i) => i.severity === 'warning');

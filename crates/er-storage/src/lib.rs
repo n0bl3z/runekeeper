@@ -4,8 +4,8 @@ mod db;
 mod integrity;
 mod versions;
 pub use integrity::{
-    Integrity, check_dir_chain, check_library_parent, is_link_or_reparse, is_safe_dir,
-    remove_dir_bounded, verify_files,
+    Integrity, KeptCopy, KeptOwner, check_dir_chain, check_library_parent, is_link_or_reparse,
+    is_safe_dir, kept_copies, remove_dir_bounded, remove_kept, verified_bytes, verify_files,
 };
 pub use versions::{GameRevision, RemovalPlan};
 mod overhaul;

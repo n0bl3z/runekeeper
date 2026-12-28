@@ -42,12 +42,12 @@ pub(crate) struct Source {
     cancel: Arc<AtomicBool>,
     /// UUID нового локального мода. Не меняется, пока мастер открыт.
     mod_id: Uuid,
-    state: tokio::sync::Mutex<State>,
+    pub(crate) state: tokio::sync::Mutex<State>,
 }
 
 #[derive(Default)]
-struct State {
-    inspection: Option<Inspection>,
+pub(crate) struct State {
+    pub(crate) inspection: Option<Inspection>,
     /// Релиз и вариант, по которым построена разметка.
     chosen: Option<(Release, Option<String>)>,
     /// Дробные параметры: JavaScript присылает 3.0 как целое 3.
@@ -594,7 +594,7 @@ fn chosen_by_user(basis: &str) -> Provenance {
     }
 }
 
-fn not_inspected(id: Uuid) -> Error {
+pub(crate) fn not_inspected(id: Uuid) -> Error {
     Error::new(
         "OVERHAUL_NOT_INSPECTED",
         "Источник нужно проверить заново",
@@ -616,7 +616,7 @@ impl Core {
         id
     }
 
-    fn source(&self, id: Uuid) -> Result<Arc<Source>> {
+    pub(crate) fn source(&self, id: Uuid) -> Result<Arc<Source>> {
         let found = lock(&self.sources_open).get(&id).cloned();
         found.ok_or_else(|| {
             Error::new(
@@ -643,7 +643,7 @@ impl Core {
         blocking(move || drop(source)).await
     }
 
-    async fn recipes(&self) -> Result<RecipeRegistry> {
+    pub(crate) async fn recipes(&self) -> Result<RecipeRegistry> {
         let workspace = self.workspace.clone();
         blocking(move || RecipeRegistry::open(&workspace)).await?
     }
@@ -1066,7 +1066,7 @@ impl Core {
         Ok(profile.id)
     }
 
-    async fn version(&self, mod_id: Uuid, version_id: Uuid) -> Result<ModVersion> {
+    pub(crate) async fn version(&self, mod_id: Uuid, version_id: Uuid) -> Result<ModVersion> {
         let versions = self.db.mod_versions(mod_id).await?;
         let mut versions = versions.into_iter();
         versions
@@ -1075,7 +1075,7 @@ impl Core {
     }
 
     /// Сборка, у которой есть манифест этой версии.
-    async fn donor(&self, version_id: Uuid) -> Result<Option<Profile>> {
+    pub(crate) async fn donor(&self, version_id: Uuid) -> Result<Option<Profile>> {
         let fits = |p: &Profile| {
             p.overhaul.is_some_and(|b| b.version_id == version_id)
                 && p.settings["managed"].is_object()
@@ -1089,7 +1089,15 @@ impl Core {
             return Ok(());
         }
         let files = managed(&to.settings["managed"])?.config_hashes;
-        let folder = |id| self.workspace.profile_dir(id).join("runtime-workspace");
+        // Имя папки то же, что у `config_dir` в er-launch: смена версии основы заводит новую.
+        let slot = match to.settings["config_slot"].as_str() {
+            Some(slot) => {
+                let hash: Sha256 = slot.parse()?;
+                format!("runtime-{hash}")
+            }
+            None => "runtime-workspace".into(),
+        };
+        let folder = |id| self.workspace.profile_dir(id).join(&slot);
         let (source, target) = (folder(from), folder(to.id));
         let copy = move || -> io::Result<()> {
             for name in files.keys() {

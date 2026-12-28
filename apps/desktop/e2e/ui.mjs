@@ -59,6 +59,32 @@ const screens = [
   ['downloads', '#/downloads'],
   ['settings', '#/settings'],
   ['mod-details', '#/mods/balance'],
+  [
+    'mod-damaged',
+    '#/mods/balance',
+    async (page) => {
+      await page.getByRole('button', { name: 'Проверить файлы' }).last().click();
+      await page.getByRole('button', { name: 'Восстановить из архива…' }).scrollIntoViewIfNeeded();
+    },
+  ],
+  ['dialog-version', '#/mods', click('Сменить… Большой ребаланс')],
+  [
+    'dialog-rollback',
+    '#/profiles',
+    async (page) => {
+      await click('История', 'tab')(page);
+      await page.getByRole('button', { name: 'Сравнить и откатить…' }).nth(1).click();
+      await page.getByLabel('Что вернуть').waitFor();
+    },
+  ],
+  ['dialog-remove-used', '#/mods/balance', click('Удалить версию 2.0.3…')],
+  ['dialog-remove-version', '#/mods/map-marks', click('Удалить версию 1.0…')],
+  [
+    'mods-cleanup',
+    '#/mods',
+    (page) => page.getByRole('heading', { name: 'Уборка' }).scrollIntoViewIfNeeded(),
+  ],
+  ['dialog-report', '#/doctor/heavy', click('Отчёт')],
   ['mod-long-name', '#/mods/community-fixes'],
   ['dialog-install', '#/browse', click('Установить…')],
   ['dialog-launch', '#/home', click('Играть')],
