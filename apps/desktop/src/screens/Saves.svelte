@@ -116,6 +116,7 @@
               options={[
                 { value: 'all', label: t.saves.allProfiles },
                 ...app.profiles.map((p) => ({ value: p.id, label: p.name })),
+                ...app.safeModes.map((s) => ({ value: s.copyProfileId, label: app.checkName(s) })),
                 ...(all.some((b) => b.orphaned) ? [{ value: 'lost', label: t.saves.lost }] : []),
               ]}
             />

@@ -6,6 +6,7 @@
   import Loader from '../components/Loader.svelte';
   import Locked from '../components/Locked.svelte';
   import ModVersions from '../components/ModVersions.svelte';
+  import ModDependencies from '../components/ModDependencies.svelte';
   import ModPurpose from '../components/ModPurpose.svelte';
   import InstallDialog from '../components/InstallDialog.svelte';
   import Toggle from '../components/Toggle.svelte';
@@ -126,21 +127,9 @@
           {#key mod.id}
             <ModVersions {mod} />
             <ModPurpose {mod} />
+            <ModDependencies {mod} />
           {/key}
         {/if}
-        <section class="card pad stack">
-          <h2>{t.mod.dependencies}</h2>
-          {#each mod.dependencies as d (d.name)}
-            {const present = $derived(!!d.modId && !!app.mod(d.modId)?.installed)}
-            <div class="row wrap">
-              <span class="grow dep">{d.name}</span>
-              <Badge>{t.mod.relation[d.relation]}</Badge>
-              <Badge tone={present ? 'ok' : 'warning'}>
-                {present ? t.mod.present : t.mod.absent}
-              </Badge>
-            </div>
-          {:else}<p class="muted">{t.install.noDependencies}</p>{/each}
-        </section>
         <section class="card pad stack">
           <h2>{t.mod.usedIn}</h2>
           {#each builds as profile (profile.id)}
@@ -162,18 +151,16 @@
                   checked={profile.mods.find((m) => m.modId === id)?.enabled ?? false}
                   label="{t.mods.toggle(mod.name)}: {profile.name}"
                   onchange={(on) =>
-                    app.act(() => backend.setModEnabled(profile.id, id, on), app.changed())}
+                    on
+                      ? app.act(() => backend.setModEnabled(profile.id, id, true), app.changed())
+                      : app.switchOff(profile.id, id, app.changed())}
                 />
                 <Button
                   variant="ghost"
                   small
                   icon={X}
                   label={t.mod.leave(profile.name)}
-                  onclick={() =>
-                    app.act(
-                      () => backend.removeProfileMod(profile.id, id),
-                      t.mod.left(profile.name),
-                    )}
+                  onclick={() => app.switchOff(profile.id, id, t.mod.left(profile.name), true)}
                 />
               </div>
               {const current = $derived(profile.mods.find((m) => m.modId === id)?.versionId)}
@@ -225,9 +212,6 @@
   }
   .pad {
     padding: 18px 20px;
-  }
-  .dep {
-    flex-basis: 170px;
   }
   .about {
     max-width: 70ch;

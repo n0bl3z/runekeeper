@@ -3,7 +3,7 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions|import] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions|import|safemode] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
@@ -24,10 +24,15 @@ exe="$(cat "$ctl/exe")"
 ( cd "$(dirname "$exe")" && exec -a "Z:${exe//\\//\\\\}" /bin/bash "$ctl/game.sh" "$ctl" ) &
 wait $!
 """
-GAME = """for ((i = 0; i < 3000; i++)); do [ -e "$1/stop" ] && break; sleep 0.05; done
-save="$(ls -t "@SAVES@"/rk-*.sl2 2>/dev/null | head -1)"
-grep -q launch "$1/argv" && [ -n "$save" ] && printf PROGRESS > "$save"
-exit 0
+# Имя сейва и моды игра берёт из профиля ME3. Мод из ctl/culprit её ломает: это видно по коду выхода.
+GAME = """profile="$(grep '\\.me3$' "$1/argv" | tail -1)"
+save="$(sed -n 's/^savefile = "\\(.*\\)"$/\\1/p' "$profile" 2>/dev/null)"
+code=0
+[ -e "$1/culprit" ] && grep -qF "$(cat "$1/culprit")" "$profile" && code=1
+for ((i = 0; i < 3000; i++)); do [ -e "$1/stop" ] && break; sleep 0.05; done
+[ -n "$save" ] && [ -e "@SAVES@/$save" ] && printf PROGRESS > "@SAVES@/$save"
+echo $code > "$1/result"
+exit $code
 """
 
 
@@ -1060,6 +1065,207 @@ def scenario_import(g):
     g.ok("откат к снимку вернул прежние настройки вместе с файлами")
 
 
+def main_state(g):
+    """Основной профиль целиком: запись, моды и снимки. Копия безопасного режима сюда не входит."""
+    with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
+        [row] = db.execute("SELECT * FROM profiles WHERE name = 'Мой профиль'").fetchall()
+        mods = db.execute("SELECT * FROM profile_mods WHERE profile_id = ? ORDER BY 1, 2", (row[0],)).fetchall()
+        [[snapshots]] = db.execute("SELECT count(*) FROM profile_snapshots WHERE profile_id = ?", (row[0],))
+    return hashlib.sha256(repr((row, mods)).encode()).hexdigest(), snapshots
+
+
+def enabled(g):
+    with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
+        return {name for [name] in db.execute(
+            "SELECT m.name FROM profile_mods x JOIN mod_versions v ON v.id = x.version_id JOIN mods m ON m.id = v.mod_id"
+            " JOIN profiles p ON p.id = x.profile_id WHERE x.enabled = 1 AND p.name = 'Мой профиль'")}
+
+
+def runs(g):
+    with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
+        return [json.loads(x) for [x] in db.execute("SELECT state_json FROM safe_mode_runs")]
+
+
+CHECKING = "Закройте игру и оцените, как она работала"
+
+
+def launch_step(g, first=False):
+    win = g.win
+    (g.ctl / "stop").unlink(missing_ok=True)
+    (g.ctl / "result").unlink(missing_ok=True)
+    assert not win.find("Сломано", win.BUTTON), "шаг можно оценить до запуска"
+    win.click("Запустить проверку…")
+    win.see("Запускается копия профиля")
+    if first:
+        win.choose("Аккаунт с сохранениями")
+        win.see("будет создана копия сохранения основного профиля")
+        win.check("Разрешаю копирование")
+    win.see("Команда запуска")
+    win.check("Я прочитал предупреждения")
+    if first:
+        win.shot("safe-launch")
+    win.click("Запустить игру")
+    win.see(CHECKING, 30)
+
+
+def close_game(g):
+    g.stop()
+    g.win.gone(CHECKING)
+    return "Сломано" if (g.ctl / "result").read_text().strip() == "1" else "Работает"
+
+
+def scenario_safemode(g):
+    win = g.win
+    g.first_profile()
+    g.install_engine()
+    for path, folder in (("first.zip", False), ("lantern.7z", False), ("loose-mod", True)):
+        win.click("Обзор модов")
+        win.click("Выбрать папку" if folder else "Выбрать архив")
+        win.pick(g.root / path)
+        win.see("Пересечения с профилем", 40)
+        win.click("Установить", last=True)
+        win.see("Действия: Мой профиль", 40)
+    g.until("моды не добавлены", lambda: enabled(g) == {"first", "lantern", "loose-mod"})
+
+    def link(version=None):
+        win.click("Мои моды")
+        win.click("loose-mod", ("link",))
+        win.click("Указать связь")
+        win.click("С каким модом", ("combo box",))
+        win.keys("Down", "Down", "Return")
+        if version:
+            win.click("Подходящие версии", ENTRY)
+            win.type(version)
+        win.quiet()
+        win.click("Сохранить связь")
+        win.see("указали вы")
+
+    link()
+    win.see("lantern")
+    win.shot("dependency")
+    win.click("Профили")
+    win.see("Нарушенных связей не найдено")
+    win.check("Включить мод «lantern»")
+    win.see("Без этого мода перестанут работать")
+    win.shot("impact")
+    win.click("Отмена", last=True)
+    assert "lantern" in enabled(g), "мод выключен без подтверждения"
+    win.check("Включить мод «lantern»")
+    win.click("Всё равно выключить")
+    g.until("мод не выключен", lambda: enabled(g) == {"first", "loose-mod"})
+    win.see("Включить «lantern»")
+    win.quiet()
+    win.shot("dependency-plan")
+    assert enabled(g) == {"first", "loose-mod"}, "шаг плана выполнился сам"
+    win.click("Включить", ("button", "push button"))
+    g.until("шаг плана не выполнен", lambda: "lantern" in enabled(g))
+    g.ok("зависимость указана, зависящий мод назван до выключения, шаг плана вернул мод по кнопке")
+
+    link(">=1")
+    win.click("Диагностика")
+    win.click("Зависимости", win.BUTTON)
+    win.see("Неизвестно, подходит ли: lantern")
+    win.see("Это не значит, что моды совместимы")
+    win.shot("dependency-unknown")
+    g.ok("версию-дату с диапазоном сравнить нельзя: показано «неизвестно», а не «совместимо»")
+
+    g.play(copy=True)
+    g.running()
+    g.stop()
+    g.finished()
+    main = g.own()
+    before = (main_state(g), hashlib.sha256(main.read_bytes()).hexdigest())
+    [culprit] = library(g, "lantern").values()
+    (g.ctl / "culprit").write_text(str(culprit))
+
+    win.quiet()
+    win.click("Диагностика")
+    win.click("Безопасный режим")
+    win.see("Основной профиль и его сохранение не меняются")
+    win.shot("safe-start")
+    assert not runs(g), "проверка началась без подтверждения"
+    win.click("Начать проверку")
+    win.see("Включены все моды")
+    win.see("Запустите этот шаг и закройте игру")
+    win.shot("safe-step")
+    assert (g.ctl / "argv").read_text().count(main.name) == 0
+
+    launch_step(g, first=True)
+    assert not win.find("Отменить проверку", win.BUTTON), "проверку можно отменить во время игры"
+    win.see("Идёт проверочный запуск")
+    win.shot("safe-running")
+    verdict = close_game(g)
+    assert verdict == "Сломано", verdict
+    win.quiet()
+    win.click(verdict)
+    win.see("Шаг 2")
+    win.see("Моды выключены")
+    g.ok("безопасный режим: копия запущена с согласием, во время игры действия закрыты, сбой повторился")
+
+    # Первый перезапуск — после игры, до оценки. Второй — посреди игры.
+    launch_step(g)
+    verdict = close_game(g)
+    assert verdict == "Работает", verdict
+    win.crash()
+    win.start()
+    win.see("Безопасный режим не закончен", 40)
+    win.shot("safe-restart")
+    win.click("Продолжить проверку")
+    win.see("Шаг 2")
+    assert len(runs(g)[0]["trials"]) == 1
+    win.click(verdict)
+    win.see("Шаг 3")
+    launch_step(g)
+    win.crash()
+    win.start()
+    win.see(CHECKING, 40)
+    win.click("Диагностика")
+    verdict = close_game(g)
+    win.click("Продолжить проверку")
+    win.see("Шаг 3")
+    win.click(verdict)
+    win.see("Шаг 4")
+    g.ok("приложение убито до оценки и посреди игры: поиск продолжен с того же шага")
+
+    win.click("Мои моды")
+    win.click("lantern", ("link",))
+    win.see("Мод участвует в безопасном режиме")
+    win.click("Удалить версию")
+    win.see("Удалить нельзя: версия ещё используется")
+    win.see("Проверка: Мой профиль")
+    win.shot("safe-library")
+    win.keys("Escape")
+    win.click("Диагностика")
+    win.click("Продолжить проверку")
+    for number in range(4, 12):
+        if "Вероятная причина" in win.text():
+            break
+        launch_step(g)
+        verdict = close_game(g)
+        win.quiet()
+        win.click(verdict)
+        g.until("ответ не записан", lambda: len(runs(g)[0]["trials"]) == number)
+        time.sleep(1)
+    win.see("Вероятная причина: lantern")
+    win.quiet()
+    win.shot("safe-found")
+    g.ok(f"причина найдена верно за {len(runs(g)[0]['trials'])} запусков")
+
+    [copy] = [p for p in g.saves.glob("rk-*.sl2") if p != main]
+    assert (main_state(g), hashlib.sha256(main.read_bytes()).hexdigest()) == before, "основной профиль изменился"
+    win.click("Завершить проверку")
+    win.see("Завершить проверку?")
+    assert copy.exists(), "сейв удалён без подтверждения"
+    win.click("Завершить проверку", last=True)
+    g.until("проверка не закрыта", lambda: not runs(g))
+    win.see("Проверки сборки", 40)
+    assert not copy.exists() and library_profiles(g) == [("Мой профиль",)], library_profiles(g)
+    after = (main_state(g), hashlib.sha256(main.read_bytes()).hexdigest())
+    assert after == before, (before, after)
+    print(f"основной профиль {after[0][0][:16]}, сейв {after[1][:16]}: до и после одинаковы")
+    g.ok("завершение: копия и тестовый сейв убраны, основной профиль и сейв совпали по SHA-256")
+
+
 def library_profiles(g):
     with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
         return db.execute("SELECT name FROM profiles").fetchall()
@@ -1080,7 +1286,7 @@ def inside(root, scenario):
         g.isolation()
         {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside,
          "overhaul": scenario_overhaul, "versions": scenario_versions,
-         "import": scenario_import}[scenario](g)
+         "import": scenario_import, "safemode": scenario_safemode}[scenario](g)
         g.private()
         g.originals()
         print(f"{scenario}: пройдено", flush=True)
@@ -1101,7 +1307,7 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
         parser.add_argument("scenario", nargs="?", default="gate", 
-                            choices=["gate", "failures", "outside", "overhaul", "versions", "import"])
+                            choices=["gate", "failures", "outside", "overhaul", "versions", "import", "safemode"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
         sys.exit(host(parser.parse_args()))

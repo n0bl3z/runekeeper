@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use er_core::{EngineStatus, EngineVersion, Sha256};
+use er_core::{EngineStatus, EngineVersion, Relation, Sha256, search::Verdict};
 use er_launch::{LaunchRequest, Launcher, Timing};
 use flate2::{Compression, write::GzEncoder};
 use uuid::Uuid;
@@ -20,6 +20,7 @@ use super::*;
 use crate::{
     engine::{self, Release},
     play::Emit,
+    safe_mode::DependencyInput,
     views::SessionView,
 };
 
@@ -468,6 +469,200 @@ async fn installation_outside_steam_is_for_mods_only() {
     );
     let emit: Emit = Arc::new(|_| {});
     assert!(core.start_session(&request, emit).await.is_err());
+    // Безопасный режим этот запрет не обходит.
+    let run = core.start_safe_mode(id).await.unwrap().run;
+    let request = LaunchRequest {
+        profile_id: run.copy_profile_id,
+        ..request
+    };
+    let found = core.preflight(&request, quiet).await.unwrap();
+    assert!(found.plan.is_none());
+    assert!(
+        found
+            .checks
+            .iter()
+            .any(|c| c.code == "LAUNCH_NOT_SUPPORTED")
+    );
+    core.finish_safe_mode(run.id, false).await.unwrap();
+}
+
+fn link(relation: Relation, mod_id: Option<Uuid>, name: &str, range: &str) -> DependencyInput {
+    DependencyInput {
+        relation,
+        mod_id,
+        name: name.into(),
+        version_range: Some(range.into()),
+    }
+}
+
+#[tokio::test]
+async fn dependencies_are_edited_by_hand_and_shown_before_a_change() {
+    let _one = ONE_GAME.lock().await;
+    let fx = installed();
+    let core = open(&fx).await.unwrap();
+    let id = profile(&core, "П").await.unwrap();
+    let (a, av) = install(&core, &zip(&fx, "a.zip", &[("parts/a", "1")]), "А").await;
+    let (b, bv) = install(&core, &zip(&fx, "b.zip", &[("parts/b", "1")]), "Б").await;
+    core.set_profile_mod(id, a, av).await.unwrap();
+
+    use Relation::*;
+    for (item, code) in [
+        (link(Required, Some(a), "", ""), "INVALID_VALUE"),
+        (link(Required, None, "  ", ""), "INVALID_VALUE"),
+        (link(LoadAfter, None, "В", ""), "INVALID_VALUE"),
+        (link(Required, Some(b), "", "новее"), "INVALID_VALUE"),
+        (link(Required, Some(id), "", ""), "NOT_FOUND"),
+    ] {
+        assert_eq!(core.add_dependency(av, item).await.unwrap_err().code, code);
+    }
+    core.add_dependency(av, link(Required, None, " В ", ""))
+        .await
+        .unwrap();
+    core.add_dependency(av, link(Required, Some(b), "", ">=2"))
+        .await
+        .unwrap();
+    // Та же связь с другим диапазоном заменяет прежнюю.
+    core.add_dependency(av, link(Required, Some(b), "", " "))
+        .await
+        .unwrap();
+    assert_eq!(core.db.dependencies(av).await.unwrap().len(), 2);
+    let plan = json!(core.resolve_dependencies(id).await.unwrap());
+    assert_eq!(
+        plan["steps"][0],
+        json!({"kind": "add", "modId": b, "versionId": bv})
+    );
+    assert_eq!(plan["steps"][1]["kind"], "install");
+    assert_eq!(plan["missing"][0]["subject"], "В");
+    assert_eq!(
+        core.db.profile(id).await.unwrap().mods.len(),
+        1,
+        "план ничего не меняет"
+    );
+
+    core.remove_dependency(av, link(Required, None, "В", ""))
+        .await
+        .unwrap();
+    let gone = core
+        .remove_dependency(av, link(Required, None, "В", ""))
+        .await;
+    assert_eq!(gone.unwrap_err().code, "NOT_FOUND");
+    core.set_profile_mod(id, b, bv).await.unwrap();
+    let impact = core.disable_impact(id, b).await.unwrap();
+    assert_eq!(
+        (impact[0].code, &impact[0].mod_ids),
+        ("DEPENDENTS_AFFECTED", &vec![a])
+    );
+    assert!(core.disable_impact(id, a).await.unwrap().is_empty());
+    let removal = core.plan_removal(bv, quiet).await.unwrap();
+    assert_eq!(removal.impact[0].mod_ids, [a]);
+
+    core.add_dependency(av, link(LoadAfter, Some(b), "", ""))
+        .await
+        .unwrap();
+    let checks = core.analyze_profile(id, quiet).await.unwrap();
+    assert_eq!(codes(&checks, "dependencies"), ["LOAD_ORDER_VIOLATION"]);
+}
+
+#[tokio::test]
+async fn safe_mode_continues_after_restart_and_leaves_the_profile_alone() {
+    let env = Env::new().await;
+    let core = &env.core;
+    let (a, av) = install(core, &zip(&env.fx, "a.zip", &[("parts/a", "1")]), "А").await;
+    let (b, bv) = install(core, &zip(&env.fx, "b.zip", &[("parts/b", "1")]), "Б").await;
+    for (id, version) in [(a, av), (b, bv)] {
+        core.set_profile_mod(env.modded, id, version).await.unwrap();
+    }
+    common::write(env.own_save(), "ОСНОВНОЙ");
+    let before = core.db.profile(env.modded).await.unwrap();
+    let vanilla = core.start_safe_mode(env.vanilla).await.unwrap_err();
+    assert_eq!(vanilla.code, "SAFE_MODE_UNAVAILABLE");
+
+    let run = core.start_safe_mode(env.modded).await.unwrap();
+    let view = json!(run);
+    assert_eq!(view["sourceProfileId"], json!(env.modded));
+    assert_eq!(view["step"]["stage"], "all_mods");
+    assert_eq!(
+        (view["mods"].clone(), view["launched"].clone()),
+        (json!([a, b]), json!(false))
+    );
+    assert_eq!(
+        core.profiles().await.unwrap().profiles.len(),
+        2,
+        "копия видна в профилях"
+    );
+    let id = run.run.id;
+    let early = core.rate_safe_mode(id, Verdict::Broken).await.unwrap_err();
+    assert_eq!(early.code, "SAFE_MODE_NOT_LAUNCHED");
+    let edit = core
+        .add_dependency(av, link(Relation::Required, Some(b), "", ""))
+        .await;
+    assert_eq!(edit.unwrap_err().code, "SAFE_MODE_ACTIVE");
+
+    let copy = run.run.copy_profile_id;
+    let mut core = env.core.clone();
+    // Ломает мод А: все → без модов → половина → без подозреваемого.
+    for (on, verdict) in [
+        (vec![a, b], Verdict::Broken),
+        (vec![], Verdict::Works),
+        (vec![a], Verdict::Broken),
+        (vec![b], Verdict::Works),
+    ] {
+        let shown = core.safe_modes().await.unwrap().remove(0);
+        let step = shown.run.step.unwrap();
+        assert!(!shown.launched);
+        assert!(
+            step.enabled
+                .iter()
+                .eq(on.iter().collect::<std::collections::BTreeSet<_>>())
+        );
+        let _ = fs::remove_file(env.ctl.join("stop"));
+        env.seen.lock().unwrap().clear();
+        core.start_session(&env.request(copy), env.emit())
+            .await
+            .unwrap();
+        env.until("running").await;
+        assert!(
+            !core.safe_modes().await.unwrap()[0].launched,
+            "игра ещё идёт"
+        );
+        let busy = core.finish_safe_mode(id, false).await.unwrap_err();
+        assert!(
+            ["SESSION_ACTIVE", "GAME_RUNNING"].contains(&busy.code),
+            "{busy:?}"
+        );
+        env.stop();
+        env.until("completed").await;
+        // Перезапуск между выходом из игры и оценкой.
+        core = Arc::new(quick(&env.fx).await);
+        core.recover_sessions(env.emit()).await.unwrap();
+        assert!(core.recover_safe_mode().await.unwrap().is_empty());
+        assert!(core.safe_modes().await.unwrap()[0].launched);
+        core.rate_safe_mode(id, verdict).await.unwrap();
+    }
+    let done = json!(core.safe_modes().await.unwrap().remove(0));
+    assert_eq!(done["step"], Value::Null);
+    assert_eq!(
+        done["outcome"],
+        json!({"kind": "suspect", "modId": a, "dependencies": []})
+    );
+
+    // Уборку прервали: тестовый сейв недоступен.
+    let away = env.saves.with_file_name("away");
+    fs::rename(&env.saves, &away).unwrap();
+    let lost = core.finish_safe_mode(id, false).await.unwrap_err();
+    assert_eq!(lost.code, "SAFE_MODE_SAVE_UNAVAILABLE");
+    assert!(core.safe_modes().await.unwrap()[0].run.closing);
+    let again = core.recover_safe_mode().await.unwrap();
+    assert_eq!(again[0].code, "SAFE_MODE_SAVE_UNAVAILABLE");
+    fs::rename(&away, &env.saves).unwrap();
+    assert!(core.recover_safe_mode().await.unwrap().is_empty());
+    assert!(core.safe_modes().await.unwrap().is_empty());
+
+    assert_eq!(core.db.profile(env.modded).await.unwrap(), before);
+    assert_eq!(fs::read_to_string(env.own_save()).unwrap(), "ОСНОВНОЙ");
+    assert_eq!(fs::read(env.saves.join("ER0000.sl2")).unwrap(), b"VANILLA");
+    let left = fs::read_dir(&env.saves).unwrap().count();
+    assert_eq!(left, 2, "тестовый сейв не убран");
 }
 
 /// Настоящий Steam недостижим из теста: все пути поиска ведут во временную папку.

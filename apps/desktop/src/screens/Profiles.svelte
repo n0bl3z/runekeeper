@@ -5,6 +5,7 @@
   import Button from '../components/Button.svelte';
   import Confirm from '../components/Confirm.svelte';
   import Cover from '../components/Cover.svelte';
+  import DependencyPlan from '../components/DependencyPlan.svelte';
   import Empty from '../components/Empty.svelte';
   import LaunchDialog from '../components/LaunchDialog.svelte';
   import Loader from '../components/Loader.svelte';
@@ -187,6 +188,7 @@
                 <div class="table">
                   <Locked profileId={selected.id}><ModTable profile={selected} /></Locked>
                 </div>
+                <DependencyPlan profile={selected} />
               {:else}
                 <Empty
                   icon={Layers}

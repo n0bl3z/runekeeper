@@ -28,6 +28,7 @@
 | `apps/desktop/src-tauri/src/core.rs` | операции приложения поверх crates, без Tauri: игра, профили, моды, диагностика |
 | `apps/desktop/src-tauri/src/play.rs` | то же для ME3, запуска, сессий, лога и копий сохранений |
 | `apps/desktop/src-tauri/src/overhaul.rs` | мастер большого мода, сборка из установленного, назначение, цель дополнения, сравнение основ, причины из манифеста |
+| `apps/desktop/src-tauri/src/safe_mode.rs` | связи модов, план зависимостей и безопасный режим для окна |
 | `apps/desktop/src-tauri/src/recipes.rs` | предпросмотр и сохранение чужого рецепта |
 | `apps/desktop/src-tauri/src/tests/overhaul.rs` | то же на вымышленных релизах; их же берёт gate |
 | `apps/desktop/src-tauri/src/engine.rs` | адрес, хеш, загрузка и распаковка закреплённой ME3 |
@@ -47,7 +48,7 @@
 | `apps/desktop/src/lib/i18n/ru.ts` | все строки интерфейса |
 | `apps/desktop/src/styles/tokens.css` | цвета, кегли, отступы |
 | `apps/desktop/e2e/ui.mjs` | проверка собранного UI в Chromium и снимки |
-| `apps/desktop/e2e/gate.py` | gate MVP, сбои, большие моды (`overhaul`), версии (`versions`) и импорт (`import`): release-сборка под Xvfb в песочнице |
+| `apps/desktop/e2e/gate.py` | gate MVP, сбои, большие моды (`overhaul`), версии (`versions`), импорт (`import`) и безопасный режим (`safemode`): release-сборка под Xvfb в песочнице |
 | `docs/DESIGN.md`, `docs/ui-screenshots/` | правила дизайна и снимки экранов |
 | `.github/workflows/ci.yml` | UI и Rust на Linux и Windows; ещё не запускался |
 | `docs/ui-reference/` | макеты; не менять |
@@ -83,7 +84,7 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 - **`prepare_launch` — не разрешение на запуск.** Он не проверяет файлы игры, сейв, активную сессию и то, знает ли Steam игру. Всё это делает `Launcher::preflight`, который вызывает его сам. Vanilla здесь получает отказ, потому что ME3 для неё не нужен.
 - **`EngineVersion::path`** — папка распакованного дистрибутива ME3, внутри неё `bin/me3`. `target` — `linux-amd64` или `windows-amd64`, `artifact_hash` — SHA-256 архива.
 - **`analyze_profile(&profile)`** принимает и несохранённый профиль: для `previewInstall` добавить мод в копию в памяти.
-- **`set_dependencies`** пока никто не вызывает: импорт ZIP зависимостей не знает. Если `mod_id` пуст, обязательная зависимость считается отсутствующей, а несовместимость не проверяется.
+- **`set_dependencies`** вызывает только правка связей на странице мода (`safe_mode.rs`): импорт зависимостей не знает. Если `mod_id` пуст, обязательная зависимость считается отсутствующей, а несовместимость не проверяется.
 - **Удаление профиля** убирает запись, снапшоты и историю сессий. Папка `profile_dir`, моды и резервные копии с их записями остаются, об этом нужно сказать пользователю. Профиль незавершённой сессии нельзя изменить или удалить: `PROFILE_IN_SESSION`.
 
 ## Приложение: команды и события
@@ -255,37 +256,39 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 
 ## C03 — зависимости и safe mode
 
-Готово ядро, без команд Tauri и UI. Код — в `er-core`, `er-storage`, `er-launch`.
+Подключено к приложению: команды в `src-tauri/src/safe_mode.rs`, экран `SafeMode.svelte`, [проверки](testing/C03.md). Правила — в `er-core`, `er-storage`, `er-launch`.
 
 ### Зависимости
 
-| Предлагаемая команда | Ядро и данные для UI |
+| Команда | Ядро и данные для UI |
 |---|---|
 | `resolve_dependencies(profileId)` | `db.resolve_dependencies(&profile)` → `DependencyPlan`: `steps`, `missing`, `conflicts`, `cycles`, `unknown`. Профиль можно передать ещё не сохранённый. Ничего не меняет. |
 | `disable_impact(profileId, modId)` | `db.disable_impact(..)` → список `Issue`. Вызвать до `set_mod_enabled(false)` и до удаления мода из профиля, показать `modIds`. |
-| `removal_impact(versionId)` | `db.removal_impact(..)` → то же до `remove_version`: кто в библиотеке останется без подходящей версии. |
+| `plan_version_removal(versionId)` | Поле `impact` — `db.removal_impact(..)`: кто в библиотеке останется без подходящей версии. |
+| `add_dependency(versionId, item)`, `remove_dependency(versionId, item)` | `item`: `relation`, `modId`, `name`, `versionRange`. Своя связь определяется отношением и модом: повтор заменяет её. Связи автора и рецепта не меняются. `SAFE_MODE_ACTIVE`, если мод участвует в открытой проверке. |
 
 - **Шаги** (`kind`): `enable {modId}`, `add {modId, versionId}`, `switch_version {modId, from, to}`, `install {name, modId, versionLabel, versionRange}`, `reorder {modIds}`. Каждый выполняется обычной командой по отдельному решению пользователя. `modIds` в `reorder` — полный порядок после остальных шагов, для `set_load_order`.
 - **Списки замечаний** описывают то, что останется после шагов. Пустые списки не означают совместимость.
-- **Новые коды**, все предупреждения: `DEPENDENCY_UNKNOWN`, `DEPENDENCY_CYCLE`, `LOAD_ORDER_VIOLATION`, `LOAD_ORDER_CYCLE`. Они приходят и в `preflight`, `analyze_profile`. Их нужно добавить в `section()` (`apps/desktop/src-tauri/src/core.rs:188`): сейчас они попадут в раздел «Среда». `DEPENDENTS_AFFECTED` и `DEPENDENTS_UNKNOWN` приходят только из двух команд выше.
+- **Новые коды**, все предупреждения: `DEPENDENCY_UNKNOWN`, `DEPENDENCY_CYCLE`, `LOAD_ORDER_VIOLATION`, `LOAD_ORDER_CYCLE`. Они приходят и в `preflight`, `analyze_profile`. В `section()` (`core.rs`) они отнесены к зависимостям. `DEPENDENTS_AFFECTED` и `DEPENDENTS_UNKNOWN` приходят только из двух команд выше.
 - **`Dependency`** получил `version_range` (`>=1.2, <2`) и `conditions`: `mod_active {mod_id}`, `game_version {range}` (FILEVERSION игры), `unverified {text}`. Отношения `load_before` и `load_after`. В JSON пустые поля не выводятся.
 
 ### Safe mode
 
-| Предлагаемая команда | Ядро и данные для UI |
+| Команда | Ядро и данные для UI |
 |---|---|
 | `start_safe_mode(profileId)` | `launcher.start_safe_mode(..)` → `SafeModeRun`: `id`, `sourceProfileId`, `copyProfileId`, `closing`, `step`, `outcome`, `trials`. Игру не запускает. |
-| `list_safe_modes()` | `db.safe_mode_runs()`. После перезапуска поиск продолжается отсюда. |
+| `list_safe_modes()` | `db.safe_mode_runs()` и поля для окна: `name`, `installationId`, `overhaul`, `mods` (порядок загрузки) и `launched` — шаг можно оценить (`db.safe_mode_launched`). После перезапуска поиск продолжается отсюда. |
 | проверка и запуск шага | Обычные `preflight` и `start_session` с `profileId = copyProfileId`. Состав копии уже соответствует `step`. |
 | `rate_safe_mode(id, verdict)` | `db.rate_safe_mode(..)`, `works` / `broken` / `unclear`. Только после завершённой сессии этого шага, иначе `SAFE_MODE_NOT_LAUNCHED`. |
 | `set_safe_mode_group(id, modIds)` | `db.set_safe_mode_group(..)`: следующим шагом отключить группу. Зависящие от неё моды отключатся тоже, см. `step.disabled`. Пустой список возвращает обычный порядок. |
 | `finish_safe_mode(id, leaveSave)` | `launcher.finish_safe_mode(..)`: и завершение, и отмена. `leaveSave: true` — только по явному решению после `SAFE_MODE_SAVE_UNAVAILABLE`. |
 
-- **При старте приложения** после `launcher.recover` вызвать `launcher.recover_safe_mode()`: он заканчивает прерванную уборку и возвращает причины, если не смог.
+- **При старте приложения** `get_app_info` после `recover_sessions` вызывает `recover_safe_mode`: он заканчивает прерванную уборку и возвращает причины, если не смог.
 - **`step.stage`:** `all_mods`, `no_mods`, `narrow`, `suspects_only`, `without_suspect`, `custom`. `step` равен `null`, когда поиск закончен.
 - **`outcome.kind`:** `not_reproduced`, `not_in_mods`, `suspect {modId, dependencies}`, `undetermined {reason, suspects}`. `reason`: `combination`, `several_causes`, `unclear_answers`. `suspect` называть вероятной причиной, а `undetermined` — неопределённым результатом, а не списком виновников.
 - **Тестовый сейв** начинается с копии сейва основного профиля, если он есть, иначе с `ER0000.sl2`. В плане появилось поле `copiesProfileSave` с именем файла. Согласие прежнее: `FIRST_COPY_CONFIRMATION` и `confirmFirstCopy`. Текст в словаре по этому коду говорит об обычном сейве: для копии показывать `message` из ядра.
 - **`profile_views()` копию не показывает,** `profiles()` и `plan_version_removal` — показывают. Пока проверка открыта, она удерживает версии модов, установку и среду от удаления.
+- **В интерфейсе** открытые проверки лежат в `app.safeModes`, адрес экрана — `#/doctor/<id проверки>`. `app.checkOf(profileId)` находит проверку по копии, `app.switchOff()` выключает мод через предупреждение о зависящих. `LaunchDialog` с `check` запускает копию.
 - Проверка: `cargo test -p er-core` и `cargo test -p er-launch --test session safe_mode`.
 
 ## Импорт: 7z, папка, рецепт, правка сборки

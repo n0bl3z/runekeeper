@@ -5,15 +5,18 @@ import {
   type Feature,
   type Id,
   type Installation,
+  type Issue,
   type Mod,
   type Profile,
   type RecipePreview,
   type Runtime,
+  type SafeMode,
   type Session,
   type Settings,
   type VersionChange,
 } from './api/types';
 import { t } from './i18n';
+import { href } from './router.svelte';
 import { errorText, issueText } from './text';
 
 export interface Toast {
@@ -45,6 +48,8 @@ class AppState {
   toasts = $state<Toast[]>([]);
   /** Незавершённые сессии. */
   sessions = $state<Session[]>([]);
+  /** Открытые проверки безопасного режима. */
+  safeModes = $state.raw<SafeMode[]>([]);
   /** Последний неудачный запуск, пока его не сменит новый. */
   failure = $state<Session | null>(null);
   /** Окна, которые открываются с разных экранов. */
@@ -60,6 +65,14 @@ class AppState {
   baseConflict = $state<{ profileId: Id; modId: Id } | null>(null);
   /** Смена версии или откат: разница и последствия показываются до изменения. */
   changing = $state<{ profileId: Id; change: VersionChange } | null>(null);
+  /** Кого затронет выключение мода: показывается до изменения. */
+  impact = $state.raw<{
+    profileId: Id;
+    modId: Id;
+    remove: boolean;
+    done: string;
+    issues: Issue[];
+  } | null>(null);
   /** Растёт после каждого изменения: по нему экраны перечитывают свои данные. */
   revision = $state(0);
   #toastId = 0;
@@ -73,8 +86,22 @@ class AppState {
   recovering = $derived(this.sessions.filter((s) => s.needsRecovery));
 
   sessionOf = (profileId: Id) => this.sessions.find((s) => s.profileId === profileId);
-  nameOf = (profileId: Id) =>
-    this.profiles.find((p) => p.id === profileId)?.name ?? t.common.unknown;
+  /** Проверка, для которой создана эта копия профиля. */
+  checkOf = (profileId: Id) => this.safeModes.find((s) => s.copyProfileId === profileId);
+  nameOf = (profileId: Id): string => {
+    const own = this.profiles.find((p) => p.id === profileId)?.name;
+    const check = this.checkOf(profileId);
+    return own ?? (check ? this.checkName(check) : t.common.unknown);
+  };
+  checkName = ({ sourceProfileId, name }: SafeMode) => {
+    const source = this.profiles.find((p) => p.id === sourceProfileId);
+    return source ? t.safe.nameOf(source.name) : name;
+  };
+  /** Страница профиля или проверки, которой он принадлежит. */
+  linkOf = (profileId: Id) => {
+    const check = this.checkOf(profileId);
+    return check ? href('doctor', check.id) : href('profiles', profileId);
+  };
   /** Почему профиль сейчас нельзя менять. */
   lockReason = (profileId: Id) => {
     const session = this.sessionOf(profileId);
@@ -140,6 +167,26 @@ class AppState {
     return !!added && !conflict;
   }
 
+  /** Выключает мод или убирает его из профиля. Если от него зависят другие, сначала покажет их. */
+  async switchOff(profileId: Id, modId: Id, done: string, remove = false) {
+    try {
+      const issues = await backend.disableImpact(profileId, modId);
+      if (issues.length) this.impact = { profileId, modId, remove, done, issues };
+      else await this.applySwitchOff({ profileId, modId, remove, done });
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  applySwitchOff = (x: { profileId: Id; modId: Id; remove: boolean; done: string }) =>
+    this.act(
+      () =>
+        x.remove
+          ? backend.removeProfileMod(x.profileId, x.modId)
+          : backend.setModEnabled(x.profileId, x.modId, false),
+      x.done,
+    );
+
   /** Сообщение об изменении: в браузере напоминает, что данные ненастоящие. */
   changed = () => (this.info?.demo ? t.common.demoChanged : t.common.changed);
 
@@ -187,7 +234,9 @@ class AppState {
   /** Итог сессии. Причину отказа до старта показывает окно запуска. */
   showFinished(list: Session[]) {
     for (const session of list) {
-      if (session.status === 'completed') {
+      // Сбой проверочного запуска ожидаем: его оценивает человек.
+      if (this.checkOf(session.profileId)) this.notify(t.safe.sessionDone);
+      else if (session.status === 'completed') {
         this.failure = null;
         this.notify(t.session.done);
       } else if (session.errorCode && t.session.outcomes.includes(session.errorCode)) {
@@ -216,13 +265,14 @@ class AppState {
   async #refresh() {
     const id = ++this.#refreshId;
     const events = this.#sessionEvents;
-    const [settings, installations, runtimes, list, mods, sessions] = await Promise.all([
+    const [settings, installations, runtimes, list, mods, sessions, safeModes] = await Promise.all([
       backend.getSettings(),
       backend.listInstallations(),
       backend.listRuntimes(),
       backend.listProfiles(),
       backend.listMods(),
       backend.listSessions(),
+      backend.listSafeModes(),
     ]);
     // Более поздний запрос уже принёс или принесёт свежие данные.
     if (id !== this.#refreshId) return;
@@ -233,6 +283,7 @@ class AppState {
       profiles: list.profiles,
       activeId: list.activeId,
       mods,
+      safeModes,
     });
     // Событие новее ответа, который собирали одновременно с ним.
     if (events === this.#sessionEvents) this.sessions = sessions;

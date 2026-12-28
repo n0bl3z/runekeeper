@@ -43,6 +43,11 @@ type RawProfile = Omit<Profile, 'template' | 'cover' | 'history'> & {
   template: Template | null;
   history: Omit<Snapshot, 'reason'>[];
 };
+interface RawDependency extends Pick<Dependency, 'name' | 'relation' | 'evidence'> {
+  mod_id: Id | null;
+  version_label: string | null;
+  version_range?: string;
+}
 interface RawMod {
   id: Id;
   name: string;
@@ -58,7 +63,7 @@ interface RawMod {
     managed: boolean;
     folder: boolean;
     addonTarget: AddonTarget | null;
-    dependencies: { name: string; mod_id: Id | null; relation: Dependency['relation'] }[];
+    dependencies: RawDependency[];
   }[];
 }
 
@@ -109,6 +114,14 @@ const toProfile = (raw: RawProfile): Profile => {
   };
 };
 
+const toDependency = ({ mod_id, version_label, version_range, ...raw }: RawDependency) => ({
+  name: raw.name,
+  relation: raw.relation,
+  evidence: raw.evidence,
+  modId: mod_id,
+  versions: [version_label, version_range].filter(Boolean).join(', ') || null,
+});
+
 function toMod({ versions, ...raw }: RawMod): Mod {
   const [latest] = versions;
   const from = !latest.sourceFile
@@ -121,23 +134,20 @@ function toMod({ versions, ...raw }: RawMod): Mod {
     summary: from,
     description: from,
     version: latest.label,
-    versions: versions.map(({ id, label, installedAt, managed, folder, addonTarget }) => ({
-      id,
-      label,
-      installedAt: toIso(installedAt),
-      managed,
-      folder,
-      addonTarget,
+    versions: versions.map((v) => ({
+      id: v.id,
+      label: v.label,
+      installedAt: toIso(v.installedAt),
+      managed: v.managed,
+      folder: v.folder,
+      addonTarget: v.addonTarget,
+      dependencies: v.dependencies.map(toDependency),
     })),
     gameVersion: null,
     compatibility: latest.compatibility,
     categories: [],
     cover: coverOf(raw.id),
-    dependencies: latest.dependencies.map(({ name, mod_id, relation }) => ({
-      name,
-      modId: mod_id,
-      relation,
-    })),
+    dependencies: latest.dependencies.map(toDependency),
     sizeBytes: null,
     downloads: null,
     updatedAt: toIso(latest.installedAt),
@@ -282,6 +292,15 @@ export const createTauriBackend = (): Backend => ({
   compareBases: (profileId, versionId) => call('compare_bases', { profileId, versionId }),
   classifyMod: (modId, kind) => call('classify_mod', { modId, kind }),
   setAddonTarget: (versionId, target) => call('set_addon_target', { versionId, target }),
+  resolveDependencies: (profileId) => call('resolve_dependencies', { profileId }),
+  disableImpact: (profileId, modId) => call('disable_impact', { profileId, modId }),
+  addDependency: (versionId, item) => call('add_dependency', { versionId, item }),
+  removeDependency: (versionId, item) => call('remove_dependency', { versionId, item }),
+  listSafeModes: () => call('list_safe_modes'),
+  startSafeMode: (profileId) => call('start_safe_mode', { profileId }),
+  rateSafeMode: (id, verdict) => call('rate_safe_mode', { id, verdict }),
+  setSafeModeGroup: (id, modIds) => call('set_safe_mode_group', { id, modIds }),
+  finishSafeMode: (id, leaveSave) => call('finish_safe_mode', { id, leaveSave }),
   // Загрузок приложение ещё не ведёт: список честно пуст.
   listDownloads: async () => [],
   onChanged: (listener) => void listen('installation/changed', listener),

@@ -212,6 +212,43 @@ const screens = [
       await click('Удалить профиль…', 'menuitem')(page);
     },
   ],
+  ['doctor-dependencies', '#/doctor/heavy', click(/^Зависимости/)],
+  [
+    'profile-dependencies',
+    '#/profiles/heavy',
+    (page) => page.getByText('знает только указанные связи').scrollIntoViewIfNeeded(),
+  ],
+  [
+    'dialog-impact',
+    '#/profiles',
+    (page) => page.getByRole('checkbox', { name: 'Включить мод «UI Tweaks»' }).click(),
+  ],
+  [
+    'mod-dependencies',
+    '#/mods/map-marks',
+    async (page) => {
+      await click('Указать связь')(page);
+      await page.getByRole('button', { name: 'Сохранить связь' }).scrollIntoViewIfNeeded();
+    },
+  ],
+  ['dialog-safe-mode', '#/doctor', click('Безопасный режим')],
+  ['dialog-safe-mode-closed', '#/doctor/dusk', click('Безопасный режим')],
+  ['doctor-safe-mode-open', '?demo=safe-mode#/doctor'],
+  ['safe-mode-step', '?demo=safe-mode#/doctor/check-step'],
+  [
+    'safe-mode-group',
+    '?demo=safe-mode#/doctor/check-step',
+    async (page) => {
+      await page.getByText('Отключить группу вручную').click();
+      await page.getByRole('checkbox', { name: 'Выключить в проверке «UI Tweaks»' }).click();
+      await page.getByRole('button', { name: 'Проверить без выбранных' }).scrollIntoViewIfNeeded();
+    },
+  ],
+  ['safe-mode-found', '?demo=safe-mode#/doctor/check-found'],
+  ['safe-mode-unsure', '?demo=safe-mode#/doctor/check-unsure'],
+  ['safe-mode-closing', '?demo=safe-mode#/doctor/check-closing'],
+  ['dialog-safe-launch', '?demo=safe-mode#/doctor/check-step', click(/^Запустить ещё раз/)],
+  ['dialog-safe-finish', '?demo=safe-mode#/doctor/check-step', click('Отменить проверку…')],
   ['search', '#/home', (page) => page.keyboard.press('Control+k')],
   ['welcome', '?demo=first-run', click('Найти игру')],
   ['empty-home', '?demo=empty#/home'],

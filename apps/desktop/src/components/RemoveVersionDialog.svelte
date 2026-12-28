@@ -12,11 +12,12 @@
   import { app, toBackendError } from '../lib/app.svelte';
   import { formatDateTime, formatSize } from '../lib/format';
   import { t } from '../lib/i18n';
-  import { go, href } from '../lib/router.svelte';
+  import { go } from '../lib/router.svelte';
   import { errorText, issueText } from '../lib/text';
   import Button from './Button.svelte';
   import Dialog from './Dialog.svelte';
   import FileNames from './FileNames.svelte';
+  import ImpactList from './ImpactList.svelte';
   import Loader from './Loader.svelte';
   import Notice from './Notice.svelte';
   import Progress from './Progress.svelte';
@@ -77,6 +78,7 @@
           {#if found.files}
             <p>{t.removal.body(found.fileCount, formatSize(found.sizeBytes))}</p>
             <p class="muted">{t.removal.free}</p>
+            <ImpactList issues={found.impact} onleave={onclose} />
             {#if found.files.extra.total || found.files.changed.total}
               <Notice tone="warning">
                 <strong>{t.removal.foreign}</strong>
@@ -95,7 +97,7 @@
                 <ul>
                   {#each found.profiles as id (id)}
                     <li>
-                      <a href={href('profiles', id)} onclick={onclose}>{app.nameOf(id)}</a>
+                      <a href={app.linkOf(id)} onclick={onclose}>{app.nameOf(id)}</a>
                     </li>
                   {/each}
                 </ul>
@@ -108,7 +110,7 @@
                 <ul>
                   {#each found.snapshots as s (s.id)}
                     <li>
-                      <a href={href('profiles', s.profileId)} onclick={onclose}>
+                      <a href={app.linkOf(s.profileId)} onclick={onclose}>
                         {app.nameOf(s.profileId)}
                       </a>, {formatDateTime(s.createdAt)}
                     </li>

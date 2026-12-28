@@ -116,39 +116,7 @@ impl Storage {
     pub async fn rate_safe_mode(&self, id: Uuid, verdict: Verdict) -> Result<SafeModeRun> {
         let mut tx = self.write().await?;
         let (run, mut search) = open(&mut tx, id).await?;
-        // Состав копии меняется только вместе с шагом и не во время сессии, поэтому последний
-        // ещё не оценённый запуск с тем же набором относится к этому шагу.
-        let last = sqlx::query(
-            "SELECT s.id, s.status, p.manifest_json FROM launch_sessions s
-             JOIN profile_snapshots p ON p.id = s.snapshot_id
-             WHERE s.profile_id = ? AND s.launched_at IS NOT NULL
-                AND ifnull(s.error_code, '') <> 'LAUNCHER_SPAWN_FAILED'
-             ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1",
-        )
-        .bind(run.copy_profile_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_error)?;
-        let mut rated = None;
-        if let Some(row) = &last {
-            let session: Uuid = get(row, "id")?;
-            if !matches!(get::<&str>(row, "status")?, "completed" | "failed") {
-                return Err(Error::new(
-                    "SESSION_UNFINISHED",
-                    "Проверочный запуск ещё не завершён",
-                    session,
-                    "Закройте игру и дождитесь завершения сессии",
-                ));
-            }
-            let tested: er_core::SnapshotManifest = json(row, "manifest_json")?;
-            let same = run
-                .step
-                .as_ref()
-                .is_some_and(|step| enabled(&tested.profile).eq(step.enabled.iter().copied()));
-            if same && run.trials.iter().all(|t| t.session_id != session) {
-                rated = Some(session);
-            }
-        }
+        let rated = unrated(&mut tx, &run).await?;
         // Законченному поиску ответит `record`.
         if rated.is_none() && run.step.is_some() {
             return Err(Error::new(
@@ -160,6 +128,16 @@ impl Storage {
         }
         search.record(verdict, rated.unwrap_or_default())?;
         self.advance(tx, run, search).await
+    }
+
+    /// Можно ли оценить текущий шаг: он запущен, и сессия закончилась.
+    pub async fn safe_mode_launched(&self, id: Uuid) -> Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let (run, _) = find(&mut tx, id).await?;
+        match unrated(&mut tx, &run).await {
+            Err(e) if e.code == "SESSION_UNFINISHED" => Ok(false),
+            found => Ok(found?.is_some()),
+        }
     }
 
     /// Сохраняет поиск и состав копии вместе: по отдельности они не меняются.
@@ -275,6 +253,38 @@ async fn find(tx: &mut Transaction<'_, Sqlite>, id: Uuid) -> Result<(SafeModeRun
         .map_err(db_error)?
         .ok_or_else(|| not_found(id))?;
     decode(&row)
+}
+
+/// Законченный и ещё не оценённый запуск текущего шага. Состав копии меняется только вместе с шагом
+/// и не во время сессии, поэтому к шагу относится последний запуск с тем же набором.
+async fn unrated(tx: &mut Transaction<'_, Sqlite>, run: &SafeModeRun) -> Result<Option<Uuid>> {
+    let last = sqlx::query(
+        "SELECT s.id, s.status, p.manifest_json FROM launch_sessions s
+         JOIN profile_snapshots p ON p.id = s.snapshot_id
+         WHERE s.profile_id = ? AND s.launched_at IS NOT NULL
+            AND ifnull(s.error_code, '') <> 'LAUNCHER_SPAWN_FAILED'
+         ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1",
+    )
+    .bind(run.copy_profile_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    let Some(row) = &last else { return Ok(None) };
+    let session: Uuid = get(row, "id")?;
+    if !matches!(get::<&str>(row, "status")?, "completed" | "failed") {
+        return Err(Error::new(
+            "SESSION_UNFINISHED",
+            "Проверочный запуск ещё не завершён",
+            session,
+            "Закройте игру и дождитесь завершения сессии",
+        ));
+    }
+    let tested: er_core::SnapshotManifest = json(row, "manifest_json")?;
+    let same = run
+        .step
+        .as_ref()
+        .is_some_and(|step| enabled(&tested.profile).eq(step.enabled.iter().copied()));
+    Ok((same && run.trials.iter().all(|t| t.session_id != session)).then_some(session))
 }
 
 async fn open(tx: &mut Transaction<'_, Sqlite>, id: Uuid) -> Result<(SafeModeRun, Search)> {

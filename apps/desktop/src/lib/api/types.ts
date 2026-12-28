@@ -63,10 +63,49 @@ export type ModSource = 'nexus' | 'github' | 'local';
 export type Compatibility = 'compatible' | 'partial' | 'unknown' | 'incompatible';
 export type Category = 'gameplay' | 'graphics' | 'interface' | 'balance' | 'content' | 'tools';
 
+export type Relation = 'required' | 'optional' | 'incompatible' | 'load_before' | 'load_after';
+
 export interface Dependency {
   name: string;
   modId: Id | null;
-  relation: 'required' | 'optional' | 'incompatible';
+  relation: Relation;
+  /** Точная метка или диапазон. null — любая версия. */
+  versions: string | null;
+  /** Кто указал связь. Менять в приложении можно только свои. */
+  evidence: 'author' | 'user' | 'recipe' | 'heuristic';
+}
+
+/** Связь, которую указывает человек. Различаются отношением и модом. */
+export interface DependencyInput {
+  relation: Relation;
+  /** null — мода нет в библиотеке, известно только название. */
+  modId: Id | null;
+  name: string;
+  versionRange: string | null;
+}
+
+/** Предложение: само ничего не выполняется. */
+export type DependencyStep =
+  | { kind: 'enable'; modId: Id }
+  | { kind: 'add'; modId: Id; versionId: Id }
+  | { kind: 'switch_version'; modId: Id; from: Id; to: Id }
+  | {
+      kind: 'install';
+      name: string;
+      modId: Id | null;
+      versionLabel: string | null;
+      versionRange: string | null;
+    }
+  /** Полный порядок после остальных шагов. */
+  | { kind: 'reorder'; modIds: Id[] };
+
+/** Списки замечаний — то, что останется после шагов. Пустые не означают совместимость. */
+export interface DependencyPlan {
+  steps: DependencyStep[];
+  missing: Issue[];
+  conflicts: Issue[];
+  cycles: Issue[];
+  unknown: Issue[];
 }
 
 /** Назначение мода. Его задаёт человек или мастер, состав файлов ничего не доказывает. */
@@ -94,6 +133,7 @@ export interface ModVersion {
   /** Обычный мод установлен из папки. */
   folder: boolean;
   addonTarget: AddonTarget | null;
+  dependencies: Dependency[];
 }
 
 export interface Mod {
@@ -334,6 +374,8 @@ export interface RemovalPlan {
   fileCount: number;
   /** null — версию держат ссылки, папку не проверяли. */
   files: Integrity | null;
+  /** Кто в библиотеке останется без подходящей версии. */
+  impact: Issue[];
 }
 
 /** Папка, которую не удалось стереть, или отложенная копия. */
@@ -576,6 +618,8 @@ export interface LaunchPlan {
   saveName: string;
   backsUpSave: boolean;
   copiesVanillaSave: boolean;
+  /** Сохранение основного профиля, с копии которого начинается проверка. */
+  copiesProfileSave: string | null;
 }
 
 export interface Preflight {
@@ -603,6 +647,43 @@ export interface Session {
   errorCode: string | null;
   /** Сессия не завершена, и за ней никто не следит. */
   needsRecovery: boolean;
+}
+
+export type Verdict = 'works' | 'broken' | 'unclear';
+
+/** Безопасный режим: поиск причины сбоя в отдельной копии профиля. */
+export interface SafeMode {
+  id: Id;
+  /** null — основной профиль удалён. */
+  sourceProfileId: Id | null;
+  /** Этот профиль запускают. В списке профилей его нет. */
+  copyProfileId: Id;
+  /** Уборка начата, остаётся её закончить. */
+  closing: boolean;
+  /** null — поиск закончен. */
+  step: {
+    stage: 'all_mods' | 'no_mods' | 'narrow' | 'suspects_only' | 'without_suspect' | 'custom';
+    enabled: Id[];
+    disabled: Id[];
+  } | null;
+  outcome:
+    | null
+    | { kind: 'not_reproduced' }
+    | { kind: 'not_in_mods' }
+    | { kind: 'suspect'; modId: Id; dependencies: Id[] }
+    | {
+        kind: 'undetermined';
+        reason: 'combination' | 'several_causes' | 'unclear_answers';
+        suspects: Id[];
+      };
+  trials: { enabled: Id[]; verdict: Verdict; sessionId: Id }[];
+  name: string;
+  installationId: Id;
+  overhaul: Base | null;
+  /** Моды копии в порядке загрузки. */
+  mods: Id[];
+  /** Текущий шаг запускали, его можно оценить. */
+  launched: boolean;
 }
 
 export interface SessionLog {
@@ -770,6 +851,21 @@ export interface Backend {
   compareBases(profileId: Id, versionId: Id): Promise<Issue[]>;
   classifyMod(modId: Id, kind: ContentKind): Promise<void>;
   setAddonTarget(versionId: Id, target: AddonTarget | null): Promise<void>;
+  resolveDependencies(profileId: Id): Promise<DependencyPlan>;
+  /** Кого затронет выключение мода или удаление его из профиля. */
+  disableImpact(profileId: Id, modId: Id): Promise<Issue[]>;
+  /** Такая же связь, указанная раньше, заменяется. */
+  addDependency(versionId: Id, item: DependencyInput): Promise<void>;
+  /** Только связь, которую указал человек. */
+  removeDependency(versionId: Id, item: DependencyInput): Promise<void>;
+  listSafeModes(): Promise<SafeMode[]>;
+  /** Создаёт копию профиля. Игру не запускает. */
+  startSafeMode(profileId: Id): Promise<SafeMode>;
+  rateSafeMode(id: Id, verdict: Verdict): Promise<SafeMode>;
+  /** Следующим шагом отключить группу. Пустой список возвращает обычный порядок. */
+  setSafeModeGroup(id: Id, modIds: Id[]): Promise<SafeMode>;
+  /** Завершение и отмена. leaveSave — оставить тестовое сохранение, если его папка недоступна. */
+  finishSafeMode(id: Id, leaveSave: boolean): Promise<void>;
   listDownloads(): Promise<Download[]>;
   /** Данные изменились не по команде окна, например закончился поиск игры. */
   onChanged(listener: () => void): void;

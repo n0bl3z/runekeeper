@@ -16,11 +16,15 @@ test('проверки считают конфликты по включённы
   const backend = createMockBackend('default', 0);
   expect((await issues(backend)).map((i) => i.code)).toEqual([
     'MISSING_DEPENDENCY',
+    'MISSING_DEPENDENCY',
     'MERGE_REQUIRED',
     'FILE_OVERWRITE',
   ]);
   await backend.setModEnabled('heavy', 'balance', false);
-  expect((await issues(backend)).map((i) => i.code)).toEqual(['FILE_OVERWRITE']);
+  expect((await issues(backend)).map((i) => i.code)).toEqual([
+    'MISSING_DEPENDENCY',
+    'FILE_OVERWRITE',
+  ]);
 });
 
 test('моды без отдельного сохранения блокируют запуск', async () => {

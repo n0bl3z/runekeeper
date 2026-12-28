@@ -13,7 +13,10 @@
     const leaf =
       id && (section === 'mods' || section === 'browse')
         ? app.mod(id)?.name
-        : id && app.profiles.find((p) => p.id === id)?.name;
+        : id &&
+          (app.safeModes.some((s) => s.id === id)
+            ? t.safe.title
+            : app.profiles.find((p) => p.id === id)?.name);
     return [
       { label: t.nav[section], href: href(section) },
       ...(id && leaf ? [{ label: leaf, href: href(section, id) }] : []),

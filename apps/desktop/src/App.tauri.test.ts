@@ -117,6 +117,15 @@ beforeEach(async () => {
     ],
     discard_archive: () => null,
     list_sessions: () => [],
+    list_safe_modes: () => [],
+    disable_impact: () => [],
+    resolve_dependencies: () => ({
+      steps: [],
+      missing: [],
+      conflicts: [],
+      cycles: [],
+      unknown: [],
+    }),
     list_backups: () => [],
     plan_retention: () => ({ ids: [], sizeBytes: 0 }),
     list_accounts: () => ({
@@ -971,4 +980,166 @@ test('удаление версии: ссылки закрывают кнопк�
   await see(t.removal.done('Первый мод', '0.9'));
   await see('Папку не стереть. Верните права');
   expect(calls).toContainEqual(['remove_mod_version', { planId: 'r1' }]);
+});
+
+const notice = (code: string, modIds: string[], subject = '') => ({
+  id: code,
+  code,
+  severity: 'warning',
+  modIds,
+  subject,
+  message: 'Сообщение ядра',
+  fix: 'Совет ядра',
+});
+const mods =
+  (...names: string[]) =>
+  () =>
+    names.map((name, i) => ({
+      id: `m${i + 1}`,
+      name,
+      author: null,
+      source: 'local',
+      kind: 'unknown',
+      versions: [{ ...version, id: `v${i + 1}` }],
+    }));
+const called = (command: string) =>
+  calls.filter(([cmd]) => cmd === command).map(([, args]) => args);
+
+test('перед выключением мода показаны зависящие от него, отмена ничего не меняет', async () => {
+  commands.list_mods = mods('Первый мод', 'Зависимый мод');
+  commands.disable_impact = () => [notice('DEPENDENTS_AFFECTED', ['m2'], 'm1')];
+  commands.set_mod_enabled = () => null;
+  location.hash = '#/profiles/p1';
+  open();
+  await see('Первый мод');
+  const toggle = () => document.querySelector<HTMLInputElement>('td.tick input')!;
+  toggle().click();
+  await see(t.doctor.issues.DEPENDENTS_AFFECTED.title());
+  expect(document.querySelector('dialog')!.textContent).toContain('Зависимый мод');
+  button(t.common.cancel).click();
+  await vi.waitFor(() => expect(document.querySelector('dialog')).toBeNull());
+  expect(called('set_mod_enabled')).toEqual([]);
+  expect(toggle().checked).toBe(true);
+
+  toggle().click();
+  await see(t.deps.off);
+  button(t.deps.off).click();
+  await vi.waitFor(() =>
+    expect(called('set_mod_enabled')).toEqual([{ profileId: 'p1', modId: 'm1', enabled: false }]),
+  );
+});
+
+test('план зависимостей: шаги по кнопкам, неизвестное не названо совместимым', async () => {
+  commands.list_mods = mods('Первый мод', 'Нужный мод');
+  commands.resolve_dependencies = () => ({
+    steps: [
+      { kind: 'add', modId: 'm2', versionId: 'v2' },
+      { kind: 'install', name: 'Чужой', modId: null, versionLabel: null, versionRange: '>=2' },
+      { kind: 'reorder', modIds: ['m2', 'm1'] },
+    ],
+    missing: [notice('MISSING_DEPENDENCY', ['m1'], 'Чужой')],
+    conflicts: [],
+    cycles: [notice('DEPENDENCY_CYCLE', ['m1', 'm2'], 'Первый мод, Нужный мод')],
+    unknown: [notice('DEPENDENCY_UNKNOWN', ['m1'], 'Нужный мод')],
+  });
+  commands.set_profile_mod = () => null;
+  location.hash = '#/profiles/p1';
+  open();
+  await see(t.deps.steps.add('Нужный мод', '1.0'));
+  await see(t.deps.steps.install('Чужой', '>=2'));
+  await see(t.doctor.issues.DEPENDENCY_CYCLE.title('Первый мод, Нужный мод'));
+  await see(t.doctor.issues.DEPENDENCY_UNKNOWN.title('Нужный мод'));
+  expect(text()).not.toContain(t.deps.quiet);
+  // Порядок называет мод, которого в профиле ещё нет.
+  expect(button(t.deps.actions.reorder).disabled).toBe(true);
+  expect(called('set_profile_mod')).toEqual([]);
+  [...document.querySelectorAll('button')]
+    .find((b) => b.textContent?.trim() === t.deps.actions.add)!
+    .click();
+  await vi.waitFor(() =>
+    expect(called('set_profile_mod')).toEqual([{ profileId: 'p1', modId: 'm2', versionId: 'v2' }]),
+  );
+});
+
+const safe = {
+  id: 's1',
+  sourceProfileId: 'p1',
+  copyProfileId: 'c1',
+  closing: false,
+  step: { stage: 'narrow', enabled: ['m1'], disabled: ['m2'] },
+  outcome: null,
+  trials: [{ enabled: ['m1', 'm2'], verdict: 'broken', sessionId: 'x1' }],
+  createdAt: 1,
+  name: 'Диагностика 1: Основной',
+  installationId: 'g1',
+  overhaul: null,
+  mods: ['m1', 'm2'],
+  launched: true,
+};
+
+test('безопасный режим продолжается после запуска приложения и доходит до неопределённого итога', async () => {
+  let run: unknown = safe;
+  commands.list_mods = mods('Первый мод', 'Второй мод');
+  commands.list_safe_modes = () => [run];
+  commands.rate_safe_mode = () =>
+    (run = {
+      ...safe,
+      launched: false,
+      step: null,
+      outcome: { kind: 'undetermined', reason: 'combination', suspects: ['m1', 'm2'] },
+    });
+  open();
+  await see(t.safe.open(t.safe.nameOf('Основной')));
+  location.hash = '#/doctor/s1';
+  await see(t.safe.stages.narrow.title);
+  expect(text()).toContain(t.safe.untouched('Основной'));
+  button(t.safe.verdicts.broken).click();
+  await see(t.safe.outcomes.undetermined.reasons.combination);
+  expect(called('rate_safe_mode')).toEqual([{ id: 's1', verdict: 'broken' }]);
+  expect(text()).not.toContain(t.safe.outcomes.suspect.body);
+
+  // Папка тестового сейва недоступна: оставить файл можно только явным решением.
+  commands.finish_safe_mode = ({ leaveSave }) => {
+    if (leaveSave) return null;
+    run = { ...safe, step: null, launched: false, closing: true };
+    throw failure('SAFE_MODE_SAVE_UNAVAILABLE', 'Папка недоступна', 'Подключите диск');
+  };
+  button(t.safe.finish).click();
+  await see(t.safe.finishBody);
+  [...document.querySelectorAll<HTMLButtonElement>('dialog button')].at(-1)!.click();
+  await see('Папка недоступна');
+  await see(t.safe.closingTitle);
+  button(t.safe.leave).click();
+  await see(t.safe.leaveBody);
+  expect(called('finish_safe_mode')).toEqual([{ id: 's1', leaveSave: false }]);
+  button(t.safe.leaveAction).click();
+  await vi.waitFor(() =>
+    expect(called('finish_safe_mode')).toContainEqual({ id: 's1', leaveSave: true }),
+  );
+});
+
+test('во время проверочного запуска оценка, состав и завершение закрыты с причиной', async () => {
+  commands.list_mods = mods('Первый мод', 'Второй мод');
+  commands.list_safe_modes = () => [{ ...safe, launched: false }];
+  commands.list_sessions = () => [
+    {
+      id: 'x2',
+      profileId: 'c1',
+      installationId: 'g1',
+      status: 'running',
+      startedAt: 1,
+      errorCode: null,
+      needsRecovery: false,
+    },
+  ];
+  location.hash = '#/doctor/s1';
+  open();
+  await see(t.safe.running);
+  await see(t.safe.live(t.safe.nameOf('Основной')));
+  for (const name of [t.safe.launch, t.safe.verdicts.works, t.safe.cancel, t.safe.groupApply])
+    expect(button(name).disabled, name).toBe(true);
+  // Связи мода из открытой проверки менять нельзя, причина видна.
+  location.hash = '#/mods/m1';
+  await see(t.deps.lockedByCheck);
+  expect(button(t.deps.add).disabled).toBe(true);
 });

@@ -7,6 +7,7 @@ mod engine;
 mod overhaul;
 mod play;
 mod recipes;
+mod safe_mode;
 mod settings;
 #[cfg(test)]
 mod tests;

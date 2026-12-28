@@ -2,6 +2,7 @@
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
+  import DependencyPlan from '../components/DependencyPlan.svelte';
   import Empty from '../components/Empty.svelte';
   import IssueActions from '../components/IssueActions.svelte';
   import Loader from '../components/Loader.svelte';
@@ -9,6 +10,7 @@
   import Menu from '../components/Menu.svelte';
   import Notice from '../components/Notice.svelte';
   import ReportDialog from '../components/ReportDialog.svelte';
+  import SafeModeDialog from '../components/SafeModeDialog.svelte';
   import Select from '../components/Select.svelte';
   import { backend } from '../lib/api';
   import type { Check, CheckId, Severity } from '../lib/api/types';
@@ -38,6 +40,7 @@
   } from '../lib/icons';
   import { go, href, router } from '../lib/router.svelte';
   import { detailText, issueText } from '../lib/text';
+  import SafeMode from './SafeMode.svelte';
 
   const icons = {
     overhaul: Layers,
@@ -52,6 +55,9 @@
   const severityIcons = { ok: CircleCheck, info: Info, warning: TriangleAlert, blocker: CircleX };
 
   const profile = $derived(app.profiles.find((p) => p.id === router.route.id) ?? app.active);
+  /** Адрес с номером проверки открывает её вместо диагностики профиля. */
+  const opened = $derived(app.safeModes.find((s) => s.id === router.route.id));
+  const current = $derived(app.safeModes.find((s) => s.sourceProfileId === profile?.id));
   /** Отключить можно мод из списка профиля, но не основу. */
   const listed = (ids: string[]) => ids.filter((id) => profile?.mods.some((m) => m.modId === id));
   /** Об основе, дополнениях или повреждении: подробности здесь — не файл, который меняют моды. */
@@ -59,6 +65,7 @@
     check.id === 'overhaul' || code.startsWith('OVERHAUL_') || code === 'MOD_FILES_DAMAGED';
   let picked = $state<CheckId | null>(null);
   let reporting = $state(false);
+  let explaining = $state(false);
 
   const rank: Severity[] = ['blocker', 'warning', 'info', 'ok'];
   const worst = (checks: Check[]) =>
@@ -69,7 +76,9 @@
       : checks.flatMap((c) => c.issues).filter((i) => i.severity === severity).length;
 </script>
 
-{#if !profile}
+{#if opened}
+  {#key opened.id}<SafeMode run={opened} />{/key}
+{:else if !profile}
   <Empty icon={Stethoscope} title={t.doctor.noProfile} body={t.doctor.noProfileBody}>
     <Button variant="primary" href={href('profiles')}>{t.nav.profiles}</Button>
   </Empty>
@@ -155,6 +164,9 @@
             </section>
 
             <div class="stack" aria-live="polite">
+              {#if check.id === 'dependencies'}
+                <section class="card issue"><DependencyPlan {profile} /></section>
+              {/if}
               {#each check.issues as issue (issue.id)}
                 {const text = $derived(issueText(issue))}
                 {const Icon = $derived(severityIcons[issue.severity])}
@@ -175,7 +187,7 @@
                             <strong class="clip">{mod.name}</strong>
                             <span class="small muted clamp">{mod.summary}</span>
                           </a>
-                          {#if !aboutBase(check, issue.code)}
+                          {#if !aboutBase(check, issue.code) && (check.id !== 'dependencies' || issue.code === 'MISSING_DEPENDENCY')}
                             <span class="touches small">
                               {issue.code === 'MISSING_DEPENDENCY'
                                 ? t.doctor.needs
@@ -259,10 +271,7 @@
                             return {
                               label: name,
                               run: () =>
-                                void app.act(
-                                  () => backend.setModEnabled(profile.id, id, false),
-                                  t.doctor.disabled(name),
-                                ),
+                                void app.switchOff(profile.id, id, t.doctor.disabled(name)),
                             };
                           })}
                         />
@@ -285,7 +294,20 @@
               <Notice>
                 {t.doctor.disclaimer}
                 <span class="safe">
-                  <Button small icon={Activity} feature="safeMode">{t.doctor.safeMode}</Button>
+                  {#if current}
+                    <Button small icon={Activity} href={href('doctor', current.id)}>
+                      {t.safe.resume}
+                    </Button>
+                  {:else}
+                    <Button
+                      small
+                      icon={Activity}
+                      feature="safeMode"
+                      onclick={() => (explaining = true)}
+                    >
+                      {t.doctor.safeMode}
+                    </Button>
+                  {/if}
                 </span>
               </Notice>
             </div>
@@ -294,6 +316,7 @@
       </Loader>
     {/key}
   </div>
+  {#if explaining}<SafeModeDialog {profile} onclose={() => (explaining = false)} />{/if}
   {#if reporting}<ReportDialog {profile} onclose={() => (reporting = false)} />{/if}
 {/if}
 

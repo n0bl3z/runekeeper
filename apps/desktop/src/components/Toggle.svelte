@@ -20,7 +20,12 @@
     class={kind}
     {checked}
     aria-label={label}
-    onchange={(e) => onchange(e.currentTarget.checked)}
+    onchange={(e) => {
+      const next = e.currentTarget.checked;
+      // Положение задаёт только checked: после отказа или отмены флажок остаётся прежним.
+      e.currentTarget.checked = checked;
+      onchange(next);
+    }}
   />
 </span>
 

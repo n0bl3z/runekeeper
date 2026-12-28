@@ -212,6 +212,10 @@ fn section(code: &str) -> &'static str {
         "MISSING_DEPENDENCY"
         | "INCOMPATIBLE_MODS"
         | "INCOMPATIBLE_VERSION"
+        | "DEPENDENCY_UNKNOWN"
+        | "DEPENDENCY_CYCLE"
+        | "LOAD_ORDER_VIOLATION"
+        | "LOAD_ORDER_CYCLE"
         | "MOD_FILES_MISSING"
         | "MOD_FILES_DAMAGED"
         | "LIBRARY_UNREADABLE" => "dependencies",

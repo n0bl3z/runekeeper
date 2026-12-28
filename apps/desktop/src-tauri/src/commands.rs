@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use er_core::{ContentKind, Error, Result};
+use er_core::{ContentKind, Error, Result, search::Verdict};
 use er_launch::LaunchRequest;
 use er_platform::Sources;
 use er_providers::{LayoutChoice, Progress, Stage};
@@ -21,6 +21,7 @@ use crate::{
     overhaul::*,
     play::Emit,
     recipes::RecipePreview,
+    safe_mode::*,
     versions::*,
     views::*,
 };
@@ -137,6 +138,15 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         compare_bases,
         classify_mod,
         set_addon_target,
+        resolve_dependencies,
+        disable_impact,
+        add_dependency,
+        remove_dependency,
+        list_safe_modes,
+        start_safe_mode,
+        rate_safe_mode,
+        set_safe_mode_group,
+        finish_safe_mode,
     ]
 }
 
@@ -157,6 +167,10 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
             vec![]
         }
     };
+    match core.recover_safe_mode().await {
+        Ok(left) => notices.extend(left),
+        Err(e) => notices.extend(errors(&[e])),
+    }
     let info = AppInfo {
         version: app.package_info().version.to_string(),
         platform: if cfg!(windows) { "Windows" } else { "Linux" },
@@ -170,6 +184,7 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
             "rollback",
             "report",
             "folderImport",
+            "safeMode",
         ],
         recovered: core.recovered,
         notices,
@@ -736,6 +751,68 @@ async fn set_addon_target(
     target: Option<TargetInput>,
 ) -> Result<()> {
     app.core().await?.set_addon_target(version_id, target).await
+}
+
+#[tauri::command]
+async fn resolve_dependencies(app: State<'_, App>, profile_id: Uuid) -> Result<DependencyPlanView> {
+    app.core().await?.resolve_dependencies(profile_id).await
+}
+
+#[tauri::command]
+async fn disable_impact(
+    app: State<'_, App>,
+    profile_id: Uuid,
+    mod_id: Uuid,
+) -> Result<Vec<IssueView>> {
+    app.core().await?.disable_impact(profile_id, mod_id).await
+}
+
+#[tauri::command]
+async fn add_dependency(
+    app: State<'_, App>,
+    version_id: Uuid,
+    item: DependencyInput,
+) -> Result<()> {
+    app.core().await?.add_dependency(version_id, item).await
+}
+
+#[tauri::command]
+async fn remove_dependency(
+    app: State<'_, App>,
+    version_id: Uuid,
+    item: DependencyInput,
+) -> Result<()> {
+    app.core().await?.remove_dependency(version_id, item).await
+}
+
+#[tauri::command]
+async fn list_safe_modes(app: State<'_, App>) -> Result<Vec<SafeModeView>> {
+    app.core().await?.safe_modes().await
+}
+
+#[tauri::command]
+async fn start_safe_mode(app: State<'_, App>, profile_id: Uuid) -> Result<SafeModeView> {
+    app.core().await?.start_safe_mode(profile_id).await
+}
+
+#[tauri::command]
+async fn rate_safe_mode(app: State<'_, App>, id: Uuid, verdict: Verdict) -> Result<SafeModeView> {
+    app.core().await?.rate_safe_mode(id, verdict).await
+}
+
+#[tauri::command]
+async fn set_safe_mode_group(
+    app: State<'_, App>,
+    id: Uuid,
+    mod_ids: Vec<Uuid>,
+) -> Result<SafeModeView> {
+    app.core().await?.set_safe_mode_group(id, &mod_ids).await
+}
+
+/// И завершение, и отмена. `leave_save` — человек решил оставить недоступный тестовый сейв.
+#[tauri::command]
+async fn finish_safe_mode(app: State<'_, App>, id: Uuid, leave_save: bool) -> Result<()> {
+    app.core().await?.finish_safe_mode(id, leave_save).await
 }
 
 /// Состояния сессии для окна. О необходимости восстановления сообщает отдельное событие.

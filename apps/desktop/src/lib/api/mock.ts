@@ -11,6 +11,7 @@ import {
   type BuildRequest,
   type Check,
   type ContentKind,
+  type Dependency,
   type Download,
   type Feature,
   type Id,
@@ -20,8 +21,10 @@ import {
   type LayoutChoice,
   type Mod,
   type Profile,
+  type Relation,
   type Runtime,
   type SaveBackup,
+  type SafeMode,
   type Session,
   type Settings,
   type Snapshot,
@@ -32,6 +35,8 @@ import {
   type Integrity,
   type Leftover,
   type RecipePreview,
+  type DependencyInput,
+  type DependencyStep,
 } from './types';
 
 /** Состояния, которые можно открыть адресом ?demo=… или из Настроек. */
@@ -43,6 +48,7 @@ export const scenarios = [
   'error',
   'session',
   'recovery',
+  'safe-mode',
 ] as const;
 export type Scenario = (typeof scenarios)[number];
 
@@ -67,6 +73,7 @@ const available: Feature[] = [
   'rollback',
   'report',
   'folderImport',
+  'safeMode',
 ];
 
 const installations: Installation[] = [
@@ -146,7 +153,15 @@ const catalog: DemoMod[] = (
       compatibility: 'compatible',
       categories: ['balance', 'content'],
       cover: 'citadel',
-      dependencies: [{ name: 'Звуки большого ребаланса', modId: null, relation: 'optional' }],
+      dependencies: [
+        {
+          name: 'Звуки большого ребаланса',
+          modId: null,
+          relation: 'optional',
+          versions: null,
+          evidence: 'author',
+        },
+      ],
       files: ['regulation.bin', 'event/common.emevd.dcx', 'msg/engus/item.msgbnd.dcx'],
       sizeBytes: 1331 * MB,
       downloads: 2_100_000,
@@ -166,7 +181,15 @@ const catalog: DemoMod[] = (
       compatibility: 'compatible',
       categories: ['content', 'gameplay'],
       cover: 'moonlit',
-      dependencies: [],
+      dependencies: [
+        {
+          name: 'Performance Tweaks',
+          modId: 'performance',
+          relation: 'required',
+          versions: '>=3',
+          evidence: 'user',
+        },
+      ],
       files: ['regulation.bin', 'chr/c0000.anibnd.dcx', 'map/m60/m60_42_36_00.msb.dcx'],
       sizeBytes: 915 * MB,
       downloads: 1_600_000,
@@ -244,7 +267,22 @@ const catalog: DemoMod[] = (
       compatibility: 'compatible',
       categories: ['interface', 'tools'],
       cover: 'wanderer',
-      dependencies: [],
+      dependencies: [
+        {
+          name: 'UI Tweaks',
+          modId: 'ui-tweaks',
+          relation: 'required',
+          versions: null,
+          evidence: 'user',
+        },
+        {
+          name: 'UI Tweaks',
+          modId: 'ui-tweaks',
+          relation: 'load_after',
+          versions: null,
+          evidence: 'author',
+        },
+      ],
       files: ['menu/02_120_worldmap.gfx', 'map/mark_icons.param'],
       sizeBytes: 6.3 * MB,
       downloads: 530_000,
@@ -366,6 +404,7 @@ const catalog: DemoMod[] = (
         managed: kind === 'overhaul',
         folder: false,
         addonTarget: kind === 'overhaul_addon' ? target : null,
+        dependencies: mod.dependencies,
       },
       ...(older[mod.id] ?? []).map((label) => ({
         id: versionId(mod.id, label),
@@ -374,6 +413,7 @@ const catalog: DemoMod[] = (
         managed: false,
         folder: false,
         addonTarget: null,
+        dependencies: [],
       })),
     ],
   };
@@ -843,6 +883,89 @@ function demoManifest(request: BuildRequest, version: string, modIds: Id[]): Bui
   };
 }
 
+const needs = (relation: Relation) => relation === 'required' || relation === 'optional';
+
+function dependents(list: DemoMod[], id: Id | undefined): Issue[] {
+  const modIds = list
+    .filter((m) => m.dependencies.some((d) => d.relation === 'required' && d.modId === id))
+    .map((m) => m.id);
+  const code = 'DEPENDENTS_AFFECTED';
+  return modIds.length ? [{ id: code, code, severity: 'warning', modIds, subject: '' }] : [];
+}
+
+/** Проверки безопасного режима на разных этапах. */
+function demoChecks(): SafeMode[] {
+  const make = (
+    id: Id,
+    source: Id | null,
+    mods: Id[],
+    rest: Partial<SafeMode>,
+    ...trials: [Id[], SafeMode['trials'][number]['verdict']][]
+  ): SafeMode => ({
+    id,
+    sourceProfileId: source,
+    copyProfileId: `${id}-copy`,
+    closing: false,
+    step: null,
+    outcome: null,
+    name: 'Диагностика 1f0c9a2e: Старая сборка',
+    installationId: 'inst-steam',
+    overhaul: null,
+    mods,
+    launched: false,
+    trials: trials.map(([enabled, verdict], i) => ({ enabled, verdict, sessionId: `${id}-${i}` })),
+    ...rest,
+  });
+  const heavy = ['arsenal', 'balance', 'map-marks', 'ui-tweaks'];
+  const friends = ['party', 'balance', 'map-marks', 'ui-tweaks', 'performance'];
+  return [
+    make(
+      'check-step',
+      'heavy',
+      heavy,
+      {
+        launched: true,
+        step: {
+          stage: 'narrow',
+          enabled: ['map-marks', 'ui-tweaks'],
+          disabled: ['arsenal', 'balance'],
+        },
+      },
+      [heavy, 'broken'],
+      [[], 'works'],
+    ),
+    make(
+      'check-found',
+      'friends',
+      friends,
+      { outcome: { kind: 'suspect', modId: 'map-marks', dependencies: ['ui-tweaks'] } },
+      [friends, 'broken'],
+      [[], 'works'],
+      [['ui-tweaks', 'map-marks'], 'broken'],
+      [['ui-tweaks'], 'works'],
+      [['party', 'balance', 'ui-tweaks', 'performance'], 'works'],
+    ),
+    make(
+      'check-unsure',
+      null,
+      heavy,
+      {
+        outcome: {
+          kind: 'undetermined',
+          reason: 'combination',
+          suspects: ['arsenal', 'balance'],
+        },
+      },
+      [heavy, 'broken'],
+      [[], 'works'],
+      [['arsenal'], 'unclear'],
+      [['arsenal'], 'works'],
+      [['balance'], 'works'],
+    ),
+    make('check-closing', 'performance', ['performance'], { closing: true }),
+  ];
+}
+
 export function createMockBackend(scenario: Scenario = 'default', delayMs = 120): Backend {
   const blank = scenario === 'first-run' || scenario === 'empty';
   let profiles = blank ? [] : demoProfiles();
@@ -869,6 +992,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
   let picksFolder = false;
   let sourceVersion = '';
   let nextChange: { id: Id; profileId: Id; mods: Profile['mods'] } | null = null;
+  let runs = scenario === 'safe-mode' ? demoChecks() : [];
   let nextRemoval: { id: Id; versionId: Id } | null = null;
   const damaged = new Set(blank ? [] : [versionId('balance', '2.0.3')]);
   let leftovers = blank ? [] : demoLeftovers();
@@ -955,6 +1079,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           managed: false,
           folder: false,
           addonTarget: null,
+          dependencies: [],
         },
       ],
       gameVersion: null,
@@ -998,6 +1123,36 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
     profile.mods
       .filter((m) => m.enabled || !enabledOnly)
       .flatMap((m) => mods.find((mod) => mod.id === m.modId) ?? []);
+
+  function link(version: Id, item: DependencyInput, add: boolean) {
+    const name = mods.find((m) => m.id === item.modId)?.name ?? item.name.trim();
+    const change = (list: Dependency[]) => [
+      ...list.filter(
+        (d) =>
+          d.evidence !== 'user' ||
+          d.relation !== item.relation ||
+          d.modId !== item.modId ||
+          d.name !== name,
+      ),
+      ...(add
+        ? [
+            {
+              name,
+              modId: item.modId,
+              relation: item.relation,
+              versions: item.versionRange,
+              evidence: 'user' as const,
+            },
+          ]
+        : []),
+    ];
+    mods = mods.map((m) => {
+      const versions = m.versions.map((v) =>
+        v.id === version ? { ...v, dependencies: change(v.dependencies) } : v,
+      );
+      return { ...m, versions, dependencies: versions[0].dependencies };
+    });
+  }
 
   return {
     getAppInfo: async () => ({
@@ -1153,7 +1308,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         const active = modsOf(profile, true);
         const missing: Issue[] = active.flatMap((mod) =>
           mod.dependencies
-            .filter((d) => d.relation !== 'incompatible' && !active.some((m) => m.id === d.modId))
+            .filter((d) => needs(d.relation) && !active.some((m) => m.id === d.modId))
             .map((d) => ({
               id: `dep:${mod.id}:${d.name}`,
               code: 'MISSING_DEPENDENCY' as const,
@@ -1320,6 +1475,10 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           files: removable
             ? { ...integrityOf(false), intact: false, extra: names(['package/menu/заметки.txt']) }
             : null,
+          impact: dependents(
+            mods.filter((m) => m.versions.length === 1),
+            mods.find((m) => m.versions.length === 1 && m.versions[0].id === id)?.id,
+          ),
         };
       }),
     removeModVersion: (planId) =>
@@ -1356,7 +1515,9 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
     installEngine: (_, onprogress) => work('downloading', onprogress),
     preflight: ({ profileId, accountRef, confirmFirstCopy }) =>
       reply(() => {
-        const profile = find(profileId);
+        // У копии безопасного режима своего профиля в демо нет.
+        const copyOf = runs.find((c) => c.copyProfileId === profileId)?.sourceProfileId;
+        const profile = find(copyOf ?? profileId);
         const ask = (code: string): Issue => ({
           id: code,
           code,
@@ -1391,6 +1552,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
                 saveName: 'rk-demo.sl2',
                 backsUpSave: true,
                 copiesVanillaSave: profile.separateSave,
+                copiesProfileSave: null,
               },
         };
       }),
@@ -1578,6 +1740,88 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           ...m,
           versions: m.versions.map((v) => (v.id === version ? { ...v, addonTarget } : v)),
         }));
+      }),
+    resolveDependencies: (profileId) =>
+      reply(() => {
+        const profile = find(profileId);
+        const active = modsOf(profile, true);
+        const steps: DependencyStep[] = [];
+        const missing: Issue[] = [];
+        for (const mod of active)
+          for (const d of mod.dependencies) {
+            if (!needs(d.relation) || active.some((m) => m.id === d.modId)) continue;
+            const installed = mods.find((m) => m.id === d.modId && m.installed);
+            if (d.relation === 'required' && installed)
+              steps.push(
+                profile.mods.some((m) => m.modId === installed.id)
+                  ? { kind: 'enable', modId: installed.id }
+                  : { kind: 'add', modId: installed.id, versionId: installed.versions[0].id },
+              );
+            else
+              missing.push({
+                id: `dep:${mod.id}:${d.name}`,
+                code: 'MISSING_DEPENDENCY',
+                severity: d.relation === 'required' ? 'blocker' : 'warning',
+                modIds: [mod.id],
+                subject: d.name,
+              });
+          }
+        const order = profile.mods.map((m) => m.modId);
+        const wanted = [...order];
+        for (const mod of active)
+          for (const d of mod.dependencies) {
+            const [from, to] = [wanted.indexOf(mod.id), wanted.indexOf(d.modId ?? '')];
+            if (d.relation !== 'load_after' || to < from) continue;
+            wanted.splice(to, 0, ...wanted.splice(from, 1));
+          }
+        if (wanted.join() !== order.join()) steps.push({ kind: 'reorder', modIds: wanted });
+        return { steps, missing, conflicts: [], cycles: [], unknown: [] };
+      }),
+    disableImpact: (profileId, modId) =>
+      reply(() => dependents(modsOf(find(profileId), true), modId)),
+    addDependency: (version, item) => reply(() => link(version, item, true)),
+    removeDependency: (version, item) => reply(() => link(version, item, false)),
+    listSafeModes: () => reply(() => runs),
+    startSafeMode: (profileId) =>
+      reply(() => {
+        const profile = find(profileId);
+        const enabled = modsOf(profile, true).map((m) => m.id);
+        const run: SafeMode = {
+          id: `check-${nextId++}`,
+          sourceProfileId: profileId,
+          copyProfileId: `copy-${nextId++}`,
+          closing: false,
+          step: { stage: 'all_mods', enabled, disabled: [] },
+          outcome: null,
+          trials: [],
+          name: profile.name,
+          installationId: profile.installationId,
+          overhaul: profile.overhaul,
+          mods: profile.mods.map((m) => m.modId),
+          launched: false,
+        };
+        runs = [...runs, run];
+        return run;
+      }),
+    // Игра в браузере не запускается, поэтому и поиск дальше первого шага не идёт.
+    rateSafeMode: () =>
+      Promise.reject(
+        new BackendError('DEMO_ONLY', 'demo', t.launch.demo.title, t.launch.demo.body),
+      ),
+    setSafeModeGroup: (id, modIds) =>
+      reply(() => {
+        const run = runs.find((c) => c.id === id)!;
+        const all = run.step ? [...run.step.enabled, ...run.step.disabled] : run.mods;
+        run.step = {
+          stage: modIds.length ? 'custom' : 'all_mods',
+          enabled: all.filter((x) => !modIds.includes(x)),
+          disabled: modIds,
+        };
+        return run;
+      }),
+    finishSafeMode: (id) =>
+      reply(() => {
+        runs = runs.filter((c) => c.id !== id);
       }),
     listDownloads: () => reply(() => (blank ? [] : downloads)),
     onChanged: () => {},

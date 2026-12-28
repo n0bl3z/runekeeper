@@ -439,6 +439,7 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
         "rollback",
         "report",
         "folderImport",
+        "safeMode",
     ];
     assert_eq!(info["features"], json!(ready));
     assert_eq!(info["finished"], json!([]));

@@ -166,6 +166,8 @@ pub struct RemovalView {
     pub sessions: Vec<Uuid>,
     pub size_bytes: u64,
     pub file_count: usize,
+    /// Кто в библиотеке останется без подходящей версии.
+    pub impact: Vec<IssueView>,
     /// Что лежит в папке сверх индекса. `None` — версию держат ссылки, папку не проверяли.
     pub files: Option<IntegrityView>,
 }
@@ -590,6 +592,7 @@ impl Core {
             sessions,
             size_bytes: files.iter().map(|f| f.size).sum(),
             file_count: files.len(),
+            impact: issues(self.db.removal_impact(id).await?),
             files: found.clone().map(Into::into),
             id: self.removal_plan.put((refs, found.unwrap_or_default())),
         })

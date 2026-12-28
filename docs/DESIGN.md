@@ -75,6 +75,9 @@
 | `VersionDialog` | разница и последствия смены версии или отката. Открывается через `app.changing` |
 | `ModVersions`, `RemoveVersionDialog`, `Leftovers` | версии мода с проверкой и восстановлением; удаление в два шага; раздел «Уборка» |
 | `ReportDialog`, `FileNames`, `Progress` | предпросмотр отчёта; свёрнутый список файлов; ход долгого действия |
+| `DependencyPlan`, `ModDependencies` | шаги и остаток плана зависимостей; связи версии мода с правкой |
+| `ImpactDialog`, `ImpactList`, `ModNames` | кого затронет выключение или удаление; список модов ссылками |
+| `SafeModeDialog` | объяснение перед безопасным режимом. Сам поиск — экран `SafeMode` |
 | `IssueActions`, `AccountSelect` | кнопки исправления из ядра; выбор аккаунта |
 
 Готовые классы лежат в `base.css`: `card`, `row`, `stack`, `spread`, `grow`, `muted`, `small`, `clip` (одна строка), `clamp` (две строки).
@@ -99,7 +102,7 @@
 - Контракт — интерфейс `Backend` в `src/lib/api/types.ts`. Имена методов повторяют команды из раздела 13 SPEC.
 - Изменение делается через `app.act(() => backend.…, 'сообщение')`: выполнить, перечитать, сообщить результат.
 - Когда функция готова, её имя добавляется в `features` команды `get_app_info`. Замок исчезает, а кнопке нужен обработчик `onclick`.
-- Состояния открываются адресом `?demo=empty|first-run|loading|error|session|recovery` или в Настройках.
+- Состояния открываются адресом `?demo=empty|first-run|loading|error|session|recovery|safe-mode` или в Настройках.
 
 ## Тексты
 

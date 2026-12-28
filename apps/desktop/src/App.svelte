@@ -4,6 +4,7 @@
   import BuildDialog from './components/BuildDialog.svelte';
   import Dialog from './components/Dialog.svelte';
   import EngineDialog from './components/EngineDialog.svelte';
+  import ImpactDialog from './components/ImpactDialog.svelte';
   import ErrorState from './components/ErrorState.svelte';
   import LogDialog from './components/LogDialog.svelte';
   import OverhaulDialog from './components/OverhaulDialog.svelte';
@@ -129,6 +130,7 @@
     <VersionDialog {profile} change={app.changing.change} onclose={() => (app.changing = null)} />
   {/if}
 {/if}
+{#if app.impact}<ImpactDialog impact={app.impact} />{/if}
 {#if app.baseConflict}
   {const profile = $derived(app.profiles.find((p) => p.id === app.baseConflict?.profileId))}
   {const mod = $derived(app.mod(app.baseConflict?.modId ?? ''))}

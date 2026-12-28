@@ -9,6 +9,7 @@
     LaunchRequest,
     OnProgress,
     Profile,
+    SafeMode,
   } from '../lib/api/types';
   import { app, toBackendError } from '../lib/app.svelte';
   import { t } from '../lib/i18n';
@@ -24,17 +25,30 @@
   import Skeleton from './Skeleton.svelte';
   import Toggle from './Toggle.svelte';
 
-  let { profile, onclose }: { profile: Profile; onclose: () => void } = $props();
+  let {
+    profile,
+    check,
+    onclose,
+  }: {
+    profile: Pick<Profile, 'id' | 'name' | 'overhaul'>;
+    /** Запускается шаг безопасного режима, а profile — диагностическая копия. */
+    check?: SafeMode;
+    onclose: () => void;
+  } = $props();
 
   let found = $state.raw<Accounts | null>(null);
   let accountRef = $state<string | null>(null);
   let copyAllowed = $state(false);
   let accepted = $state(false);
+  /** Что именно копируется в проверке, знает только ядро. */
+  let copied = $state('');
   let attempt = $state(0);
   let plan = $state.raw<LaunchPlan | null>(null);
   let warned = $state(false);
   let starting = $state(false);
   let error = $state.raw<BackendError | null>(null);
+
+  const consent = $derived(check ? t.safe.copy(copied) : t.launch.firstCopy);
 
   const request = $derived<LaunchRequest>({
     profileId: profile.id,
@@ -62,6 +76,7 @@
     plan = null;
     const result = await backend.preflight(current, onprogress);
     if (current !== request) return result.checks;
+    copied = result.checks.find((i) => i.code === 'FIRST_COPY_CONFIRMATION')?.message ?? copied;
     plan = result.plan;
     warned = result.checks.some((i) => i.severity === 'warning');
     return result.checks;
@@ -74,7 +89,7 @@
       await backend.startSession(request);
       app.failure = null;
       onclose();
-      go('home');
+      if (!check) go('home');
     } catch (e) {
       error = toBackendError(e);
       attempt++;
@@ -84,7 +99,8 @@
   }
 </script>
 
-<Dialog title="{t.launch.title}: {profile.name}" {onclose}>
+<Dialog title={check ? profile.name : `${t.launch.title}: ${profile.name}`} {onclose}>
+  {#if check}<p class="muted">{t.safe.launchHint}</p>{/if}
   {#if !found}
     <Skeleton rows={2} />
   {:else}
@@ -116,7 +132,7 @@
               <div class="row wrap fixes">
                 <IssueActions
                   {issue}
-                  profileId={profile.id}
+                  profileId={check?.sourceProfileId ?? profile.id}
                   retry={() => attempt++}
                   onleave={onclose}
                 />
@@ -126,12 +142,8 @@
         {/each}
         {#if copyAllowed || checks.some((i) => i.code === 'FIRST_COPY_CONFIRMATION')}
           <div class="row">
-            <Toggle
-              checked={copyAllowed}
-              label={t.launch.firstCopy}
-              onchange={(on) => (copyAllowed = on)}
-            />
-            <span aria-hidden="true">{t.launch.firstCopy}</span>
+            <Toggle checked={copyAllowed} label={consent} onchange={(on) => (copyAllowed = on)} />
+            <span aria-hidden="true">{consent}</span>
           </div>
         {/if}
         {#if plan}
@@ -140,11 +152,13 @@
             <li>{t.launch.steps.check}</li>
             <li>{t.launch.steps.snapshot}</li>
             <li>
-              {plan.copiesVanillaSave
-                ? t.launch.steps.firstCopy(plan.saveName)
-                : plan.backsUpSave
-                  ? t.launch.steps.backup(plan.saveName)
-                  : t.launch.steps.noSave}
+              {plan.copiesProfileSave
+                ? t.safe.copyStep(plan.copiesProfileSave, plan.saveName)
+                : plan.copiesVanillaSave
+                  ? t.launch.steps.firstCopy(plan.saveName)
+                  : plan.backsUpSave
+                    ? t.launch.steps.backup(plan.saveName)
+                    : t.launch.steps.noSave}
             </li>
             <li>{plan.mode === 'vanilla' ? t.launch.steps.vanilla : t.launch.steps.modded}</li>
           </ol>

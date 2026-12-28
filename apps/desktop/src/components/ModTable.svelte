@@ -39,9 +39,11 @@
       const mod = app.mod(id);
       const entry = profile.mods.find((m) => m.modId === id);
       if (!mod || !entry || (visible && !visible.has(id))) return [];
-      const version = mod.versions.find((v) => v.id === entry.versionId)?.label ?? mod.version;
+      const own = mod.versions.find((v) => v.id === entry.versionId);
+      const version = own?.label ?? mod.version;
+      const links = (own?.dependencies ?? mod.dependencies).length;
       const other = mod.versions.find((v) => v.id !== entry.versionId)?.id;
-      return [{ mod, version, other, enabled: entry.enabled, position: i + 1 }];
+      return [{ mod, version, links, other, enabled: entry.enabled, position: i + 1 }];
     }),
   );
 
@@ -118,7 +120,7 @@
     </tr>
   </thead>
   <tbody bind:this={body}>
-    {#each rows as { mod, version, other, enabled, position } (mod.id)}
+    {#each rows as { mod, version, links, other, enabled, position } (mod.id)}
       {const shift = $derived(
         dragging && target === position - 1 ? target - order.indexOf(dragging) : 0,
       )}
@@ -150,7 +152,10 @@
           <Toggle
             checked={enabled}
             label={t.mods.toggle(mod.name)}
-            onchange={(on) => app.act(() => backend.setModEnabled(profile.id, mod.id, on))}
+            onchange={(on) =>
+              on
+                ? app.act(() => backend.setModEnabled(profile.id, mod.id, true))
+                : app.switchOff(profile.id, mod.id, '')}
           />
         </td>
         <td>
@@ -193,7 +198,7 @@
           {/if}
         </td>
         {#if detailed}
-          <td class="deps muted">{mod.dependencies.length}</td>
+          <td class="deps muted">{links}</td>
           <td class="compat">
             <Badge
               tone={mod.compatibility === 'compatible'
