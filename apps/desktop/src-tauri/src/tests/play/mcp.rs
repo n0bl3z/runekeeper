@@ -570,3 +570,91 @@ async fn runtimes_match_the_window() {
     assert_eq!(refused, "RUNTIME_NOT_SUITABLE");
     agent.ok("create_profile", new(&id, &ready)).await;
 }
+
+/// Закрыть игру агент может только с ответом человека, даже если остальное ему доверено.
+#[tokio::test]
+async fn closing_the_game_always_asks_the_human() {
+    let env = Env::new().await;
+    let trusted = AgentAccess {
+        consent: true,
+        ..level(AgentLevel::Launch)
+    };
+    let agent = Agent::new(&env, trusted).await;
+    let launch = json!({ "kind": "launch", "profile_id": env.modded, "account_id": env.account });
+    let plan = agent.plan(launch).await;
+    assert_eq!(plan["consent"], "agent_allowed");
+    let id = agent.execute(&plan).await["session"]["id"].clone();
+    let session = async || {
+        let list = agent.window.sessions().await.unwrap();
+        list.into_iter().next()
+    };
+    for _ in 0..500 {
+        if session().await.unwrap().status.as_str() == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let close = json!({ "kind": "close_game", "session_id": id });
+    let plan = agent.plan(close.clone()).await;
+    assert_eq!(plan["consent"], "ask_in_window", "{plan}");
+    assert_eq!(agent.refused(&plan).await, "CONSENT_REQUIRED");
+    let asked = agent.window.agent_state().await.unwrap().requests;
+    assert!(asked[0].details[0].contains("прогресс"), "{asked:?}");
+    let answer = async |yes| {
+        let asked = agent.window.agent_state().await.unwrap().requests;
+        let db = &agent.window.db;
+        db.answer_agent(asked[0].id, yes).await.unwrap();
+    };
+    answer(false).await;
+    assert_eq!(agent.refused(&plan).await, "CONSENT_DENIED");
+    assert_eq!(session().await.unwrap().closing, None);
+
+    let plan = agent.plan(close.clone()).await;
+    assert_eq!(agent.refused(&plan).await, "CONSENT_REQUIRED");
+    answer(true).await;
+    agent.execute(&plan).await;
+    for _ in 0..500 {
+        if session().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let args = json!({ "profile_id": env.modded });
+    let log = agent.ok("get_session_log", args).await;
+    assert_eq!(log["session"]["status"], "completed");
+    assert_eq!(log["session"]["errorCode"], er_launch::CLOSED);
+    assert_eq!(log["exit"], Value::Null);
+    assert_eq!(
+        agent.code("plan_action", json!({ "action": close })).await,
+        "NOT_FOUND"
+    );
+}
+
+/// Сессию ведёт сервер агента, а закрывает её человек кнопкой в окне.
+#[tokio::test]
+async fn window_closes_the_game_started_by_the_agent() {
+    let env = Env::new().await;
+    let window = quick(&env.fx).await;
+    let id = env
+        .core
+        .start_session(&env.request(env.modded), env.emit())
+        .await
+        .unwrap()
+        .id;
+    for _ in 0..500 {
+        if window.sessions().await.unwrap()[0].status.as_str() == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    window.close_session(id).await.unwrap();
+    for _ in 0..500 {
+        if window.sessions().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let end = window.db.session(id).await.unwrap();
+    assert_eq!(end.error_code.as_deref(), Some(er_launch::CLOSED));
+}

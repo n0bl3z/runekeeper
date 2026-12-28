@@ -748,6 +748,8 @@ export interface Session {
   installationId: Id;
   status: SessionStatus;
   errorCode: string | null;
+  /** Закрытие игры. hung — окно исчезло, игра закроется сама в момент at (секунды). */
+  closing?: { state: 'hung' | 'kept' | 'requested'; at: number } | null;
   /** Сессия не завершена, и за ней никто не следит. */
   needsRecovery: boolean;
   proxyFiles?: string[];
@@ -1008,6 +1010,10 @@ export interface Backend {
   /** Незавершённые сессии. */
   listSessions(): Promise<Session[]>;
   recoverSession(): Promise<{ finished: Session[]; issues: Issue[] }>;
+  /** Закрывает игру сессии. Только после подтверждения. */
+  closeSession(id: Id): Promise<void>;
+  /** Останавливает отсчёт до закрытия зависшей игры. */
+  keepSession(id: Id): Promise<void>;
   /** Закрывает сессию без копии сохранения. Только после подтверждения. */
   dismissSession(id: Id): Promise<void>;
   /** Закрывает сессию, оставив в папке игры файлы из показанного отчёта. */

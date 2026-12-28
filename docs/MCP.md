@@ -29,7 +29,7 @@ codex mcp add runekeeper -- '/путь/к/runekeeper' mcp
 
 - **Чтение:** `overview`, `get_profile`, `list_mods`, `get_mod`, `check_profile` (раздел `folder` — состояние папки игры, `conflicts` — конфликты), `get_dependencies`, `get_session_log`, `list_saves`, `list_own_proxies`, `list_safe_modes`.
 - **Изменения:** `create_profile`, `update_profile`, `set_mod_enabled`, `set_load_order`, `add_mod`, `preview_import`, `import_mod`, `apply_fix`, `create_backup`, `start_safe_mode`, `set_safe_mode_group`.
-- **Два шага:** `plan_action`, затем `execute_plan`. Действия: `launch`, `set_version`, `rollback`, `restore_backup`, `rate_safe_mode`, `finish_safe_mode`, `remove_mod`, `delete_profile`, `delete_version`, `delete_snapshot`, `delete_backups`, `delete_own_proxy`.
+- **Два шага:** `plan_action`, затем `execute_plan`. Действия: `launch`, `close_game`, `set_version`, `rollback`, `restore_backup`, `rate_safe_mode`, `finish_safe_mode`, `remove_mod`, `delete_profile`, `delete_version`, `delete_snapshot`, `delete_backups`, `delete_own_proxy`.
 
 Ошибка всегда содержит `code`, `message`, `detail` и `action` — что сделать дальше.
 
@@ -58,11 +58,12 @@ codex mcp add runekeeper -- '/путь/к/runekeeper' mcp
 - временное размещение proxy DLL в папке игры;
 - запуск с чужими DLL в папке игры;
 - запуск и оценка шага безопасного режима;
+- закрытие запущенной игры;
 - удаление копий сейвов.
 
 `execute_plan` отвечает `CONSENT_REQUIRED`, а в окне Runekeeper появляется запрос со списком. После ответа агент повторяет вызов с тем же номером. Согласие действует один раз и только на показанный план. Закрыть запрос — значит отказать. Если окно не открыто, запрос дождётся его, но не дольше 15 минут.
 
-Переключатель **Агент сам даёт согласие** снимает этот шаг. По умолчанию он выключен.
+Переключатель **Агент сам даёт согласие** снимает этот шаг. По умолчанию он выключен. На закрытие игры он не действует: несохранённый прогресс пропадёт, поэтому отвечаете всегда вы.
 
 Остальные планы (удаление профиля или мода, откат, восстановление сейва) второй шаг выполняют без окна. Перед восстановлением сейва Runekeeper сам делает копию нынешнего.
 

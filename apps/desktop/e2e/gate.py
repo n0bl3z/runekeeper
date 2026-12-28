@@ -3,7 +3,7 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [--appimage <файл.AppImage>] [gate|failures|outside|proton|overhaul|versions|import|safemode|proxy|ownproxy|mcp] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [--appimage <файл.AppImage>] [gate|failures|outside|proton|overhaul|versions|import|safemode|proxy|ownproxy|mcp|close|hang] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
@@ -1808,6 +1808,125 @@ def scenario_mcp(g):
     g.ok("журнал действий агента показан")
 
 
+# Окно с PID игры, как его создаёт Wine. Стоит за краем экрана, чтобы не закрывать окно Runekeeper.
+GAME_WINDOW = """import ctypes, pathlib, sys, time
+pid, ctl = int(sys.argv[1]), pathlib.Path(sys.argv[2])
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p
+display = ctypes.c_void_p(x.XOpenDisplay(None))
+x.XDefaultRootWindow.restype = x.XCreateSimpleWindow.restype = x.XInternAtom.restype = ctypes.c_ulong
+root = ctypes.c_ulong(x.XDefaultRootWindow(display))
+window = ctypes.c_ulong(x.XCreateSimpleWindow(display, root, 2000, 0, 640, 400, 0, 0, 0))
+atom = ctypes.c_ulong(x.XInternAtom(display, b"_NET_WM_PID", 0))
+x.XChangeProperty(display, window, atom, ctypes.c_ulong(6), 32, 0, ctypes.byref(ctypes.c_ulong(pid)), 1)
+x.XMapWindow(display, window)
+x.XFlush(display)
+while not (ctl / "window-closed").exists():
+    if (ctl / "window-hidden").exists():
+        x.XUnmapWindow(display, window)
+        x.XFlush(display)
+    time.sleep(0.1)
+"""
+HUNG = "Игра зависла при выходе"
+
+
+def with_window(g):
+    """Игра с окном, которая не реагирует на мягкое закрытие."""
+    (g.ctl / "window.py").write_text(GAME_WINDOW)
+    script = g.ctl / "game.sh"
+    script.write_text("trap '' TERM\n" + 'python3 -I "$1/window.py" $$ "$1" &\n' + script.read_text())
+
+
+def last_state(g):
+    last = max((g.data / "logs").glob("session-*.jsonl"), key=lambda p: p.stat().st_mtime)
+    rows = [json.loads(x) for x in last.read_text().splitlines()]
+    return [x["session"] for x in rows if x["event"] == "state"][-1]
+
+
+def closed(g, code):
+    """Обычная очистка прошла, итог — закрытие из лаунчера, а не сбой."""
+    g.until("сессия не завершилась", lambda: last_state(g)["status"] in ("completed", "failed"), 60)
+    end = last_state(g)
+    assert (end["status"], end["errorCode"], end["exitCode"]) == ("completed", "CLOSED_BY_LAUNCHER", code), end
+    assert end["backupAfter"], end
+    g.win.gone("Закрываем игру")
+    assert "Последний запуск" not in g.win.text()
+
+
+def scenario_close(g):
+    win = g.win
+    g.first_profile()
+    g.install_engine()
+    g.play(copy=True)
+    g.running()
+    win.click("Закрыть игру")
+    win.see("Несохранённый прогресс пропадёт")
+    win.shot("close-confirm")
+    assert last_state(g)["status"] == "running"
+    win.click("Закрыть игру", last=True)
+    closed(g, 143)
+    g.ok("кнопка: подтверждение, мягкое закрытие, копия сейва, итог «закрыта из лаунчера»")
+
+    with_window(g)
+    g.play()
+    g.running()
+    win.crash()
+    win.start()
+    g.running()
+    began = time.time()
+    win.click("Закрыть игру")
+    win.click("Закрыть игру", last=True)
+    win.see("Закрываем игру")
+    closed(g, None)
+    assert time.time() - began >= 10
+    g.ok("после перезапуска лаунчера зависшая игра закрыта принудительно через 10 с")
+
+    (g.ctl / "window-closed").unlink(missing_ok=True)
+    g.play()
+    g.running()
+    time.sleep(3)
+    (g.ctl / "window-closed").touch()
+    began = time.time()
+    win.see(HUNG, 45)
+    noticed = time.time()
+    assert noticed - began >= 29, noticed - began
+    win.see("Runekeeper закроет её через")
+    win.shot("hung")
+    closed(g, 137)
+    # Отсчёт 30 с и ещё 10 с после мягкого сигнала.
+    assert time.time() - noticed >= 38, time.time() - noticed
+    g.ok("окно исчезло: через 30 с предупреждение, после отсчёта игра закрыта")
+
+
+def scenario_hang(g):
+    win = g.win
+    g.first_profile()
+    g.install_engine()
+    with_window(g)
+    g.play(copy=True)
+    g.running()
+    time.sleep(3)
+    (g.ctl / "window-hidden").touch()
+    time.sleep(36)
+    assert HUNG not in win.text() and last_state(g)["closing"] is None, last_state(g)
+    g.ok("скрытое окно 36 с: зависанием не считается")
+    (g.ctl / "window-closed").touch()
+    # Окно было видимым раньше, поэтому его исчезновение считается.
+    win.see(HUNG, 45)
+    win.click("Не закрывать")
+    win.gone(HUNG)
+    g.running()
+    time.sleep(42)
+    now = last_state(g)
+    assert (now["status"], now["closing"]["state"]) == ("running", "kept"), now
+    assert HUNG not in win.text()
+    g.ok("«Не закрывать»: игра работает и после срока отсчёта")
+    g.stop()
+    g.finished()
+    assert last_state(g)["errorCode"] is None, last_state(g)
+    g.ok("игра закрылась сама, итог обычный")
+
+
 def library_profiles(g):
     with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
         return db.execute("SELECT name FROM profiles").fetchall()
@@ -1829,7 +1948,8 @@ def inside(root, scenario):
         {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside, "proton": scenario_proton,
          "overhaul": scenario_overhaul, "versions": scenario_versions,
          "import": scenario_import, "safemode": scenario_safemode, "proxy": scenario_proxy,
-         "ownproxy": scenario_ownproxy, "mcp": scenario_mcp}[scenario](g)
+         "ownproxy": scenario_ownproxy, "mcp": scenario_mcp,
+         "close": scenario_close, "hang": scenario_hang}[scenario](g)
         g.private()
         g.originals()
         print(f"{scenario}: пройдено", flush=True)
@@ -1850,7 +1970,7 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
         parser.add_argument("scenario", nargs="?", default="gate", 
-                            choices=["gate", "failures", "outside", "proton", "overhaul", "versions", "import", "safemode", "proxy", "ownproxy", "mcp"])
+                            choices=["gate", "failures", "outside", "proton", "overhaul", "versions", "import", "safemode", "proxy", "ownproxy", "mcp", "close", "hang"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
         parser.add_argument("--appimage", type=Path, help="гонять сценарий на настоящем AppImage вместо target/release")

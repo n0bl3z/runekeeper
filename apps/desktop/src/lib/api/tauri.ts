@@ -261,6 +261,8 @@ export const createTauriBackend = (): Backend => ({
   startSession: (request) => call('start_session', { request }),
   listSessions: () => call('list_sessions'),
   recoverSession: () => call('recover_session'),
+  closeSession: (id) => call('close_session', { id }),
+  keepSession: (id) => call('keep_session', { id }),
   dismissSession: (id) => call('dismiss_session', { id }),
   leaveSessionFiles: (id, digest) => call('leave_session_files', { id, digest }),
   resetProxySettings: (profileId) => call('reset_proxy_settings', { profileId }),

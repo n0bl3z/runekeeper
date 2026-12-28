@@ -1760,3 +1760,44 @@ test('ручная установка: 3 версии Proton × 2 префикс
     ]),
   );
 });
+
+test('игру закрывают с подтверждением, отсчёт у зависшей можно остановить', async () => {
+  commands.list_sessions = () => [session('running')];
+  commands.close_session = () => null;
+  commands.keep_session = () => null;
+  open();
+  await see(t.session.live('Основной'));
+  const sent = (cmd: string) => calls.filter(([name]) => name === cmd);
+  button(t.session.close).click();
+  await see(t.session.closeBody);
+  expect(sent('close_session')).toEqual([]);
+  // Кнопка в диалоге, а не в уведомлении.
+  const confirm = [...document.querySelectorAll<HTMLButtonElement>('dialog button')];
+  confirm.find((b) => b.textContent?.trim() === t.session.close)!.click();
+  await vi.waitFor(() => expect(sent('close_session')).toEqual([['close_session', { id: 's1' }]]));
+
+  const at = Math.floor(Date.now() / 1000);
+  const show = async (state: string, when: number) => {
+    const next = session('running', { closing: { state, at: when } });
+    commands.list_sessions = () => [next];
+    await emit('session/state', next);
+  };
+  await show('requested', at);
+  await see(t.session.closing);
+  expect(text()).not.toContain(t.session.close + ' ');
+
+  await show('hung', at + 600);
+  await see(t.session.hung);
+  expect(document.querySelector('[role="timer"]')!.textContent).toMatch(/через (600|599) с/);
+  button(t.session.keep).click();
+  await vi.waitFor(() => expect(sent('keep_session')).toEqual([['keep_session', { id: 's1' }]]));
+
+  commands.list_sessions = () => [];
+  const checks = sent('analyze_profile').length;
+  await emit('session/state', session('completed', { errorCode: 'CLOSED_BY_LAUNCHER' }));
+  await see(t.session.codes.CLOSED_BY_LAUNCHER!);
+  // Главная перечитывает профиль. Иначе проверка дошла бы до конца уже без подменённого IPC.
+  await vi.waitFor(() => expect(sent('analyze_profile').length).toBeGreaterThan(checks));
+  await new Promise((done) => setTimeout(done));
+  expect(text()).not.toContain(t.home.lastFailed);
+});

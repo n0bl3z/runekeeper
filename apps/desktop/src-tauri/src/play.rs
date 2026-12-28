@@ -52,6 +52,7 @@ fn session(record: &SessionRecord, watched: bool) -> SessionView {
         status: record.status,
         started_at: record.started_at,
         error_code: record.error_code.clone(),
+        closing: record.closing,
         needs_recovery: !record.status.is_finished() && !watched,
         proxy_files: vec![],
         proxy: None,
@@ -115,7 +116,9 @@ fn parse_log(
     // Для прежних журналов берём верхнюю оценку, без времени запуска ME3.
     let duration = seconds.or_else(|| cleaning?.checked_sub(running?));
     let early = duration.is_some_and(|s| (0..EARLY_EXIT_SECONDS).contains(&s));
-    let exit = if session.status.is_finished() && (early || exception.is_some()) {
+    // Игру закрыл лаунчер: короткий сеанс и ошибки Wine при этом ни о чём не говорят.
+    let closed = session.error_code.as_deref() == Some(er_launch::CLOSED);
+    let exit = if session.status.is_finished() && !closed && (early || exception.is_some()) {
         let mut recent: Vec<String> = lines
             .iter()
             .rev()
@@ -453,6 +456,16 @@ impl Core {
         })
     }
 
+    /// Закрывает игру. Сессию может вести и другой процесс: просьбу он прочитает из общей БД.
+    pub async fn close_session(&self, id: Uuid) -> Result<()> {
+        self.launcher.close_game(id).await
+    }
+
+    /// Останавливает отсчёт у игры, зависшей при выходе.
+    pub async fn keep_session(&self, id: Uuid) -> Result<()> {
+        self.launcher.keep_game(id).await
+    }
+
     pub async fn dismiss_session(&self, id: Uuid, emit: Emit) -> Result<()> {
         let watched = self.watched.clone();
         let mut observe = |record: &SessionRecord| track(&watched, &emit, record);
@@ -656,6 +669,7 @@ mod exit_tests {
             status: SessionStatus::Completed,
             started_at: 0,
             error_code: None,
+            closing: None,
             needs_recovery: false,
             proxy_files: vec![],
             proxy: None,

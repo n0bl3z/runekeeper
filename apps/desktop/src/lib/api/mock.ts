@@ -54,6 +54,7 @@ export const scenarios = [
   'loading',
   'error',
   'session',
+  'hung',
   'recovery',
   'safe-mode',
   'agent',
@@ -1179,14 +1180,18 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
   let cancelled = false;
   let backups = blank ? [] : demoBackups();
   let sessions: Session[] =
-    scenario === 'session' || scenario === 'recovery'
+    scenario === 'session' || scenario === 'hung' || scenario === 'recovery'
       ? [
           {
             id: 'session-1',
             profileId: 'friends',
             installationId: 'inst-steam',
-            status: scenario === 'session' ? 'running' : 'recovery_required',
-            errorCode: scenario === 'session' ? null : 'PROXY_CHANGED',
+            status: scenario === 'recovery' ? 'recovery_required' : 'running',
+            errorCode: scenario === 'recovery' ? 'PROXY_CHANGED' : null,
+            closing:
+              scenario === 'hung'
+                ? { state: 'hung', at: Math.floor(Date.now() / 1000) + 30 }
+                : null,
             needsRecovery: scenario === 'recovery',
             proxy:
               scenario === 'recovery'
@@ -2014,6 +2019,16 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         sessions = sessions.filter((s) => s.id !== id);
       }),
     resetProxySettings: () => reply(() => {}),
+    closeSession: (id) =>
+      reply(() => {
+        sessions = sessions.filter((s) => s.id !== id);
+      }),
+    keepSession: (id) =>
+      reply(() => {
+        sessions = sessions.map((s) =>
+          s.id === id ? { ...s, closing: { state: 'kept', at: 0 } } : s,
+        );
+      }),
     dismissSession: (id) =>
       reply(() => {
         sessions = sessions.filter((s) => s.id !== id);

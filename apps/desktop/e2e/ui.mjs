@@ -231,6 +231,8 @@ const screens = [
   ['dialog-backup', '#/saves', click('Создать копию')],
   ['dialog-restore', '#/saves', click('Восстановить…')],
   ['session-running', '?demo=session#/home'],
+  ['session-hung', '?demo=hung#/home'],
+  ['dialog-close-game', '?demo=session#/home', click('Закрыть игру')],
   ['session-locked', '?demo=session#/profiles'],
   ['recovery', '?demo=recovery#/home'],
   [

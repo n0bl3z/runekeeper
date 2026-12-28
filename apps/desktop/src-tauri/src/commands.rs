@@ -140,6 +140,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         start_session,
         list_sessions,
         recover_session,
+        close_session,
+        keep_session,
         dismiss_session,
         leave_session_files,
         reset_proxy_settings,
@@ -195,6 +197,8 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
     let state = app.state::<App>();
     let core = state.core().await?;
     let mut notices = errors(&core.notices);
+    // Отсчёт до закрытия зависшей игры есть кому показать. У сервера для ИИ окна нет.
+    core.launcher.allow_auto_close();
     // До первого показа: окно сразу знает, идёт ли игра. Ошибка здесь не мешает открыть приложение.
     let finished = match core.recover_sessions(emitter(app.clone())).await {
         Ok(done) => {
@@ -688,6 +692,16 @@ async fn recover_session<R: Runtime>(
     app: State<'_, App>,
 ) -> Result<RecoveryView> {
     app.core().await?.recover_sessions(emitter(handle)).await
+}
+
+#[tauri::command]
+async fn close_session(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.close_session(id).await
+}
+
+#[tauri::command]
+async fn keep_session(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.keep_session(id).await
 }
 
 #[tauri::command]

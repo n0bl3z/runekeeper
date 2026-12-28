@@ -22,6 +22,7 @@
 | `crates/er-launch/src/input.rs`, `tests/profile_input.rs` | профиль из БД → вход плана или причины отказа |
 | `crates/er-launch/src/saves/`, `tests/saves.rs` | `SaveManager`: поиск аккаунтов, бэкап, проверка, ротация, атомарное восстановление, изоляция, тесты отказов и обезличивания |
 | `crates/er-launch/src/session/` | запуск: проверки и план (`preflight.rs`), сессия и восстановление (`mod.rs`), поиск процесса игры (`process.rs`), журнал без личных данных (`log.rs`) |
+| `crates/er-launch/src/session/close.rs`, `window.rs`, `tests/session/close.rs` | закрытие игры и признак зависания при выходе; тесты на поддельной игре |
 | `crates/er-launch/tests/session.rs` | полный цикл на поддельных ME3 и игре, падения лаунчера через `abort` |
 | `crates/er-storage/src/sessions.rs`, `migrations/0004_launch_sessions.sql` | записи сессий и запрет менять профиль во время игры |
 | `crates/er-launch/fixtures/`, `crates/er-launch/tests/dry_run.rs` | виртуальная установка, эталон профиля и тесты CLI |
@@ -53,7 +54,7 @@
 | `apps/desktop/src/lib/i18n/ru.ts` | все строки интерфейса |
 | `apps/desktop/src/styles/tokens.css` | цвета, кегли, отступы |
 | `apps/desktop/e2e/ui.mjs` | проверка собранного UI в Chromium и снимки; `--matrix` — все экраны во всех размерах и масштабах, `UI_PORT` — если порт занят |
-| `apps/desktop/e2e/gate.py` | gate MVP, сбои, большие моды (`overhaul`), версии (`versions`), импорт (`import`) и безопасный режим (`safemode`): release-сборка под Xvfb в песочнице |
+| `apps/desktop/e2e/gate.py` | gate MVP, сбои, большие моды (`overhaul`), версии (`versions`), импорт (`import`), безопасный режим (`safemode`), закрытие игры (`close`, `hang`): release-сборка под Xvfb в песочнице |
 | `docs/DESIGN.md`, `docs/ui-screenshots/` | правила дизайна и снимки экранов |
 | `.github/workflows/ci.yml` | UI и Rust на Linux и Windows; ещё не запускался |
 | `docs/ui-reference/` | макеты; не менять |
@@ -167,6 +168,7 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 | `preflight(request)` | `launcher.preflight` | `Preflight { checks, plan }`; запуск возможен, только если `plan` не `null` |
 | `start_session(request)` | `launcher.start`, затем `wait` в фоне | `SessionRecord` из `session.record()`; ошибка — первая блокирующая причина |
 | `get_session(id)`, история профиля | `db.session(id)`, `db.sessions(profile_id)` | `SessionRecord` |
+| `close_session(id)`, `keep_session(id)` | `launcher.close_game`, `launcher.keep_game` | просит закрыть игру; останавливает отсчёт у зависшей. Отказы: `SESSION_NOT_RUNNING`, `CLOSE_STARTED` |
 | `dismiss_session(id)` | `launcher.dismiss` | закрывает сессию без копии сейва; только после явного подтверждения |
 | выбор аккаунта | `SaveManager::discover` | `account_ref` каждого кандидата |
 
@@ -176,7 +178,7 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 - **`plan` содержит локальные пути,** в отчёты его не вкладывать. `SessionRecord` и `logs/session-<id>.jsonl` путей и имени аккаунта не содержат.
 - **`Session` держит блокировку установки.** Если значение отбросить, игра продолжит работать, сессию подхватит `recover`. При закрытии окна ничего завершать не нужно.
 - **Ротацию копий** запуск не выполняет: предложить `plan_retention` после сессии должен UI.
-- **Итоги сессии** (`errorCode`): `LAUNCHER_FAILED`, `GAME_NOT_STARTED`, `GAME_CRASHED`, `WINE_UNHANDLED_EXCEPTION`, `INTERRUPTED`, `DISMISSED`, при `recovery_required` — `GAME_START_TIMEOUT`, `GAME_STATE_UNKNOWN`, `GAME_RUNNING_UNCONFIRMED`, `LAUNCH_UNCONFIRMED` или код ошибки копирования сейва.
+- **Итоги сессии** (`errorCode`): `LAUNCHER_FAILED`, `GAME_NOT_STARTED`, `GAME_CRASHED`, `WINE_UNHANDLED_EXCEPTION`, `INTERRUPTED`, `DISMISSED`, при `completed` — `CLOSED_BY_LAUNCHER`, при `recovery_required` — `GAME_START_TIMEOUT`, `GAME_STATE_UNKNOWN`, `GAME_RUNNING_UNCONFIRMED`, `GAME_CLOSE_FAILED`, `LAUNCH_UNCONFIRMED` или код ошибки копирования сейва.
 
 Команды — в `README.md`.
 
@@ -333,3 +335,16 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 - **Замки** `import.lock`, `lease` и `registry.lock` держит `FileLock` (`import.rs`): снимаются явно.
 - **Коды с кнопкой «Выбрать распакованную папку»** — `t.errors.unpack` в `ru.ts`. `ARCHIVE_SELF_EXTRACTING` раньше был частью `ARCHIVE_UNSUPPORTED`.
 - **Тесты:** `er-providers/tests/{import,archives,managed}.rs`, `src-tauri/src/tests/sources.rs`, `src/App.tauri.test.ts`, `e2e/gate.py import`.
+
+## Закрытие игры
+
+Правила и причины — в [DECISIONS](DECISIONS.md#закрытие-игры-2026-12-29).
+
+- **Данные.** `SessionRecord.closing: null | { state, at }`, `state` — `hung`, `kept`, `requested`. Меняют только `Storage::request_close` и `Storage::move_close`.
+- **Ход.** `Session::wait` каждый опрос читает просьбу (`read_closing`), `Closer::press` шлёт сигналы, `own_games` и `launchers` выбирают цели, `watch_hang` ведёт отсчёт. Сроки — в `Timing`.
+- **Сигнал** — `process::signal`: pidfd, сверка `ProcessStamp`, отправка.
+- **Окно игры** — `window.rs`: отдельный поток, правило переходов в `Track::next`. Включает наблюдение `Launcher::allow_auto_close` из `get_app_info`; сервер MCP его не вызывает.
+- **Интерфейс** — `SessionNotice.svelte`, над любым экраном. Демо: `?demo=session`, `?demo=hung`.
+- **MCP** — `Action::CloseGame`, признак `human_only` в `mcp/plan.rs`.
+- **Проверка.** `cargo test -p er-launch --test session close::`, `tests/play/mcp.rs`, `gate.py close` (около 130 с) и `gate.py hang` (около 135 с): сроки там настоящие.
+- **Следующий шаг.** Проверить на настоящей игре: приходит ли по SIGTERM сохранение, видно ли её окно через `_NET_WM_PID` в контейнере Steam и срабатывает ли отсчёт при зависании.

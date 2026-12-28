@@ -63,7 +63,12 @@ impl Core {
             // О своих сессиях окно узнаёт из событий.
             if !self.is_watched(session.id) {
                 let busy = self.launcher.is_busy(session.installation_id)?;
-                token += &format!(" {} {} {busy}", session.id, session.status.as_str());
+                let closing = session.closing.map(|c| (c.state, c.at));
+                token += &format!(
+                    " {} {} {busy} {closing:?}",
+                    session.id,
+                    session.status.as_str()
+                );
             }
         }
         Ok(AgentState {

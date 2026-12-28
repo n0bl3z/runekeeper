@@ -242,7 +242,7 @@ class AppState {
       if (this.checkOf(session.profileId)) this.notify(t.safe.sessionDone);
       else if (session.status === 'completed') {
         this.failure = null;
-        this.notify(t.session.done);
+        this.notify(t.session.codes[session.errorCode ?? ''] ?? t.session.done);
       } else if (session.errorCode && t.session.outcomes.includes(session.errorCode)) {
         this.failure = session;
         this.notify(`${t.session.status.failed}. ${t.session.codes[session.errorCode]}`, 'error');

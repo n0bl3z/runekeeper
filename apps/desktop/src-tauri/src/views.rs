@@ -1,7 +1,7 @@
 //! Ответы команд. Их типы в TypeScript — `src/lib/api/tauri.ts`.
 use er_core::{Dependency, Error, Issue, Severity};
 use er_launch::{Action, Check, ProxyReport, SessionPlan};
-use er_storage::{ProfileView, SessionStatus};
+use er_storage::{Closing, ProfileView, SessionStatus};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -283,6 +283,8 @@ pub struct SessionView {
     pub status: SessionStatus,
     pub started_at: i64,
     pub error_code: Option<String>,
+    /// Закрытие игры: просьба, отсчёт у зависшей или отказ от него.
+    pub closing: Option<Closing>,
     /// Сессия не завершена, и за ней никто не следит.
     pub needs_recovery: bool,
     pub proxy_files: Vec<String>,

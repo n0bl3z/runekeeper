@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use er_core::{Error, Result, Sha256, now, search::Verdict};
 use er_launch::LaunchRequest;
-use er_storage::{AGENT_PLAN_TTL, AgentRequest};
+use er_storage::{AGENT_PLAN_TTL, AgentRequest, SessionStatus};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,6 +29,11 @@ pub enum Action {
         /// Временно разместить в папке игры и proxy DLL модов по их рецептам.
         #[serde(default)]
         mod_proxies: bool,
+    },
+    /// Закрыть запущенную игру. Несохранённый прогресс пропадёт, поэтому человек всегда
+    /// подтверждает это в окне. Номер сессии — в unfinished_sessions из overview.
+    CloseGame {
+        session_id: Uuid,
     },
     /// Поставить в профиль другую версию мода.
     SetVersion {
@@ -86,6 +91,7 @@ impl Action {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Launch { .. } => "launch",
+            Self::CloseGame { .. } => "close_game",
             Self::SetVersion { .. } => "set_version",
             Self::Rollback { .. } => "rollback",
             Self::RestoreBackup { .. } => "restore_backup",
@@ -102,7 +108,7 @@ impl Action {
 
     fn level(&self) -> AgentLevel {
         match self {
-            Self::Launch { .. } => AgentLevel::Launch,
+            Self::Launch { .. } | Self::CloseGame { .. } => AgentLevel::Launch,
             _ => AgentLevel::Change,
         }
     }
@@ -129,6 +135,8 @@ struct Prepared {
     title: String,
     consequences: Vec<String>,
     consents: Vec<String>,
+    /// Согласие даёт только человек, даже если агенту разрешено соглашаться самому.
+    human_only: bool,
     details: Value,
     /// Замечания, из-за которых выполнить план нельзя.
     blocked: bool,
@@ -150,6 +158,7 @@ impl Prepared {
             title,
             consequences,
             consents: vec![],
+            human_only: false,
             details: Value::Null,
             blocked: false,
             hidden: String::new(),
@@ -209,7 +218,7 @@ impl Plans {
             "title": found.title,
             "consequences": found.consequences,
             "needs_human_consent": found.consents,
-            "consent": match (found.consents.is_empty(), access.consent) {
+            "consent": match (found.consents.is_empty(), access.consent && !found.human_only) {
                 (true, _) => "not_needed",
                 (false, true) => "agent_allowed",
                 (false, false) => "ask_in_window",
@@ -255,7 +264,7 @@ impl Plans {
         if found.blocked || digest(core, &found).await? != plan.digest {
             return Err(expired(plan.id));
         }
-        if !found.consents.is_empty() && !access.consent {
+        if !found.consents.is_empty() && (found.human_only || !access.consent) {
             match core.db.take_answer(plan.id).await? {
                 Some(true) => {}
                 Some(false) => {
@@ -315,6 +324,27 @@ async fn prepare(core: &Core, action: &Action) -> Result<Prepared> {
             account_id,
             mod_proxies,
         } => launch(core, *profile_id, account_id.clone(), *mod_proxies).await,
+        Action::CloseGame { session_id } => {
+            let sessions = core.sessions().await?;
+            let session = sessions
+                .into_iter()
+                .find(|s| s.id == *session_id)
+                .ok_or_else(|| not_found("Сессия не найдена", *session_id))?;
+            let name = core.db.profile(session.profile_id).await?.name;
+            let mut found = Prepared::new(
+                format!("Закрыть игру с профилем «{name}»"),
+                vec!["Затем будет сделана копия сохранения, а временные файлы убраны".into()],
+            );
+            found.consents = vec!["Игра закроется, несохранённый прогресс пропадёт".into()];
+            found.human_only = true;
+            found.blocked = session.needs_recovery
+                || !matches!(
+                    session.status,
+                    SessionStatus::Starting | SessionStatus::Running
+                );
+            found.details = json!({ "status": session.status });
+            Ok(found)
+        }
         Action::SetVersion {
             profile_id,
             mod_id,
@@ -651,6 +681,10 @@ async fn apply(core: &Core, action: Action, inner: Inner) -> Result<Value> {
             // За игрой следит этот процесс, окно видит сессию через общую БД.
             let session = core.start_session(&request, Arc::new(|_| {})).await?;
             Ok(json!({ "done": true, "session": session }))
+        }
+        (Action::CloseGame { session_id }, _) => {
+            core.close_session(session_id).await?;
+            Ok(json!({ "done": true, "closing": true }))
         }
         (
             Action::SetVersion { profile_id, .. } | Action::Rollback { profile_id, .. },
