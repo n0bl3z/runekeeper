@@ -16,7 +16,7 @@
         : id && app.profiles.find((p) => p.id === id)?.name;
     return [
       { label: t.nav[section], href: href(section) },
-      ...(leaf ? [{ label: leaf, href: location.hash }] : []),
+      ...(id && leaf ? [{ label: leaf, href: href(section, id) }] : []),
     ];
   });
 </script>

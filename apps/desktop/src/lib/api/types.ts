@@ -23,8 +23,7 @@ export type Feature =
   | 'modConfig'
   | 'english'
   | 'folderImport'
-  | 'moveLibrary'
-  | 'removeMod';
+  | 'moveLibrary';
 
 export interface AppInfo {
   demo: boolean;
@@ -89,6 +88,7 @@ export interface AddonTarget {
 export interface ModVersion {
   id: Id;
   label: string;
+  installedAt: string;
   /** Установлена мастером большого мода. */
   managed: boolean;
   addonTarget: AddonTarget | null;
@@ -199,7 +199,9 @@ export type Action =
   | 'free_space'
   | 'close_game'
   | 'recover_session'
-  | 'clean_game_folder';
+  | 'clean_game_folder'
+  | 'view_log'
+  | 'install_dependency';
 
 export interface Check {
   id: CheckId;
@@ -240,10 +242,12 @@ export interface Archive {
 }
 
 export interface TaskProgress {
-  stage: 'hashing' | 'downloading' | 'extracting';
+  stage: 'hashing' | 'downloading' | 'extracting' | 'verifying';
   done: number;
   total: number;
 }
+
+export type OnProgress = (p: TaskProgress) => void;
 
 export interface InstallRequest {
   layout: LayoutChoice;
@@ -264,6 +268,82 @@ export interface ModFiles {
   paths: string[];
   total: number;
   sizeBytes: number;
+}
+
+/** Первые имена файлов, всего их total. */
+export interface Names {
+  total: number;
+  paths: string[];
+}
+
+/** set — другая версия мода в профиле. rollback — к снимку, modId null — вся сборка. */
+export type VersionChange =
+  | { kind: 'set'; modId: Id; versionId: Id }
+  | { kind: 'rollback'; snapshotId: Id; modId: Id | null };
+
+interface ChangeSide {
+  label: string;
+  enabled: boolean;
+  dependencies: string[];
+}
+
+/** Разница и последствия. Применяется по id один раз. */
+export interface ChangePlan {
+  id: Id;
+  mods: {
+    modId: Id;
+    base: boolean;
+    /** null — мода не было или его не станет. */
+    before: ChangeSide | null;
+    after: ChangeSide | null;
+    files: Record<'added' | 'removed' | 'changed', Names> | null;
+  }[];
+  other: {
+    what: 'engine' | 'installation' | 'runtime' | 'mode' | 'game';
+    before: string | null;
+    after: string | null;
+  }[];
+  orderChanged: boolean;
+  settingsChanged: boolean;
+  /** Игра изменилась после снимка. Откат её не возвращает. */
+  gameChanged: boolean;
+  checks: Issue[];
+  blocked: boolean;
+}
+
+/** Сверка папки версии с тем, что было установлено. */
+export interface Integrity {
+  intact: boolean;
+  missing: Names;
+  changed: Names;
+  /** Файлы, которых Runekeeper не ставил. */
+  extra: Names;
+}
+
+export interface RemovalPlan {
+  id: Id;
+  removable: boolean;
+  profiles: Id[];
+  snapshots: { id: Id; profileId: Id; createdAt: string }[];
+  /** Профили незавершённых сессий. */
+  sessions: Id[];
+  sizeBytes: number;
+  fileCount: number;
+  /** null — версию держат ссылки, папку не проверяли. */
+  files: Integrity | null;
+}
+
+/** Папка, которую не удалось стереть, или отложенная копия. */
+export interface Leftover {
+  /** null у застрявшей уборки: её повторяет каждый listLeftovers. */
+  id: Id | null;
+  kind: 'stuck' | 'damaged' | 'config';
+  name: string | null;
+  version: string | null;
+  path: string;
+  sizeBytes: number | null;
+  modified: string | null;
+  issue: Issue | null;
 }
 
 /** Мастер большого мода. Источник и план остаются в ядре, окно знает номер источника. */
@@ -555,7 +635,7 @@ export interface Backend {
   setActiveProfile(id: Id): Promise<void>;
   setModEnabled(profileId: Id, modId: Id, enabled: boolean): Promise<void>;
   setLoadOrder(profileId: Id, modIds: Id[]): Promise<void>;
-  /** Добавляет мод последним или меняет его версию на месте. */
+  /** Добавляет мод последним. Другую версию ставит только applyVersionChange. */
   setProfileMod(profileId: Id, modId: Id, versionId: Id): Promise<void>;
   removeProfileMod(profileId: Id, modId: Id): Promise<void>;
   listMods(): Promise<Mod[]>;
@@ -579,11 +659,36 @@ export interface Backend {
   /** Прерывает проверку или установку: её вызов завершится ошибкой CANCELLED. */
   cancelTask(id: Id): Promise<void>;
   discardArchive(id: Id): Promise<void>;
-  analyzeProfile(profileId: Id): Promise<Check[]>;
+  /** Полная сверка больших модов длится секунды: ход приходит в onprogress. */
+  analyzeProfile(profileId: Id, onprogress?: OnProgress): Promise<Check[]>;
+  planVersionChange(
+    profileId: Id,
+    change: VersionChange,
+    onprogress?: OnProgress,
+  ): Promise<ChangePlan>;
+  /** Возвращает проверку новой сборки. Сохранения не меняются. */
+  applyVersionChange(profileId: Id, planId: Id, onprogress?: OnProgress): Promise<Issue[]>;
+  verifyModVersion(versionId: Id, onprogress?: OnProgress): Promise<Integrity>;
+  /** sourceId — осмотренный архив, а у большого мода (managed) — осмотренный источник мастера. */
+  repairModVersion(
+    versionId: Id,
+    sourceId: Id,
+    managed: boolean,
+    onprogress?: OnProgress,
+  ): Promise<void>;
+  planVersionRemoval(versionId: Id, onprogress?: OnProgress): Promise<RemovalPlan>;
+  /** Замечание — версии уже нет, но её папку стереть не удалось. */
+  removeModVersion(planId: Id, onprogress?: OnProgress): Promise<Issue | null>;
+  listLeftovers(): Promise<Leftover[]>;
+  removeLeftover(id: Id): Promise<void>;
+  /** text — ровно то, что попадёт в файл. */
+  previewReport(profileId: Id, onprogress?: OnProgress): Promise<{ id: Id; text: string }>;
+  /** Место выбирают в системном диалоге. false — пользователь передумал. */
+  saveReport(id: Id): Promise<boolean>;
   getEngine(): Promise<Engine>;
   /** Скачивает и ставит закреплённую ME3. Прерывает cancelTask(engine.id). */
   installEngine(id: Id, onprogress: (p: TaskProgress) => void): Promise<void>;
-  preflight(request: LaunchRequest): Promise<Preflight>;
+  preflight(request: LaunchRequest, onprogress?: OnProgress): Promise<Preflight>;
   /** Возвращается сразу после старта, дальше состояние приходит в onSession. */
   startSession(request: LaunchRequest): Promise<Session>;
   /** Незавершённые сессии. */

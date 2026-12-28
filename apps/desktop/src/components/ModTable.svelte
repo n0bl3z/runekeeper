@@ -40,7 +40,8 @@
       const entry = profile.mods.find((m) => m.modId === id);
       if (!mod || !entry || (visible && !visible.has(id))) return [];
       const version = mod.versions.find((v) => v.id === entry.versionId)?.label ?? mod.version;
-      return [{ mod, version, enabled: entry.enabled, position: i + 1 }];
+      const other = mod.versions.find((v) => v.id !== entry.versionId)?.id;
+      return [{ mod, version, other, enabled: entry.enabled, position: i + 1 }];
     }),
   );
 
@@ -117,7 +118,7 @@
     </tr>
   </thead>
   <tbody bind:this={body}>
-    {#each rows as { mod, version, enabled, position } (mod.id)}
+    {#each rows as { mod, version, other, enabled, position } (mod.id)}
       {const shift = $derived(
         dragging && target === position - 1 ? target - order.indexOf(dragging) : 0,
       )}
@@ -175,7 +176,22 @@
             {/if}
           </div>
         </td>
-        <td class="ver muted"><span class="clamp" title={version}>{version}</span></td>
+        <td class="ver muted">
+          <span class="clamp" title={version}>{version}</span>
+          {#if detailed && other}
+            <button
+              class="switch small"
+              aria-label="{t.versions.open} {mod.name}"
+              onclick={() =>
+                (app.changing = {
+                  profileId: profile.id,
+                  change: { kind: 'set', modId: mod.id, versionId: other },
+                })}
+            >
+              {t.versions.open}
+            </button>
+          {/if}
+        </td>
         {#if detailed}
           <td class="deps muted">{mod.dependencies.length}</td>
           <td class="compat">
@@ -254,6 +270,16 @@
   }
   .ver {
     width: 116px;
+  }
+  .switch {
+    min-height: 26px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--gold-bright);
+    text-align: left;
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
   .deps {
     width: 112px;

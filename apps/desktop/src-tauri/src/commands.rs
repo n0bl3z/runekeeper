@@ -20,6 +20,7 @@ use crate::{
     core::{Core, InstallRequest, NewProfile, ProfilePatch},
     overhaul::*,
     play::Emit,
+    versions::*,
     views::*,
 };
 
@@ -87,6 +88,16 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         list_mods,
         list_mod_files,
         analyze_profile,
+        plan_version_change,
+        apply_version_change,
+        verify_mod_version,
+        repair_mod_version,
+        plan_version_removal,
+        remove_mod_version,
+        list_leftovers,
+        remove_leftover,
+        preview_report,
+        save_report,
         pick_archive,
         inspect_archive,
         preview_install,
@@ -145,7 +156,16 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
     let info = AppInfo {
         version: app.package_info().version.to_string(),
         platform: if cfg!(windows) { "Windows" } else { "Linux" },
-        features: &["install", "filePicker", "launch", "saves", "engine", "logs"],
+        features: &[
+            "install",
+            "filePicker",
+            "launch",
+            "saves",
+            "engine",
+            "logs",
+            "rollback",
+            "report",
+        ],
         recovered: core.recovered,
         notices,
         finished,
@@ -281,8 +301,130 @@ async fn list_mod_files(app: State<'_, App>, version_id: Uuid) -> Result<FilesVi
 }
 
 #[tauri::command]
-async fn analyze_profile(app: State<'_, App>, profile_id: Uuid) -> Result<Vec<CheckView>> {
-    app.core().await?.analyze_profile(profile_id).await
+async fn analyze_profile<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    profile_id: Uuid,
+) -> Result<Vec<CheckView>> {
+    let core = app.core().await?;
+    core.analyze_profile(profile_id, reporter(handle, profile_id))
+        .await
+}
+
+#[tauri::command]
+async fn plan_version_change<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    profile_id: Uuid,
+    change: ChangeInput,
+) -> Result<ChangePlanView> {
+    let core = app.core().await?;
+    core.plan_change(profile_id, change, reporter(handle, profile_id))
+        .await
+}
+
+#[tauri::command]
+async fn apply_version_change<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    profile_id: Uuid,
+    plan_id: Uuid,
+) -> Result<Vec<IssueView>> {
+    let core = app.core().await?;
+    core.apply_change(profile_id, plan_id, reporter(handle, profile_id))
+        .await
+}
+
+#[tauri::command]
+async fn verify_mod_version<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    version_id: Uuid,
+) -> Result<IntegrityView> {
+    let core = app.core().await?;
+    core.verify_version(version_id, reporter(handle, version_id))
+        .await
+}
+
+/// Источник — архив из `pick_archive` или, у большого мода, источник из `pick_overhaul`.
+#[tauri::command]
+async fn repair_mod_version<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    version_id: Uuid,
+    source_id: Uuid,
+    managed: bool,
+) -> Result<()> {
+    let core = app.core().await?;
+    if managed {
+        return core.repair_overhaul(version_id, source_id).await;
+    }
+    core.repair_version(version_id, source_id, stages(reporter(handle, source_id)))
+        .await
+}
+
+#[tauri::command]
+async fn plan_version_removal<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    version_id: Uuid,
+) -> Result<RemovalView> {
+    let core = app.core().await?;
+    core.plan_removal(version_id, reporter(handle, version_id))
+        .await
+}
+
+#[tauri::command]
+async fn remove_mod_version<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    plan_id: Uuid,
+) -> Result<Option<IssueView>> {
+    let core = app.core().await?;
+    core.remove_version(plan_id, reporter(handle, plan_id))
+        .await
+}
+
+#[tauri::command]
+async fn list_leftovers(app: State<'_, App>) -> Result<Vec<LeftoverView>> {
+    app.core().await?.leftovers().await
+}
+
+#[tauri::command]
+async fn remove_leftover(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.remove_leftover(id).await
+}
+
+#[tauri::command]
+async fn preview_report<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    profile_id: Uuid,
+) -> Result<ReportView> {
+    let core = app.core().await?;
+    core.preview_report(profile_id, reporter(handle, profile_id))
+        .await
+}
+
+/// `false` — пользователь передумал.
+#[tauri::command]
+async fn save_report<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+    id: Uuid,
+) -> Result<bool> {
+    let core = app.core().await?;
+    let path = ask(&window, |dialog, done| {
+        dialog
+            .set_file_name("runekeeper-report.json")
+            .add_filter("JSON", &["json"])
+            .save_file(done);
+    })
+    .await?;
+    match path {
+        Some(path) => core.save_report(id, path).await.map(|()| true),
+        None => Ok(false),
+    }
 }
 
 #[tauri::command]
@@ -370,8 +512,14 @@ async fn install_engine<R: Runtime>(handle: AppHandle<R>, app: State<'_, App>) -
 }
 
 #[tauri::command]
-async fn preflight(app: State<'_, App>, request: LaunchRequest) -> Result<PreflightView> {
-    app.core().await?.preflight(&request).await
+async fn preflight<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    request: LaunchRequest,
+) -> Result<PreflightView> {
+    let core = app.core().await?;
+    let report = reporter(handle, request.profile_id);
+    core.preflight(&request, report).await
 }
 
 #[tauri::command]

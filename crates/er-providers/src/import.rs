@@ -113,7 +113,7 @@ pub async fn import(
     progress: impl FnMut(Progress) -> ControlFlow<()> + Send + 'static,
 ) -> Result<Outcome> {
     let lock = Arc::new(lock(workspace)?);
-    recover_locked(workspace, db).await?;
+    clean_locked(workspace, db).await?;
 
     let version_id = Uuid::new_v4();
     let (new_mod, mod_id) = match request.target {
@@ -190,6 +190,8 @@ pub async fn import(
     let target = workspace.mod_version_dir(mod_id, version_id);
     let repairing = repair.is_some();
     check_library_parent(&target)?;
+    // Чужая застрявшая уборка не мешает, своя должна закончиться до ремонта.
+    finish(workspace, db, &job, mod_id, version_id).await?;
     let work = {
         let (job, lock) = (job.clone(), lock.clone());
         blocking(move || {
@@ -250,7 +252,7 @@ pub async fn verify_version(ws: &Workspace, db: &Storage, id: Uuid) -> Result<In
 /// Точка фиксации — DELETE в SQLite. До неё recover оставит версию, после — дочистит.
 pub async fn remove_version(ws: &Workspace, db: &Storage, plan: &RemovalPlan) -> Result<()> {
     let _lock = lock(ws)?;
-    recover_locked(ws, db).await?;
+    clean_locked(ws, db).await?;
     let (m, v) = (plan.mod_id, plan.version_id);
     let target = ws.mod_version_dir(m, v);
     check_library_parent(&target)?;
@@ -272,6 +274,7 @@ pub async fn remove_version(ws: &Workspace, db: &Storage, plan: &RemovalPlan) ->
         ));
     }
     let job = ws.staging_dir().join(format!("{PREFIX}{m}_{v}"));
+    finish(ws, db, &job, m, v).await?;
     fs::create_dir(&job).map_err(|e| write_error(&job, &e))?;
     sync_dir(&ws.staging_dir())?;
     let result = db.commit_removal(plan).await;
@@ -338,17 +341,38 @@ pub(crate) async fn replace(
     .await
 }
 
+/// Итог уборки `staging`.
+#[derive(Debug, Default)]
+pub struct Cleanup {
+    pub finished: usize,
+    /// Папки, которые убрать не удалось, и причина. Остальным модам они не мешают:
+    /// у каждого журнала свои мод и версия. Следующая уборка попробует снова.
+    pub stuck: Vec<(PathBuf, Error)>,
+}
+
 /// Убирает следы прерванных импортов. Вызывать при старте приложения.
-/// Возвращает число найденных импортов; `IMPORT_BUSY`, если импорт идёт сейчас.
+/// Возвращает число убранных импортов; `IMPORT_BUSY`, если импорт идёт сейчас.
 pub async fn recover(workspace: &Workspace, db: &Storage) -> Result<usize> {
+    Ok(clean_staging(workspace, db).await?.finished)
+}
+
+/// То же, но с папками, которые застряли.
+pub async fn clean_staging(workspace: &Workspace, db: &Storage) -> Result<Cleanup> {
     let _lock = lock(workspace)?;
-    recover_locked(workspace, db).await
+    clean_locked(workspace, db).await
 }
 
 pub(crate) async fn recover_locked(workspace: &Workspace, db: &Storage) -> Result<usize> {
+    Ok(clean_locked(workspace, db).await?.finished)
+}
+
+async fn clean_locked(workspace: &Workspace, db: &Storage) -> Result<Cleanup> {
     let staging = workspace.staging_dir();
     let read = |e: io::Error| write_error(&staging, &e);
-    let mut count = crate::managed::recover(workspace, db).await?;
+    let mut done = Cleanup {
+        finished: crate::managed::recover(workspace, db).await?,
+        stuck: vec![],
+    };
     for item in fs::read_dir(&staging).map_err(read)? {
         let item = item.map_err(read)?;
         let name = item.file_name();
@@ -357,11 +381,13 @@ pub(crate) async fn recover_locked(workspace: &Workspace, db: &Storage) -> Resul
             .and_then(|name| name.strip_prefix(PREFIX)?.split_once('_'))
             .and_then(|(m, v)| Some((Uuid::parse_str(m).ok()?, Uuid::parse_str(v).ok()?)));
         if let Some((mod_id, version_id)) = ids {
-            finish(workspace, db, &item.path(), mod_id, version_id).await?;
-            count += 1;
+            match finish(workspace, db, &item.path(), mod_id, version_id).await {
+                Ok(_) => done.finished += 1,
+                Err(e) => done.stuck.push((item.path(), e)),
+            }
         }
     }
-    Ok(count)
+    Ok(done)
 }
 
 /// Удаляет файлы версии, если её нет в БД, и затем журнал. Возвращает, есть ли версия в БД.

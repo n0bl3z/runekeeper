@@ -3,12 +3,12 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
 """
-import argparse, hashlib, json, os, shutil, signal, socket, sqlite3, ssl, stat, subprocess, sys, tempfile, threading, time
+import argparse, hashlib, json, os, shutil, signal, socket, sqlite3, ssl, stat, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 
 STEAM_ID = "76561198000012345"
@@ -282,6 +282,21 @@ class Window:
     def type(self, text):
         subprocess.run(["xdotool", "type", "--delay", "15", text], check=True)
 
+    def save_as(self, path):
+        """Системный диалог сохранения: папка и имя вставляются одним путём."""
+        self.see("File Chooser Widget")
+        focused = self.atspi.StateType.FOCUSED
+        for _ in range(20):
+            time.sleep(0.2)
+            fields = [n for n in self.nodes() if n.is_editable_text() and n.get_state_set().contains(focused)]
+            if fields and self.atspi.EditableText.set_text_contents(fields[-1], str(path)):
+                break
+        else:
+            raise AssertionError("нет поля имени в диалоге сохранения")
+        self.keys("Return")
+        time.sleep(1)
+        assert "File Chooser Widget" not in self.text(), "диалог сохранения не закрылся"
+
     def pick(self, path):
         """Системный диалог GTK."""
         self.see("File Chooser Widget")
@@ -307,6 +322,10 @@ class Window:
             node = self.find("Open", ("button", "push button"))
             node.do_action(0) if node else self.keys("Return")
         raise AssertionError("диалог выбора не закрылся")
+
+    def quiet(self):
+        """Уведомления висят 6 с и закрывают нижний правый угол, а дерево доступности их не показывает."""
+        time.sleep(6.5)
 
     def shot(self, name):
         self.shots += 1
@@ -730,6 +749,183 @@ def scenario_overhaul(g):
     g.ok("запуск закрыт с причиной, программ автора в библиотеке нет, источник не изменён")
 
 
+def library(g, name):
+    """Версии мода из БД: метка → папка."""
+    with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
+        rows = db.execute("SELECT v.version_label, hex(m.id), hex(v.id) FROM mod_versions v"
+                          " JOIN mods m ON m.id = v.mod_id WHERE m.name = ?", (name,)).fetchall()
+    return {label: g.data / "mods" / str(uuid.UUID(m)) / str(uuid.UUID(v)) for label, m, v in rows}
+
+
+def active(g):
+    """Версия мода в профиле и число снимков."""
+    with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
+        [[label]] = db.execute("SELECT v.version_label FROM profile_mods p JOIN mod_versions v ON v.id = p.version_id")
+        [[count]] = db.execute("SELECT count(*) FROM profile_snapshots")
+    return label, count
+
+
+def add_version(g, archive, target, version):
+    win = g.win
+    win.click("Обзор модов")
+    win.click("Выбрать архив")
+    win.pick(archive)
+    win.see("Пересечения с профилем")
+    if target:
+        win.choose("Что установить")
+        win.see(f"Новая версия: {target}")
+    win.click("Метка версии", ENTRY)
+    win.keys("ctrl+a")
+    win.type(version)
+    win.click("Установить", last=True)
+
+
+def scenario_versions(g):
+    win = g.win
+    g.first_profile()
+    add_version(g, g.root / "first.zip", None, "1.0")
+    win.see("1 мод")
+    add_version(g, g.root / "second.zip", "first", "2.0")
+    win.see("Сменить версию: first", 40)
+    win.see("Что изменится")
+    win.see("Изменятся файлы: 2")
+    win.see("Сохранения не меняются")
+    assert active(g) == ("1.0", 0), "профиль изменился до подтверждения"
+    win.shot("version-plan")
+    win.click("Сменить версию", last=True)
+    # Уведомления в углу WebKitGTK экранному диктору не отдаёт, итог виден по БД.
+    g.until("версия не изменилась", lambda: active(g) == ("2.0", 1))
+    g.ok("две версии мода: разница показана, профиль обновлён, снимок сохранён")
+
+    win.click("История")
+    win.click("Сравнить и откатить…")
+    win.see("Сохранения не откатываются: персонаж")
+    win.choose("Что вернуть")
+    win.see("Только мод «first»")
+    win.see("Что изменится")
+    win.shot("rollback-one")
+    win.click("Откатить мод", last=True)
+    g.until("мод не откатился", lambda: active(g) == ("1.0", 2))
+    time.sleep(1)
+    # Верхний снимок сделан перед откатом: в нём версия 2.0.
+    win.click("Сравнить и откатить…")
+    win.click("Откатить сборку", last=True)
+    g.until("сборка не откатилась", lambda: active(g) == ("2.0", 3))
+    time.sleep(1)
+    win.click("Сравнить и откатить…")
+    win.click("Откатить сборку", last=True)
+    g.until("сборка не откатилась", lambda: active(g) == ("1.0", 4))
+    g.ok("откат одного мода и всей сборки, сохранения не тронуты")
+
+    folder = library(g, "first")["1.0"]
+    (folder / "package/regulation.bin").write_text("порча")
+    (folder / "notes.txt").write_text("мои заметки")
+    win.click("Диагностика")
+    win.click("Зависимости")
+    win.see("Файлы мода изменены или пропали", 40)
+    win.shot("doctor-damaged")
+    win.click("Проверить и восстановить")
+    win.see("Установленные версии")
+    win.click("Проверить файлы", last=True)
+    win.see("Повреждена")
+    win.see("notes.txt")
+    win.quiet()
+    win.shot("mod-damaged")
+    win.click("Восстановить из архива")
+    win.pick(g.root / "second.zip")
+    win.see("Это не тот источник", 40)
+    win.click("Восстановить из архива")
+    win.pick(g.root / "first.zip")
+    win.see("Файлы целы", 40)
+    assert (folder / "package/regulation.bin").read_text() == "a"
+    [kept] = (g.data / "staging").glob("damaged-*")
+    assert (kept / "notes.txt").read_text() == "мои заметки"
+    win.click("Диагностика")
+    win.click("Зависимости")
+    win.see("Зависимости: всё в порядке", 40)
+    g.ok("порча найдена, чужой архив отклонён, версия восстановлена, прежняя папка отложена")
+
+    win.click("Мои моды")
+    win.see("Папка до восстановления: first, 1.0")
+    win.quiet()
+    win.shot("cleanup-kept")
+    win.click("Удалить…", last=True)
+    win.see("Удалить отложенную копию?")
+    assert kept.exists(), "копия удалена без подтверждения"
+    win.click("Удалить", last=True)
+    g.until("отложенная копия осталась", lambda: not kept.exists())
+    g.ok("отложенная копия показана с размером и удалена после подтверждения")
+
+    win.click("Диагностика")
+    win.click("Отчёт")
+    win.see("schemaVersion")
+    win.shot("report")
+    win.click("Сохранить как…")
+    win.save_as(g.root / "home/report.json")
+    saved = g.root / "home/report.json"
+    g.until("отчёт не сохранён", lambda: saved.exists() and saved.stat().st_size > 0)
+    report = saved.read_text()
+    assert json.loads(report)["schemaVersion"] == 1
+    assert str(g.root) not in report and "first" not in report and STEAM_ID not in report, report
+    g.ok("отчёт показан и сохранён через системный диалог, путей и названий в нём нет")
+
+    win.quiet()
+    newer = library(g, "first")["2.0"]
+    win.click("Мои моды")
+    win.click("first", ("link",))
+    win.click("Удалить версию 2.0")
+    win.see("Удалить нельзя: версия ещё используется")
+    win.see("Снимки в истории")
+    win.shot("removal-used")
+    win.click("Отмена", last=True)
+    assert newer.exists()
+    # Снимки держит профиль. Без него обе версии свободны.
+    win.click("Профили")
+    win.click("Действия: Мой профиль")
+    win.click("Удалить профиль…")
+    win.click("Удалить", last=True)
+    g.until("профиль не удалён", lambda: not library_profiles(g))
+    win.quiet()
+    (newer / "own.txt").write_text("мой файл")
+    (newer / "package/parts").chmod(0o555)
+    win.click("Мои моды")
+    win.click("first", ("link",))
+    win.click("Удалить версию 2.0")
+    win.see("own.txt")
+    win.see("Вместе с версией сотрутся")
+    win.shot("removal-plan")
+    assert newer.exists()
+    win.click("Удалить версию", last=True)
+    win.see("Не стёрлась папка удалённой версии", 40)
+    win.see("Permission denied")
+    assert not newer.exists() and list(library(g, "first")) == ["1.0"]
+    win.quiet()
+    win.shot("cleanup-stuck")
+    g.ok("удаление по плану: ссылки и посторонний файл показаны, застрявшая папка объяснена")
+
+    add_version(g, g.root / "second.zip", None, "9.0")
+    win.see("9.0", 40)
+    assert "9.0" in library(g, "second")
+    g.ok("застрявшая папка не мешает импорту другого мода")
+    [stuck] = (g.data / "staging").glob("import-*_*")
+    (stuck / "removed/package/parts").chmod(0o755)
+    win.click("Мои моды")
+    g.until("уборка не закончена", lambda: not stuck.exists())
+    win.gone("Не стёрлась папка")
+    win.quiet()
+    win.click("first", ("link",))
+    win.click("Удалить версию 1.0")
+    win.click("Удалить версию", last=True)
+    g.until("последняя версия осталась", lambda: not folder.exists())
+    assert library(g, "first") == {}
+    g.ok("после возврата прав уборка закончена, последняя версия удалена вместе с записью мода")
+
+
+def library_profiles(g):
+    with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
+        return db.execute("SELECT name FROM profiles").fetchall()
+
+
 def inside(root, scenario):
     log = open(root / "xvfb.log", "wb")
     screen = subprocess.Popen(["Xvfb", ":7", "-screen", "0", "1280x800x24", "-nolisten", "tcp",
@@ -744,7 +940,7 @@ def inside(root, scenario):
     try:
         g.isolation()
         {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside,
-         "overhaul": scenario_overhaul}[scenario](g)
+         "overhaul": scenario_overhaul, "versions": scenario_versions}[scenario](g)
         g.private()
         g.originals()
         print(f"{scenario}: пройдено", flush=True)
@@ -764,7 +960,7 @@ if __name__ == "__main__":
         inside(Path(sys.argv[2]), sys.argv[3])
     else:
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-        parser.add_argument("scenario", nargs="?", default="gate", choices=["gate", "failures", "outside", "overhaul"])
+        parser.add_argument("scenario", nargs="?", default="gate", choices=["gate", "failures", "outside", "overhaul", "versions"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
         sys.exit(host(parser.parse_args()))

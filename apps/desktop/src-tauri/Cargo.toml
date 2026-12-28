@@ -24,7 +24,7 @@ tauri = { version = "=2.13.1", features = [] }
 # Вызывается только из Rust: разрешений для WebView плагин не получает.
 tauri-plugin-dialog = "=2.9.0"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "sync"] }
+tokio = { version = "1", features = ["macros", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]

@@ -70,6 +70,9 @@
 | `BaseRow`, `StrategyBadges` | «Основа сборки» без ручки и флажка; ME3 Managed, Experimental, Import Only |
 | `BaseConflictDialog`, `BuildDialog` | вторая основа; профиль из установленного. Открываются через `app.baseConflict` и `app.building` |
 | `ModPurpose` | назначение мода и цель дополнения |
+| `VersionDialog` | разница и последствия смены версии или отката. Открывается через `app.changing` |
+| `ModVersions`, `RemoveVersionDialog`, `Leftovers` | версии мода с проверкой и восстановлением; удаление в два шага; раздел «Уборка» |
+| `ReportDialog`, `FileNames`, `Progress` | предпросмотр отчёта; свёрнутый список файлов; ход долгого действия |
 | `IssueActions`, `AccountSelect` | кнопки исправления из ядра; выбор аккаунта |
 
 Готовые классы лежат в `base.css`: `card`, `row`, `stack`, `spread`, `grow`, `muted`, `small`, `clip` (одна строка), `clamp` (две строки).

@@ -4,6 +4,7 @@
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
   import Empty from '../components/Empty.svelte';
+  import Leftovers from '../components/Leftovers.svelte';
   import Loader from '../components/Loader.svelte';
   import Locked from '../components/Locked.svelte';
   import Menu from '../components/Menu.svelte';
@@ -12,7 +13,7 @@
   import Select from '../components/Select.svelte';
   import { untrack } from 'svelte';
   import { backend } from '../lib/api';
-  import type { Id, Profile } from '../lib/api/types';
+  import type { Id, OnProgress, Profile } from '../lib/api/types';
   import { app } from '../lib/app.svelte';
   import { t } from '../lib/i18n';
   import { Folder, FolderOpen, Layers, Plus, Search } from '../lib/icons';
@@ -41,8 +42,8 @@
     ),
   );
 
-  const load = async () => {
-    const checks = profileId ? await backend.analyzeProfile(profileId) : [];
+  const load = async (onprogress: OnProgress) => {
+    const checks = profileId ? await backend.analyzeProfile(profileId, onprogress) : [];
     const conflicts = checks.find((c) => c.id === 'conflicts')?.issues ?? [];
     return new Set(conflicts.filter((i) => i.severity !== 'info').flatMap((i) => i.modIds));
   };
@@ -183,6 +184,7 @@
       </div>
     {/if}
   {/if}
+  <Leftovers />
 </div>
 
 <style>

@@ -5,9 +5,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use er_core::{EngineStatus, EngineVersion, Error, Issue, Profile, Result, Severity};
+use er_core::{EngineStatus, EngineVersion, Error, Issue, Profile, Result};
 use er_launch::{
-    GameGuard, LaunchRequest, Recovered, Session,
+    DiagnosticService, GameGuard, LaunchRequest, Recovered, Session,
     saves::{BackupSummary, profile_save_name},
     saves::{FsSyncChecker, RetentionPlan, SaveAccountCandidate, SaveLocation, SaveManager},
 };
@@ -196,38 +196,52 @@ impl Core {
 
     // Запуск
 
-    pub async fn preflight(&self, request: &LaunchRequest) -> Result<PreflightView> {
+    pub async fn preflight(
+        &self,
+        request: &LaunchRequest,
+        report: impl FnMut(&'static str, u64, u64),
+    ) -> Result<PreflightView> {
         let scan = self.scan(true).await?;
-        let found = self.launcher.preflight(&scan.discovery, request).await?;
+        let total = self.profile_weight(request.profile_id).await?;
+        let work = self.launcher.preflight(&scan.discovery, request);
+        let found = Self::verifying(total, report, work).await?;
         Ok(PreflightView {
             checks: issues(found.checks.into_iter().map(|c| c.issue)),
             plan: found.plan,
         })
     }
 
-    /// Проверки для диагностики. Аккаунт и согласие на копию спрашивает окно запуска,
-    /// поэтому здесь это сведения, а не ошибки.
-    pub(crate) async fn launch_issues(&self, scan: &Scan, id: Uuid) -> Result<Vec<Issue>> {
+    /// Проверки для диагностики и текст отчёта по ним.
+    pub(crate) async fn launch_issues(
+        &self,
+        scan: &Scan,
+        id: Uuid,
+    ) -> Result<(Vec<Issue>, String)> {
         let request = LaunchRequest {
             profile_id: id,
             account_ref: self.last_account(id).await?,
             confirm_first_copy: false,
         };
-        let found = self.launcher.preflight(&scan.discovery, &request).await?;
-        let soften = |mut issue: Issue| {
-            if matches!(
-                issue.error.code,
-                "ACCOUNT_NOT_SELECTED" | "FIRST_COPY_CONFIRMATION"
-            ) {
-                issue.error.severity = Severity::Info;
-            }
-            issue
-        };
-        Ok(found.checks.into_iter().map(|c| soften(c.issue)).collect())
+        let service = DiagnosticService::new(&self.launcher);
+        let found = service.diagnose(&scan.discovery, &request).await?;
+        let mut list: Vec<_> = found.checks().iter().map(|c| c.issue.clone()).collect();
+        let has = |code| list.iter().any(|i| i.error.code == code);
+        // Невыбранный аккаунт — вопрос окна запуска. У основы и сессии есть свои, более точные причины.
+        let isolation = has("ACCOUNT_NOT_SELECTED") || has("OVERHAUL_SAVE_ISOLATION_UNVERIFIED");
+        let recovery = has("RECOVERY_REQUIRED");
+        list.retain(|i| match i.error.code {
+            "SAVE_ISOLATION_UNVERIFIED" => !isolation,
+            "SESSION_UNFINISHED" => !recovery,
+            _ => true,
+        });
+        Ok((
+            list.into_iter().map(Self::soften).collect(),
+            found.export()?,
+        ))
     }
 
     /// Аккаунт, который пользователь выбрал при прошлом запуске этого профиля.
-    async fn last_account(&self, profile_id: Uuid) -> Result<Option<String>> {
+    pub(crate) async fn last_account(&self, profile_id: Uuid) -> Result<Option<String>> {
         let sessions = self.db.sessions(profile_id).await?;
         Ok(sessions.into_iter().find_map(|s| s.account_ref))
     }

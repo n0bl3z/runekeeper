@@ -29,6 +29,8 @@ import {
   type SourceInventory,
   type SourceReview,
   type TaskProgress,
+  type Integrity,
+  type Leftover,
 } from './types';
 
 /** Состояния, которые можно открыть адресом ?demo=… или из Настроек. */
@@ -54,7 +56,16 @@ const GAME = '1.16.1';
 const ENGINE = '0.9.0';
 
 /** Что демо умеет показать. Остальное закрыто, как и в приложении. Игру демо не запускает. */
-const available: Feature[] = ['install', 'filePicker', 'launch', 'saves', 'engine', 'logs'];
+const available: Feature[] = [
+  'install',
+  'filePicker',
+  'launch',
+  'saves',
+  'engine',
+  'logs',
+  'rollback',
+  'report',
+];
 
 const installations: Installation[] = [
   {
@@ -94,6 +105,9 @@ const runtimes: Runtime[] = [
 
 type DemoMod = Mod & { files: string[] };
 const versionId = (id: Id, label: string) => `${id}@${label}`;
+
+/** Прежние версии, которые остались в библиотеке. */
+const older: Record<Id, string[]> = { balance: ['2.0.3'], 'map-marks': ['1.0'] };
 
 const catalog: DemoMod[] = (
   [
@@ -346,9 +360,17 @@ const catalog: DemoMod[] = (
       {
         id: versionId(mod.id, mod.version),
         label: mod.version,
+        installedAt: mod.updatedAt,
         managed: kind === 'overhaul',
         addonTarget: kind === 'overhaul_addon' ? target : null,
       },
+      ...(older[mod.id] ?? []).map((label) => ({
+        id: versionId(mod.id, label),
+        label,
+        installedAt: ago(24 * 90),
+        managed: false,
+        addonTarget: null,
+      })),
     ],
   };
 });
@@ -488,6 +510,62 @@ const demoBackups = (): SaveBackup[] =>
     pinned: pinned as boolean,
     label: label as string | null,
   }));
+
+const names = (paths: string[]) => ({ total: paths.length, paths });
+const integrityOf = (broken: boolean): Integrity => ({
+  intact: !broken,
+  missing: names(broken ? ['package/msg/engus/item.msgbnd.dcx'] : []),
+  changed: names(broken ? ['package/regulation.bin'] : []),
+  extra: names([]),
+});
+const demoLeftovers = (): Leftover[] => [
+  {
+    id: null,
+    kind: 'stuck',
+    name: null,
+    version: null,
+    path: '/demo/runekeeper/staging/import-demo',
+    sizeBytes: null,
+    modified: null,
+    issue: {
+      id: 'stuck',
+      code: 'CLEANUP_STUCK',
+      severity: 'warning',
+      modIds: [],
+      subject: '/demo/runekeeper/staging/import-demo: Permission denied',
+      message: 'Не удалось стереть папку удалённого мода',
+      fix: 'Верните себе право записи на папку и повторите уборку в разделе «Мои моды»',
+    },
+  },
+  {
+    id: 'kept',
+    kind: 'damaged',
+    name: 'Большой ребаланс',
+    version: '2.1.0',
+    path: '/demo/runekeeper/staging/damaged-demo',
+    sizeBytes: 1331 * MB,
+    modified: ago(30),
+    issue: null,
+  },
+];
+const demoReport = JSON.stringify(
+  {
+    schemaVersion: 1,
+    os: 'linux',
+    arch: 'x86_64',
+    checks: [
+      {
+        code: 'MERGE_REQUIRED',
+        severity: 'BLOCKER',
+        message: 'Несколько модов меняют общий файл параметров',
+        fix: 'Оставьте один мод или найдите готовый патч',
+        actions: ['edit_profile', 'retry'],
+      },
+    ],
+  },
+  null,
+  2,
+);
 
 const downloads: Download[] = [
   {
@@ -758,6 +836,12 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
   let nextId = 1;
   let draftPlan: BuildManifest | null = null;
   let sourceVersion = '';
+  let nextChange: { id: Id; profileId: Id; mods: Profile['mods'] } | null = null;
+  let nextRemoval: { id: Id; versionId: Id } | null = null;
+  const damaged = new Set(blank ? [] : [versionId('balance', '2.0.3')]);
+  let leftovers = blank ? [] : demoLeftovers();
+  /** Состав сборки в снимках. У снимков из примера его задаёт savedMods. */
+  const saved: Record<Id, Profile['mods']> = {};
   const manifests: Record<Id, BuildManifest> = {};
   let settings: Settings = {
     libraryPath: '/demo/runekeeper',
@@ -787,6 +871,15 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       modCount: profile.mods.length,
     });
   };
+  const savedMods = (profile: Profile, snapshotId: Id): Profile['mods'] => {
+    if (saved[snapshotId]) return saved[snapshotId];
+    // Снимок s2 сделан до обновления одного мода, остальные совпадают с нынешней сборкой.
+    const mods = structuredClone(profile.mods);
+    if (snapshotId === 's2')
+      for (const m of mods) if (m.modId === 'balance') m.versionId = versionId('balance', '2.0.3');
+    return mods;
+  };
+  const versionOf = (id: Id) => mods.flatMap((m) => m.versions).find((v) => v.id === id);
   const plan = (mod: DemoMod, profileId: Id | null): InstallPlan => {
     const others = profileId ? modsOf(find(profileId), true).filter((m) => m.id !== mod.id) : [];
     const items = [
@@ -822,7 +915,15 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       source: 'local',
       version: label,
       kind: 'unknown',
-      versions: [{ id: versionId(id, label), label, managed: false, addonTarget: null }],
+      versions: [
+        {
+          id: versionId(id, label),
+          label,
+          installedAt: new Date().toISOString(),
+          managed: false,
+          addonTarget: null,
+        },
+      ],
       gameVersion: null,
       compatibility: 'unknown',
       categories: [],
@@ -958,9 +1059,10 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         const profile = find(profileId);
         if (mods.find((m) => m.id === modId)?.kind === 'overhaul')
           throw new BackendError('OVERHAUL_BASE_CONFLICT', modId);
-        const found = profile.mods.find((m) => m.modId === modId);
-        if (found) found.versionId = version;
-        else profile.mods.push({ modId, versionId: version, enabled: true });
+        if (profile.mods.some((m) => m.modId === modId && m.versionId !== version))
+          throw new BackendError('VERSION_PLAN_REQUIRED', modId);
+        if (!profile.mods.some((m) => m.modId === modId))
+          profile.mods.push({ modId, versionId: version, enabled: true });
         touch(profile, 'mods-changed');
       }),
     removeProfileMod: (profileId, modId) =>
@@ -1086,6 +1188,123 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           ok('folder'),
         ] satisfies Check[];
       }),
+    planVersionChange: (profileId, change) =>
+      reply(() => {
+        const profile = find(profileId);
+        const next = structuredClone(profile.mods);
+        if (change.kind === 'set') {
+          for (const m of next) if (m.modId === change.modId) m.versionId = change.versionId;
+        } else {
+          const old = savedMods(profile, change.snapshotId);
+          if (!change.modId) next.splice(0, next.length, ...old);
+          for (const m of next)
+            m.versionId = old.find((o) => o.modId === m.modId)?.versionId ?? m.versionId;
+        }
+        nextChange = { id: `plan-${nextId++}`, profileId, mods: next };
+        const side = (list: Profile['mods'], id: Id) => {
+          const m = list.find((x) => x.modId === id);
+          return m
+            ? {
+                label: versionOf(m.versionId)?.label ?? '',
+                enabled: m.enabled,
+                dependencies: mods.find((x) => x.id === id)?.dependencies.map((d) => d.name) ?? [],
+              }
+            : null;
+        };
+        const ids = [...new Set([...next, ...profile.mods].map((m) => m.modId))];
+        return {
+          id: nextChange.id,
+          mods: ids.flatMap((modId) => {
+            const [before, after] = [side(profile.mods, modId), side(next, modId)];
+            if (JSON.stringify(before) === JSON.stringify(after)) return [];
+            const files = mods.find((m) => m.id === modId)?.files ?? [];
+            const changed = before && after && before.label !== after.label;
+            return {
+              modId,
+              base: false,
+              before,
+              after,
+              files: changed
+                ? {
+                    changed: names(files.slice(0, 2)),
+                    added: names(files.slice(2)),
+                    removed: names([]),
+                  }
+                : null,
+            };
+          }),
+          other: [],
+          orderChanged:
+            next.length === profile.mods.length &&
+            next.some((m, i) => m.modId !== profile.mods[i].modId) &&
+            next.every((m) => profile.mods.some((x) => x.modId === m.modId)),
+          settingsChanged: false,
+          gameChanged: false,
+          checks: collisions(modsOf({ ...profile, mods: next }, true)).map((issue) => ({
+            ...issue,
+            severity: 'warning' as const,
+          })),
+          blocked: false,
+        };
+      }),
+    applyVersionChange: (profileId, planId) =>
+      reply(() => {
+        if (nextChange?.id !== planId || nextChange.profileId !== profileId)
+          throw new BackendError('PLAN_EXPIRED', planId, 'План устарел', 'Откройте его ещё раз');
+        const profile = find(profileId);
+        const before = profile.mods;
+        profile.mods = nextChange.mods;
+        nextChange = null;
+        touch(profile, 'mods-changed');
+        saved[profile.history[0].id] = before;
+        return [];
+      }),
+    verifyModVersion: (id) => reply(() => integrityOf(damaged.has(id))),
+    repairModVersion: (id) => reply(() => void damaged.delete(id)),
+    planVersionRemoval: (id) =>
+      reply(() => {
+        const uses = (list: Profile['mods']) => list.some((m) => m.versionId === id);
+        const used = profiles.filter((p) => uses(p.mods) || p.overhaul?.versionId === id);
+        const snapshots = profiles.flatMap((p) =>
+          p.history
+            .filter((s) => s.reason !== 'created' && uses(savedMods(p, s.id)))
+            .map((s) => ({ id: s.id, profileId: p.id, createdAt: s.createdAt })),
+        );
+        const removable = !used.length && !snapshots.length;
+        nextRemoval = { id: `removal-${nextId++}`, versionId: id };
+        return {
+          id: nextRemoval.id,
+          removable,
+          profiles: used.map((p) => p.id),
+          snapshots,
+          sessions: [],
+          sizeBytes: 3.4 * MB,
+          fileCount: 2,
+          files: removable
+            ? { ...integrityOf(false), intact: false, extra: names(['package/menu/заметки.txt']) }
+            : null,
+        };
+      }),
+    removeModVersion: (planId) =>
+      reply(() => {
+        if (nextRemoval?.id !== planId)
+          throw new BackendError('PLAN_EXPIRED', planId, 'План устарел', 'Откройте его ещё раз');
+        const { versionId: gone } = nextRemoval;
+        nextRemoval = null;
+        mods = mods.flatMap((m) => {
+          const versions = m.versions.filter((v) => v.id !== gone);
+          return versions.length ? { ...m, versions, version: versions[0].label } : [];
+        });
+        return null;
+      }),
+    listLeftovers: () => reply(() => leftovers),
+    removeLeftover: (id) =>
+      reply(() => {
+        leftovers = leftovers.filter((x) => x.id !== id);
+      }),
+    previewReport: () => reply(() => ({ id: 'report', text: demoReport })),
+    // Файл в браузере не пишется: системного диалога здесь нет.
+    saveReport: () => reply(() => false),
     getEngine: () =>
       reply(() => ({
         id: 'engine',

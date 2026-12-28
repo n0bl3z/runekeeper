@@ -42,7 +42,7 @@
 | `apps/desktop/src/lib/i18n/ru.ts` | все строки интерфейса |
 | `apps/desktop/src/styles/tokens.css` | цвета, кегли, отступы |
 | `apps/desktop/e2e/ui.mjs` | проверка собранного UI в Chromium и снимки |
-| `apps/desktop/e2e/gate.py` | gate MVP, сбои и большие моды (`overhaul`): release-сборка под Xvfb в песочнице |
+| `apps/desktop/e2e/gate.py` | gate MVP, сбои, большие моды (`overhaul`) и версии (`versions`): release-сборка под Xvfb в песочнице |
 | `docs/DESIGN.md`, `docs/ui-screenshots/` | правила дизайна и снимки экранов |
 | `.github/workflows/ci.yml` | UI и Rust на Linux и Windows; ещё не запускался |
 | `docs/ui-reference/` | макеты; не менять |
@@ -204,9 +204,30 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 
 ## C01
 
-Контракт для будущих команд Tauri: версии, снапшоты, откат, удаление из библиотеки, целостность и Mod Doctor. В этом срезе реализованы Rust API в `er-storage`, `er-providers` и `er-launch`, без команд Tauri и UI. Держать `VersionPlan`, `RemovalPlan` и `DiagnosticReport` на стороне Rust по одноразовым ID; не принимать из WebView произвольные пути или отредактированный профиль.
+Версии, снапшоты, откат, удаление из библиотеки, целостность и Mod Doctor. Команды и окна — в подразделе «C01 в приложении», таблица ниже описывает ядро под ними. `VersionPlan`, `RemovalPlan` и текст отчёта остаются на стороне Rust по одноразовым ID; не принимать из WebView произвольные пути или отредактированный профиль.
 
-| Предлагаемая команда | Ядро и данные для UI |
+### C01 в приложении
+
+Код: `src-tauri/src/versions.rs`, тесты `src-tauri/src/tests/versions.rs`, сценарий `e2e/gate.py versions`.
+
+| Команда | Что делает |
+|---|---|
+| `plan_version_change(profileId, change)` | `change` — `{kind:"set", modId, versionId}` или `{kind:"rollback", snapshotId, modId}`. Для основы из мастера ядро само находит сборку с нужной версией, той же установкой, средой и ME3; если её нет — `OVERHAUL_BUILD_REQUIRED` |
+| `apply_version_change(profileId, planId)` | снимок, запись и проверка запуска; возвращает замечания новой сборки |
+| `verify_mod_version(versionId)` | `Integrity`: пропавшие, изменённые, посторонние файлы |
+| `repair_mod_version(versionId, sourceId, managed)` | `sourceId` — осмотренный архив (`pick_archive`) или источник мастера (`pick_overhaul`). Другой источник — `REPAIR_SOURCE_MISMATCH` |
+| `plan_version_removal(versionId)` → `remove_mod_version(planId)` | ссылки, затем посторонние файлы; перед удалением папка сверяется ещё раз (`VERSION_FILES_CHANGED`). Ответ с замечанием `CLEANUP_STUCK` — версии уже нет, но папка не стёрлась |
+| `list_leftovers`, `remove_leftover(id)` | застрявшие папки (`stuck`, каждый показ повторяет уборку) и отложенные копии (`damaged`, `config`) |
+| `preview_report(profileId)` → `save_report(id)` | отчёт последней проверки; в файл попадает ровно показанный текст |
+
+- Окно смены версии и отката одно: `app.changing = { profileId, change }` открывает `VersionDialog`. `set_profile_mod` другую версию больше не ставит (`VERSION_PLAN_REQUIRED`).
+- **Ход сверки.** `Core::verifying(total, report, work)` шлёт `task/progress` с `stage: "verifying"`, `id` — профиль, версия или план. В интерфейсе достаточно передать `onprogress` из `Loader`.
+- **Уборка.** `clean_staging` возвращает `Cleanup { finished, stuck }`: застрявшая папка не останавливает импорт и удаление других модов. `kept_copies` и `remove_kept` — в `er_storage::integrity`.
+- `analyze_profile` использует `DiagnosticService`. Невыбранный аккаунт и незавершённую сессию показывает одной причиной, а не двумя.
+
+### Ядро C01
+
+| Операция | Ядро и данные для UI |
 |---|---|
 | `plan_version_change(profileId, change)` | `Launcher::plan_version_change(profile_id, change)` для `SetVersion { mod_id, version_id }`, `ManagedBase { source_profile }` или `Rollback { snapshot_id, mod_id }`. Возвращает `VersionPlan` (camelCase): `previous`, `proposed` (с зависимостями), `files` (`FileDiff`), `previousGame`, `game`, `previousEngine`, `engine`, `settingsChanged`, `checks`. Блокирующие проверки включают активную/незавершённую сессию, нечистую папку игры, конфликты, зависимости, несовместимые дополнения и целостность версий. |
 | `apply_version_change(planId, request?)` | `Launcher::apply_version_change(&plan)` или `Launcher::apply_and_preflight(&plan, &discovery, &request)` (для проверки сразу после обновления). Атомарно создаёт снапшот прежнего профиля с `game_version`/`regulation_hash` и обновляет профиль. Полный откат сохраняет текущее имя профиля. Откат сейва не выполняется никогда — это отдельная команда `restore_backup`. При изменении профиля или игры с момента предпросмотра возвращает `PROFILE_CHANGED`. |

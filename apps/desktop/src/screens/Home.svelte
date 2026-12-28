@@ -12,7 +12,7 @@
   import ProfileDialog from '../components/ProfileDialog.svelte';
   import Select from '../components/Select.svelte';
   import { backend } from '../lib/api';
-  import type { Id } from '../lib/api/types';
+  import type { Id, OnProgress } from '../lib/api/types';
   import { app } from '../lib/app.svelte';
   import { t } from '../lib/i18n';
   import {
@@ -53,9 +53,9 @@
   /** Причины, которые не исправить в приложении: установка не из обычного Steam. */
   const unsupported = ['LAUNCH_NOT_SUPPORTED', 'STEAM_GAME_REQUIRED', 'RUNTIME_UNSUPPORTED'];
 
-  const load = async (id: Id) => {
+  const load = async (id: Id, onprogress: OnProgress) => {
     const [checks, backups] = await Promise.all([
-      backend.analyzeProfile(id),
+      backend.analyzeProfile(id, onprogress),
       backend.listBackups(),
     ]);
     const issues = checks.flatMap((c) => c.issues);
@@ -85,7 +85,7 @@
     </div>
   {:else}
     {#key profile.id}
-      <Loader load={() => load(profile.id)}>
+      <Loader load={(p) => load(profile.id, p)}>
         {#snippet children(state)}
           <section class="hero card">
             <div class="art"><Cover cover={profile.cover} wide /></div>

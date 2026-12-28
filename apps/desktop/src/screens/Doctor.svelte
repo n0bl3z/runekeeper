@@ -8,6 +8,7 @@
   import Locked from '../components/Locked.svelte';
   import Menu from '../components/Menu.svelte';
   import Notice from '../components/Notice.svelte';
+  import ReportDialog from '../components/ReportDialog.svelte';
   import Select from '../components/Select.svelte';
   import { backend } from '../lib/api';
   import type { Check, CheckId, Severity } from '../lib/api/types';
@@ -53,10 +54,11 @@
   const profile = $derived(app.profiles.find((p) => p.id === router.route.id) ?? app.active);
   /** Отключить можно мод из списка профиля, но не основу. */
   const listed = (ids: string[]) => ids.filter((id) => profile?.mods.some((m) => m.modId === id));
-  /** О самой основе и её дополнениях: подробности здесь — не файл, который меняют моды. */
+  /** Об основе, дополнениях или повреждении: подробности здесь — не файл, который меняют моды. */
   const aboutBase = (check: Check, code: string) =>
-    check.id === 'overhaul' || code.startsWith('OVERHAUL_');
+    check.id === 'overhaul' || code.startsWith('OVERHAUL_') || code === 'MOD_FILES_DAMAGED';
   let picked = $state<CheckId | null>(null);
+  let reporting = $state(false);
 
   const rank: Severity[] = ['blocker', 'warning', 'info', 'ok'];
   const worst = (checks: Check[]) =>
@@ -96,7 +98,7 @@
     </div>
 
     {#key profile.id}
-      <Loader load={() => backend.analyzeProfile(profile.id)} rows={5}>
+      <Loader load={(p) => backend.analyzeProfile(profile.id, p)} rows={5}>
         {#snippet children(checks)}
           {const check = $derived(checks.find((c) => c.id === picked) ?? worst(checks))}
           <div class="summary row wrap">
@@ -110,7 +112,7 @@
               <CircleX size={24} />{t.doctor.errors(count(checks, 'blocker'))}
             </span>
             <span class="grow"></span>
-            <Button feature="report">{t.doctor.report}</Button>
+            <Button feature="report" onclick={() => (reporting = true)}>{t.doctor.report}</Button>
             <Button
               variant="primary"
               icon={RefreshCw}
@@ -218,7 +220,7 @@
                     </details>
                   {/if}
                   <div class="row wrap actions">
-                    {#if issue.code === 'SAVE_ISOLATION_UNVERIFIED'}
+                    {#if issue.code === 'SAVE_ISOLATION_UNVERIFIED' && !profile.separateSave}
                       <Button
                         variant="primary"
                         icon={Save}
@@ -292,6 +294,7 @@
       </Loader>
     {/key}
   </div>
+  {#if reporting}<ReportDialog {profile} onclose={() => (reporting = false)} />{/if}
 {/if}
 
 <style>

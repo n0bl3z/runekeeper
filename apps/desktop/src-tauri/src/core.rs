@@ -13,13 +13,13 @@ use er_core::{
     ActiveFile, ActiveMod, Error, FileRole, GameInstallation, InstallationStatus, Issue, Profile,
     ProfileMode, Result, Runtime, RuntimeKind, SavePolicy, Severity, Sha256, normalized_key,
 };
-use er_launch::{Launcher, prepare_launch};
+use er_launch::{Launcher, VersionPlan, prepare_launch};
 use er_platform::{APP_ID, Discovery, Sources, add_manual, refresh, save_runtime};
 use er_providers::{
-    ImportPreview, ImportRequest, LayoutChoice, Limits, Outcome, Progress, Target, import, preview,
-    recover,
+    ImportPreview, ImportRequest, LayoutChoice, Limits, Outcome, Progress, Target, clean_staging,
+    import, preview,
 };
-use er_storage::{Locations, Storage, Workspace};
+use er_storage::{Integrity, Locations, RemovalPlan, Storage, Workspace};
 use serde::Deserialize;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -29,6 +29,7 @@ use crate::{
     overhaul::{self, Source},
     play::Watched,
     settings::Settings,
+    versions::{Shown, stuck},
     views::{self, *},
 };
 
@@ -51,6 +52,11 @@ pub struct Core {
     archives: Mutex<HashMap<Uuid, Arc<Pending>>>,
     /// Источники, открытые в мастере большого мода.
     pub(crate) sources_open: Mutex<HashMap<Uuid, Arc<Source>>>,
+    pub(crate) change_plan: Shown<VersionPlan>,
+    pub(crate) removal_plan: Shown<(RemovalPlan, Integrity)>,
+    pub(crate) report: Shown<String>,
+    /// Профиль последней проверки и её отчёт.
+    pub(crate) last_report: Mutex<Option<(Uuid, String)>>,
     pub recovered: usize,
     pub notices: Vec<Error>,
 }
@@ -62,9 +68,9 @@ pub(crate) struct Scan {
 }
 
 /// Архив, выбранный в системном диалоге. Окно знает только его номер, а не путь.
-struct Pending {
-    path: PathBuf,
-    cancel: Arc<AtomicBool>,
+pub(crate) struct Pending {
+    pub(crate) path: PathBuf,
+    pub(crate) cancel: Arc<AtomicBool>,
     preview: Mutex<Option<Arc<ImportPreview>>>,
 }
 
@@ -187,7 +193,9 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
 /// Раздел диагностики для кода ядра.
 fn section(code: &str) -> &'static str {
     match code {
-        "GAME_DIR_MODIFIED" => "folder",
+        "GAME_DIR_MODIFIED" | "EXTERNAL_CHANGE" => "folder",
+        "GAME_START_TIMEOUT" => "runtime",
+        "REGULATION_VERSION_MISMATCH" => "game",
         "OVERHAUL_SAVE_ISOLATION_UNVERIFIED" => "saves",
         "OVERHAUL_BASE_CONFLICT" => "conflicts",
         c if c.starts_with("OVERHAUL_ADDON_") => "dependencies",
@@ -202,7 +210,8 @@ fn section(code: &str) -> &'static str {
         | "INCOMPATIBLE_MODS"
         | "INCOMPATIBLE_VERSION"
         | "MOD_FILES_MISSING"
-        | "MOD_FILES_DAMAGED" => "dependencies",
+        | "MOD_FILES_DAMAGED"
+        | "LIBRARY_UNREADABLE" => "dependencies",
         "FILE_OVERWRITE" | "MERGE_REQUIRED" | "DUPLICATE_FILES" | "DUPLICATE_NATIVE"
         | "PROXY_COLLISION" | "PROXY_NOT_LOADED" => "conflicts",
         _ => "runtime",
@@ -220,8 +229,11 @@ impl Core {
             detail: format!("{}: {}", path.display(), e.detail),
             ..e
         })?;
-        let recovered = match recover(&workspace, &db).await {
-            Ok(count) => count,
+        let recovered = match clean_staging(&workspace, &db).await {
+            Ok(done) => {
+                notices.extend(done.stuck.into_iter().map(|(_, error)| stuck(error)));
+                done.finished
+            }
             // Импорт идёт во второй копии приложения, он не прерван.
             Err(e) if e.code == "IMPORT_BUSY" => 0,
             Err(e) => {
@@ -244,6 +256,10 @@ impl Core {
             scan: Default::default(),
             archives: Default::default(),
             sources_open: Default::default(),
+            change_plan: Default::default(),
+            removal_plan: Default::default(),
+            report: Default::default(),
+            last_report: Default::default(),
             recovered,
             notices,
         })
@@ -495,12 +511,19 @@ impl Core {
         self.edit(id, |p| p.set_load_order(mod_ids)).await
     }
 
-    /// Добавляет мод последним или меняет его версию, не трогая место и включение.
+    /// Добавляет мод последним. Другую версию ставит только план: он делает снимок сборки.
     pub async fn set_profile_mod(&self, id: Uuid, mod_id: Uuid, version_id: Uuid) -> Result<()> {
         self.edit(id, |p| {
-            if let Some(item) = p.mods.iter_mut().find(|m| m.mod_id == mod_id) {
-                item.version_id = version_id;
-                return Ok(());
+            if let Some(item) = p.mods.iter().find(|m| m.mod_id == mod_id) {
+                if item.version_id == version_id {
+                    return Ok(());
+                }
+                return Err(Error::new(
+                    "VERSION_PLAN_REQUIRED",
+                    "В профиле уже есть другая версия этого мода",
+                    mod_id,
+                    "Смените версию на странице мода: Runekeeper покажет разницу и сохранит снимок",
+                ));
             }
             let enabled = p.mode != ProfileMode::Vanilla;
             p.add_mod(mod_id, version_id, enabled)
@@ -561,7 +584,11 @@ impl Core {
     // Диагностика
 
     /// Все известные причины, по которым профиль нельзя запустить, и предупреждения.
-    pub async fn analyze_profile(&self, id: Uuid) -> Result<Vec<CheckView>> {
+    pub async fn analyze_profile(
+        &self,
+        id: Uuid,
+        report: impl FnMut(&'static str, u64, u64),
+    ) -> Result<Vec<CheckView>> {
         let profile = self.db.profile(id).await?;
         let mut scan = self.scan(false).await?;
         let mut game = self.find_game(profile.installation_id).await?;
@@ -574,7 +601,10 @@ impl Core {
         }
         let chosen = self.find_runtime(profile.runtime_id).await?;
 
-        let mut found = self.launch_issues(&scan, id).await?;
+        let total = self.profile_weight(id).await?;
+        let work = self.launch_issues(&scan, id);
+        let (mut found, text) = Self::verifying(total, report, work).await?;
+        *lock(&self.last_report) = Some((id, text));
         let installed = scan.discovery.installations.iter();
         let mut extra: Vec<Error> = installed
             .filter(|f| f.installation.id == game.id)
@@ -669,7 +699,7 @@ impl Core {
         })
     }
 
-    fn inspected(&self, id: Uuid) -> Result<(Arc<Pending>, Arc<ImportPreview>)> {
+    pub(crate) fn inspected(&self, id: Uuid) -> Result<(Arc<Pending>, Arc<ImportPreview>)> {
         let pending = self.pending(id)?;
         let preview = lock(&pending.preview).clone();
         let preview = preview.ok_or_else(|| {
