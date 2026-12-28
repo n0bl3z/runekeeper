@@ -2,7 +2,6 @@
 //! Пределы памяти заголовка и словарей проверяются ДО выделения памяти распаковщика.
 use std::{
     collections::HashMap,
-    fs::File,
     io::{self, BufReader, Read, Seek},
     ops::ControlFlow,
     path::Path,
@@ -14,6 +13,7 @@ use sevenz_rust2::{
     SIGNATURE_HEADER_SIZE,
 };
 
+use super::Source;
 use super::{
     CHUNK, Limits, MAGIC_7Z, Progress, RawEntry, Stage, changed, damaged, encrypted, extract_one,
     looks_like_first_volume, multivolume, read, read_note_stream, report, too_large, unsupported,
@@ -45,13 +45,13 @@ const WIN_ATTR_SPECIAL: u32 = 0x0040 | 0x0400;
 
 pub(super) struct SevenZBackend {
     archive: SevenZArchive,
-    source: BufReader<File>,
+    source: BufReader<Source>,
     memory_limit_kb: usize,
 }
 
 impl SevenZBackend {
     pub fn open(
-        mut file: File,
+        mut file: Source,
         path: &Path,
         size: u64,
         limits: &Limits,
@@ -307,7 +307,7 @@ impl SevenZBackend {
 /// Читает 32-байтный стартовый заголовок 7z ДО передачи в библиотеку:
 /// отличает многотомный `.7z.001` от обрезанного файла и отклоняет гигантский `next_header_size`
 /// до выделения памяти.
-fn check_start_header(file: &mut File, path: &Path, size: u64, limits: &Limits) -> Result<()> {
+fn check_start_header(file: &mut Source, path: &Path, size: u64, limits: &Limits) -> Result<()> {
     if size < SIGNATURE_HEADER_SIZE {
         return Err(damaged("слишком короткий заголовок 7z"));
     }

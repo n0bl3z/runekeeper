@@ -420,6 +420,25 @@ async fn broken_settings_are_kept_aside() {
     assert_eq!(kept, "{ не JSON");
 }
 
+fn ipc_request(cmd: &str, args: Value) -> InvokeRequest {
+    InvokeRequest {
+        cmd: cmd.into(),
+        callback: CallbackFn(0),
+        error: CallbackFn(1),
+        // Адрес окна в Windows другой, чужой адрес Tauri отклоняет до команды.
+        url: if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        }
+        .parse()
+        .unwrap(),
+        body: InvokeBody::Json(args),
+        headers: Default::default(),
+        invoke_key: INVOKE_KEY.into(),
+    }
+}
+
 /// Те же команды через IPC: имена, аргументы и структура ошибки.
 #[test]
 fn ipc_returns_structured_errors_and_reopens_after_repair() {
@@ -437,22 +456,7 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
         .build()
         .unwrap();
     let call = |cmd: &str, args: Value| {
-        let request = InvokeRequest {
-            cmd: cmd.into(),
-            callback: CallbackFn(0),
-            error: CallbackFn(1),
-            // Адрес окна в Windows другой, чужой адрес Tauri отклоняет до команды.
-            url: if cfg!(windows) {
-                "http://tauri.localhost"
-            } else {
-                "tauri://localhost"
-            }
-            .parse()
-            .unwrap(),
-            body: InvokeBody::Json(args),
-            headers: Default::default(),
-            invoke_key: INVOKE_KEY.into(),
-        };
+        let request = ipc_request(cmd, args);
         get_ipc_response(&window, request).map(|body| body.deserialize::<Value>().unwrap())
     };
 
@@ -554,15 +558,7 @@ fn first_command_cleans_interrupted_import() {
         .build()
         .unwrap();
     for expected in [1, 0] {
-        let request = InvokeRequest {
-            cmd: "get_app_info".into(),
-            callback: CallbackFn(0),
-            error: CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
-            body: InvokeBody::Json(json!({})),
-            headers: Default::default(),
-            invoke_key: INVOKE_KEY.into(),
-        };
+        let request = ipc_request("get_app_info", json!({}));
         let info = get_ipc_response(&window, request).unwrap();
         let info = info.deserialize::<Value>().unwrap();
         assert_eq!(info["recovered"], expected);

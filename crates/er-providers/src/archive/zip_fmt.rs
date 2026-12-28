@@ -1,7 +1,6 @@
 //! Адаптер чтения ZIP поверх `zip::unstable::read::ZipIterable`.
 use std::{
     collections::HashMap,
-    fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     ops::ControlFlow,
     path::Path,
@@ -12,6 +11,7 @@ use zip::{
     CompressionMethod, ZipReadOptions, read::Config, result::ZipError, unstable::read::ZipIterable,
 };
 
+use super::Source;
 use super::{
     CHUNK, Limits, Progress, RawEntry, changed, damaged, extract_one, looks_like_first_volume,
     multivolume, read_note_stream, too_large, unsupported,
@@ -24,12 +24,12 @@ const ZIP64_LOCATOR_SIG: &[u8] = b"PK\x06\x07";
 const MAX_EOCD_SCAN: u64 = 65_535 + 22 + 20;
 
 pub(super) struct ZipBackend {
-    zip: ZipIterable<BufReader<File>>,
+    zip: ZipIterable<BufReader<Source>>,
 }
 
 impl ZipBackend {
     pub fn open(
-        mut file: File,
+        mut file: Source,
         path: &Path,
         size: u64,
         limits: &Limits,
@@ -149,7 +149,7 @@ impl ZipBackend {
 }
 
 /// Проверяет поля номера диска в EOCD / ZIP64 EOCD Locator по содержимому файла.
-fn check_zip_multivolume(file: &mut File, size: u64) -> Result<()> {
+fn check_zip_multivolume(file: &mut Source, size: u64) -> Result<()> {
     if size < 22 {
         return Ok(());
     }

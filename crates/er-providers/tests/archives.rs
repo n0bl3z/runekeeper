@@ -990,6 +990,40 @@ async fn detects_archive_rewritten_in_place_after_hashing() {
     }
 }
 
+/// То же, но размер и время изменения совпадают: заметить подмену можно только по содержимому.
+#[tokio::test(flavor = "multi_thread")]
+async fn detects_rewrite_that_keeps_size_and_modification_time() {
+    let env = env().await;
+    for (good, evil) in [
+        (
+            zip_bytes(&[("parts/a", b"good")]),
+            zip_bytes(&[("parts/a", b"evil")]),
+        ),
+        (
+            sz_bytes(&[("parts/a", b"good")]),
+            sz_bytes(&[("parts/a", b"evil")]),
+        ),
+    ] {
+        assert_eq!(good.len(), evil.len());
+        let path = env.archive("mod", &good);
+        let req = env.request(&path, new_mod("swap"), "1").await;
+        let err = import(&env.workspace, &env.db, req, Limits::default(), move |p| {
+            if p.stage == Stage::Hashing && p.done == p.total {
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                fs::write(&path, &evil).unwrap();
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(modified).unwrap();
+                assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+            }
+            ControlFlow::Continue(())
+        })
+        .await
+        .err();
+        assert_eq!(err.expect("подмена не замечена").code, "ARCHIVE_CHANGED");
+        env.assert_clean(0).await;
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn first_volume_that_is_a_fifo_does_not_hang() {

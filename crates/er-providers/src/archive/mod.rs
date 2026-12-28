@@ -9,9 +9,13 @@ mod zip_fmt;
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     ops::ControlFlow,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -117,6 +121,8 @@ pub(crate) struct Archive {
     backend: Backend,
     /// Тот же открытый файл и его состояние до подсчёта хеша. У папки сверяется каждый файл.
     source: Option<(File, SystemTime)>,
+    /// `Source` прочитал не то, что вошло в хеш.
+    mismatch: Arc<AtomicBool>,
     pub format: ArchiveFormat,
     pub hash: Sha256,
     pub size: u64,
@@ -160,44 +166,61 @@ impl Archive {
         let source = file.try_clone().map_err(|e| unreadable(&e))?;
 
         let mut hasher = sha2::Sha256::new();
+        let mut blocks = Vec::new();
         let mut buffer = vec![0; CHUNK];
         let mut head = [0u8; 64];
         let mut head_len = 0usize;
         let mut done = 0u64;
         loop {
             report(progress, Stage::Hashing, done, size)?;
-            let n = read(&mut file, &mut buffer).map_err(|e| unreadable(&e))?;
+            // Блок заполняем целиком: по тем же границам его сверит `Source`.
+            let mut n = 0;
+            while n < CHUNK {
+                match read(&mut file, &mut buffer[n..]).map_err(|e| unreadable(&e))? {
+                    0 => break,
+                    part => n += part,
+                }
+            }
             if n == 0 {
                 break;
             }
-            if head_len < head.len() {
-                let take = (head.len() - head_len).min(n);
-                head[head_len..head_len + take].copy_from_slice(&buffer[..take]);
-                head_len += take;
-            }
             if done == 0 {
+                head_len = head.len().min(n);
+                head[..head_len].copy_from_slice(&buffer[..head_len]);
                 reject_known_unsupported_prefix(&head[..head_len])?;
             }
             hasher.update(&buffer[..n]);
+            blocks.push(Sha256::of(&buffer[..n]));
             done += n as u64;
         }
-        file.rewind().map_err(|e| unreadable(&e))?;
 
         let detected = detect_format(path, &head[..head_len])?;
-        let (backend, format, raw_entries) = match detected {
-            Detected::Zip => {
-                let (zip, raw) = zip_fmt::ZipBackend::open(file, path, size, limits)?;
-                (Backend::Zip(zip), ArchiveFormat::Zip, raw)
-            }
-            Detected::SevenZ => {
-                let (sz, raw) = sevenz_fmt::SevenZBackend::open(file, path, size, limits)?;
-                (Backend::SevenZ(Box::new(sz)), ArchiveFormat::SevenZ, raw)
-            }
+        let mismatch = Arc::new(AtomicBool::new(false));
+        let file = Source {
+            file,
+            len: done,
+            blocks,
+            block: Vec::new(),
+            loaded: None,
+            pos: 0,
+            mismatch: mismatch.clone(),
         };
+        let opened = match detected {
+            Detected::Zip => zip_fmt::ZipBackend::open(file, path, size, limits)
+                .map(|(zip, raw)| (Backend::Zip(zip), ArchiveFormat::Zip, raw)),
+            Detected::SevenZ => sevenz_fmt::SevenZBackend::open(file, path, size, limits)
+                .map(|(sz, raw)| (Backend::SevenZ(Box::new(sz)), ArchiveFormat::SevenZ, raw)),
+        };
+        // Разбор подменённого файла мог кончиться чем угодно.
+        if mismatch.load(Ordering::Relaxed) {
+            return Err(changed());
+        }
+        let (backend, format, raw_entries) = opened?;
         let files = validate_entries(raw_entries, size, limits)?;
         let archive = Self {
             backend,
             source: Some((source, modified)),
+            mismatch,
             format,
             hash: Sha256(hasher.finalize().into()),
             size,
@@ -221,6 +244,7 @@ impl Archive {
         Ok(Self {
             backend: Backend::Folder(backend),
             source: None,
+            mismatch: Arc::default(),
             format: ArchiveFormat::Folder,
             hash,
             size,
@@ -230,6 +254,9 @@ impl Archive {
 
     /// Файл не переписали на месте с начала подсчёта хеша.
     fn check_unchanged(&self) -> Result<()> {
+        if self.mismatch.load(Ordering::Relaxed) {
+            return Err(changed());
+        }
         let Some((source, modified)) = &self.source else {
             return Ok(());
         };
@@ -250,7 +277,7 @@ impl Archive {
         if selected.is_empty() {
             return Ok(());
         }
-        match &mut self.backend {
+        let result = match &mut self.backend {
             Backend::Zip(zip) => zip.read_notes(selected, &mut visit),
             Backend::SevenZ(sz) => {
                 // Перед заметкой в solid-блоке может лежать весь мод.
@@ -259,7 +286,11 @@ impl Archive {
             }
             // Заметки папки мастер читает сам.
             Backend::Folder(_) => Ok(()),
+        };
+        if self.mismatch.load(Ordering::Relaxed) {
+            return Err(changed());
         }
+        result
     }
 
     /// Распаковывает файлы плана в новую пустую папку. Хеши — в порядке `plan`.
@@ -276,10 +307,71 @@ impl Archive {
         };
         // Подмену сообщаем и вместо ошибки распаковки: она лишь её следствие.
         match &result {
-            Err(e) if e.code != "ARCHIVE_DAMAGED" => {}
+            Err(e) if e.code != "ARCHIVE_DAMAGED" && !self.mismatch.load(Ordering::Relaxed) => {}
             _ => self.check_unchanged()?,
         }
         result
+    }
+}
+
+/// Открытый архив, отдающий только те байты, что вошли в `Archive::hash`. Размер и время
+/// изменения могут совпасть и у переписанного файла, поэтому сверяется содержимое каждого блока.
+pub(super) struct Source {
+    file: File,
+    len: u64,
+    /// SHA-256 каждых `CHUNK` байт.
+    blocks: Vec<Sha256>,
+    block: Vec<u8>,
+    loaded: Option<u64>,
+    pos: u64,
+    mismatch: Arc<AtomicBool>,
+}
+
+impl Source {
+    fn load(&mut self, index: u64) -> io::Result<()> {
+        let start = index * CHUNK as u64;
+        self.loaded = None;
+        self.block
+            .resize((self.len - start).min(CHUNK as u64) as usize, 0);
+        self.file.seek(SeekFrom::Start(start))?;
+        let read = self.file.read_exact(&mut self.block);
+        let short = matches!(&read, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof);
+        if short || read.is_ok() && Sha256::of(&self.block) != self.blocks[index as usize] {
+            self.mismatch.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("архив изменён во время чтения"));
+        }
+        read?;
+        self.loaded = Some(index);
+        Ok(())
+    }
+}
+
+impl Read for Source {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let index = self.pos / CHUNK as u64;
+        if self.loaded != Some(index) {
+            self.load(index)?;
+        }
+        let rest = &self.block[(self.pos % CHUNK as u64) as usize..];
+        let n = rest.len().min(buffer.len());
+        buffer[..n].copy_from_slice(&rest[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::End(offset) => self.len.checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.pos.checked_add_signed(offset),
+        };
+        self.pos = pos.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.pos)
     }
 }
 

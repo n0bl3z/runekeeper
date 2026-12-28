@@ -727,3 +727,87 @@ async fn hung_launcher_after_the_game_keeps_the_files() {
     }
     assert!(!dll.exists());
 }
+
+/// Мод с рецептом: все файлы перечислены в `runekeeper-proxy.json`.
+async fn recipe_mod(env: &Env, contents: &str, names: &[String]) {
+    let item = records::new_mod();
+    let version = records::version(item.id, "1");
+    let dir = env.workspace.mod_version_dir(item.id, version.id);
+    let hash = Sha256::of(contents.as_bytes());
+    let listed: std::collections::BTreeMap<_, _> = names.iter().map(|n| (n, hash)).collect();
+    let recipe = json!({"requiresGameRoot":true, "files":listed}).to_string();
+    let entries = names.iter().map(|n| {
+        let role = if n.ends_with(".dll") {
+            FileRole::Proxy
+        } else {
+            FileRole::Unknown
+        };
+        (n.as_str(), contents, role)
+    });
+    let files: Vec<_> = entries
+        .chain([("runekeeper-proxy.json", recipe.as_str(), FileRole::Config)])
+        .map(|(name, contents, role)| {
+            let mut file = records::file(&format!("natives/{name}"));
+            file.role = role;
+            file.size = contents.len() as u64;
+            file.content_hash = Sha256::of(contents.as_bytes());
+            platform::write(dir.join(&file.managed_path), contents);
+            file
+        })
+        .collect();
+    env.db
+        .add_mod_version(Some(&item), &version, &files)
+        .await
+        .unwrap();
+    env.db
+        .edit_profile(env.profile.id, |p| p.add_mod(item.id, version.id, true))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn recipe_takes_any_names_and_more_than_32_files() {
+    let env = Env::new().await;
+    let mut names: Vec<_> = (0..33).map(|n| format!("effect{n}.fx")).collect();
+    names.push("MyOverlay.dll".into());
+    recipe_mod(&env, "x", &names).await;
+    let mut req = env.request(&env.profile);
+    req.mod_proxies = true;
+    let preview = env.launcher.preflight(&env.found, &req).await.unwrap();
+    let proxy = preview.plan.expect("план").proxy.unwrap();
+    assert_eq!(proxy.files.len(), 34);
+    req.proxy = Some(proxy.confirmation.to_string());
+    let session = env.launcher.start(&env.found, &req, &mut |_| {}).await;
+    let session = session.unwrap();
+    let root = &env.game.game_root;
+    assert!(root.join("MyOverlay.dll").exists() && root.join("effect32.fx").exists());
+    let (end, _) = env.play(session).await;
+    assert_eq!(end.status, Status::Completed, "{end:?}");
+    assert!(!root.join("MyOverlay.dll").exists() && !root.join("effect32.fx").exists());
+    env.assert_clean().await;
+}
+
+#[tokio::test]
+async fn recipe_cannot_replace_the_game_exe() {
+    let env = Env::new().await;
+    recipe_mod(&env, "x", &["a.dll".into(), "EldenRing.exe".into()]).await;
+    let exe = fs::read(&env.game.exe_path).unwrap();
+    let mut req = env.request(&env.profile);
+    req.mod_proxies = true;
+    assert!(env.blockers(&req).await.contains(&"PROXY_OCCUPIED"));
+    assert_eq!(fs::read(&env.game.exe_path).unwrap(), exe);
+}
+
+#[tokio::test]
+async fn proxy_collision_blocks_only_deployment() {
+    let env = Env::new().await;
+    recipe_mod(&env, "one", &["dxgi.dll".into()]).await;
+    recipe_mod(&env, "two", &["dxgi.dll".into()]).await;
+    let mut req = env.request(&env.profile);
+    let off = env.launcher.preflight(&env.found, &req).await.unwrap();
+    assert!(off.plan.is_some(), "{:?}", off.checks);
+    let codes: Vec<_> = off.checks.iter().map(|c| c.issue.error.code).collect();
+    assert!(codes.contains(&"PROXY_COLLISION"), "{codes:?}");
+    req.mod_proxies = true;
+    assert!(env.blockers(&req).await.contains(&"PROXY_SAME_NAME"));
+}
