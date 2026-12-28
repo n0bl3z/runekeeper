@@ -13,6 +13,33 @@ use crate::layout::{extension, role};
 
 const MAX_JSON: u64 = 4 << 20;
 
+// Только публичные параметры навигации. Не сохраняем учётные данные и подписанные ссылки.
+fn public_url(s: &str) -> bool {
+    let Ok(url) = url::Url::parse(s) else {
+        return false;
+    };
+    let simple = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 80
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    s.starts_with("https://")
+        && !s.contains(['@', '\\'])
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none_or(simple)
+        && url.query_pairs().all(|(key, v)| match key.as_ref() {
+            "tab" => simple(&v),
+            "topic_id" | "file_id" | "id" | "page" => {
+                !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        })
+}
+
 pub fn validate(recipe: &Recipe) -> Result<()> {
     recipe.release.validate()?;
     if recipe.schema_version != 1
@@ -21,11 +48,7 @@ pub fn validate(recipe: &Recipe) -> Result<()> {
         || recipe.created_at < 0
         || recipe.updated_at < recipe.created_at
         || recipe.launch == LaunchStrategy::Me2ManagedLegacy
-        || recipe.source_url.as_ref().is_some_and(|s| {
-            !s.starts_with("https://")
-                || s.contains(['@', '?', '#'])
-                || s.chars().any(char::is_whitespace)
-        })
+        || recipe.source_url.as_ref().is_some_and(|s| !public_url(s))
     {
         return Err(invalid("Версия схемы, источник, стратегия или метаданные"));
     }
@@ -43,7 +66,11 @@ pub fn validate(recipe: &Recipe) -> Result<()> {
             return Err(invalid(path));
         }
     }
-    for path in recipe.mandatory.keys() {
+    if let Some(hint) = &recipe.save_hint {
+        hint.validate()?;
+    }
+    super::settings::validate(&recipe.mandatory, &recipe.allowed_values)?;
+    for path in recipe.mandatory.keys().chain(recipe.allowed_values.keys()) {
         if !recipe
             .components
             .iter()

@@ -1,4 +1,6 @@
 //! Синтетические релизы. Ни игровой каталог, ни внешние процессы не нужны.
+#[path = "managed/author.rs"]
+mod author;
 #[path = "../../er-storage/tests/common/mod.rs"]
 mod common;
 use er_core::{LaunchStrategy, Profile, Sha256, managed::*};

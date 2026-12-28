@@ -135,6 +135,13 @@ pub fn order(components: &[Component]) -> Result<Vec<usize>> {
 pub struct Requirements {
     pub game_versions: Vec<String>,
     pub dlc: Vec<String>,
+    /// Номер патча по документации автора не выводится из PE FILEVERSION.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub game_patches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_dlc: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_features: Vec<String>,
     pub runtimes: Vec<RuntimeKind>,
     pub me3_versions: Vec<String>,
     /// Описание обязательной операции, которую нельзя выполнить декларативно.
@@ -170,13 +177,41 @@ pub struct TestReport {
     pub result: String,
 }
 
+/// Заявление источника, без права чтения сейва или обещания независимости.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveHint {
+    pub file_name: Option<String>,
+    pub extensions: Vec<String>,
+    pub evidence: String,
+}
+impl SaveHint {
+    pub fn validate(&self) -> Result<()> {
+        if self.evidence.trim().is_empty()
+            || (self.file_name.is_none() && self.extensions.is_empty())
+        {
+            return Err(invalid("Нет основания или сведений о сейве"));
+        }
+        for part in self.file_name.iter().chain(&self.extensions) {
+            normalized_key(part)?;
+            if part.contains('/') || part.len() > 255 {
+                return Err(invalid("Ожидалось имя сейва или расширение"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Scalar {
     Boolean(bool),
     Integer(i64),
+    Float(f64),
+    Text(String),
 }
 
+pub type AllowedValues = BTreeMap<String, BTreeMap<String, Vec<Scalar>>>;
 pub type Settings = BTreeMap<String, BTreeMap<String, Scalar>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,7 +222,7 @@ pub enum Verification {
     Reported,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     pub schema_version: u32,
@@ -200,6 +235,10 @@ pub struct Recipe {
     pub requirements: Requirements,
     pub launch: crate::LaunchStrategy,
     pub save_policy: SaveMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_hint: Option<SaveHint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allowed_values: AllowedValues,
     pub mandatory: Settings,
     pub compatibility: Vec<Rule>,
     pub verification: Verification,
@@ -256,10 +295,10 @@ pub fn active_files(
         let c = &recipe.components[i];
         match c.role {
             Role::Native | Role::Proxy => {
-                let mut file = base
-                    .get(&c.relative_path)
-                    .ok_or_else(|| invalid(&c.relative_path))?
-                    .clone();
+                // Вариант автора может требовать внешнюю DLL. Отсутствие проверяет preflight.
+                let Some(mut file) = base.get(&c.relative_path).cloned() else {
+                    continue;
+                };
                 file.role = if c.role == Role::Native {
                     FileRole::Native
                 } else {

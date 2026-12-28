@@ -153,6 +153,7 @@ impl Inspection {
                 components: recipe.components.clone(),
                 blockers: vec![],
                 savefile_hint: None,
+                me3: None,
             }
         } else {
             discover::heuristic(&self.stage)
@@ -188,10 +189,21 @@ impl Inspection {
             launch: LaunchStrategy::Me3Managed,
             save_policy: SaveMethod::Unknown,
             mandatory: Default::default(),
+            allowed_values: Default::default(),
+            save_hint: None,
             compatibility: vec![],
             verification: Verification::Untested,
             tests: vec![],
         });
+        if let Some(hint) = selected.save_hint() {
+            if let Some(existing) = &draft.save_hint
+                && (existing.file_name != hint.file_name || existing.extensions != hint.extensions)
+            {
+                conflict = true;
+                differences.push("Рецепт и профиль указывают разные сведения о сейве".into());
+            }
+            draft.save_hint = Some(hint);
+        }
         if author.is_some() {
             draft.components = selected.components.clone();
             if let Some(recipe) = exact {
