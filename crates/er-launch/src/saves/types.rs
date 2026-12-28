@@ -24,6 +24,9 @@ pub const VANILLA_SAVE_NAME: &str = "ER0000.sl2";
 /// Для `Vanilla` — `ER0000.sl2`, для `Modded` — `rk-<uuid>.sl2`, для `SeamlessCoop` — `rk-<uuid>.co2`.
 pub fn profile_save_name(profile: &Profile) -> Result<String> {
     profile.validate()?;
+    if let Some(base) = profile.overhaul {
+        return Err(crate::input::isolation_unverified(base));
+    }
     Ok(match profile.mode {
         ProfileMode::Vanilla => VANILLA_SAVE_NAME.to_owned(),
         ProfileMode::Modded => format!("rk-{}.sl2", profile.id.simple()),

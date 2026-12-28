@@ -16,7 +16,12 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use crate::{backup, path_blob, workspace::disk_full};
+use crate::{
+    backup,
+    overhaul::{base_mod_id, classification, provenance_json},
+    path_blob,
+    workspace::disk_full,
+};
 
 pub(crate) static MIGRATOR: Migrator = sqlx::migrate!();
 
@@ -278,7 +283,7 @@ impl Storage {
             item.validate()?;
             sqlx::query(
                 "INSERT INTO mods (id, name, author, provider, provider_game, provider_mod_id,
-                    source_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    source_url, created_at, content_kind, classification_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(item.id)
             .bind(&item.name)
@@ -288,6 +293,8 @@ impl Storage {
             .bind(&item.provider_mod_id)
             .bind(&item.source_url)
             .bind(item.created_at)
+            .bind(item.classification.content_kind.as_str())
+            .bind(provenance_json(&item.classification))
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
@@ -338,6 +345,7 @@ impl Storage {
             .iter()
             .map(|row| {
                 Ok(Mod {
+                    classification: classification(row)?,
                     id: get(row, "id")?,
                     name: get(row, "name")?,
                     author: get(row, "author")?,
@@ -457,7 +465,9 @@ impl Storage {
         .map_err(db_error)?;
         sqlx::query(
             "INSERT INTO snapshot_mods (snapshot_id, mod_id, version_id)
-             SELECT ?, mod_id, version_id FROM profile_mods WHERE profile_id = ?",
+             SELECT ?1, mod_id, version_id FROM profile_mods WHERE profile_id = ?2
+             UNION ALL SELECT ?1, v.mod_id, v.id FROM profiles p
+             JOIN mod_versions v ON v.id = p.overhaul_base_version_id WHERE p.id = ?2",
         )
         .bind(snapshot.id)
         .bind(profile_id)
@@ -526,6 +536,11 @@ pub(crate) async fn write_profile(
     profile: &Profile,
 ) -> Result<()> {
     profile.validate()?;
+    if let Some(base) = profile.overhaul
+        && base_mod_id(tx, base.version_id).await? != base.mod_id
+    {
+        return Err(er_core::base_conflict(base.version_id));
+    }
     // Уникальность держит блокировка записи. SQLite не умеет сравнивать кириллицу без регистра.
     let names: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, name FROM profiles")
         .fetch_all(&mut **tx)
@@ -545,12 +560,15 @@ pub(crate) async fn write_profile(
     }
     sqlx::query(
         "INSERT INTO profiles (id, name, installation_id, runtime_id, engine_version_id, mode,
-            save_policy, settings_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            save_policy, settings_json, updated_at, overhaul_base_version_id, launch_strategy_kind)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name,
             installation_id = excluded.installation_id, runtime_id = excluded.runtime_id,
             engine_version_id = excluded.engine_version_id, mode = excluded.mode,
             save_policy = excluded.save_policy, settings_json = excluded.settings_json,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            overhaul_base_version_id = excluded.overhaul_base_version_id,
+            launch_strategy_kind = excluded.launch_strategy_kind",
     )
     .bind(profile.id)
     .bind(&profile.name)
@@ -561,6 +579,8 @@ pub(crate) async fn write_profile(
     .bind(profile.save_policy.as_str())
     .bind(profile.settings.to_string())
     .bind(now())
+    .bind(profile.overhaul.map(|b| b.version_id))
+    .bind(profile.overhaul.map(|b| b.launch_strategy.as_str()))
     .execute(&mut **tx)
     .await
     .map_err(db_error)?;
@@ -617,7 +637,16 @@ pub(crate) async fn load_profile(
             })
         })
         .collect::<Result<_>>()?;
+    let overhaul = match get(row, "overhaul_base_version_id")? {
+        Some(version_id) => Some(er_core::OverhaulBase {
+            version_id,
+            mod_id: base_mod_id(tx, version_id).await?,
+            launch_strategy: parse(row, "launch_strategy_kind")?,
+        }),
+        None => None,
+    };
     Ok(Profile {
+        overhaul,
         id,
         name: get(row, "name")?,
         installation_id: get(row, "installation_id")?,
@@ -727,7 +756,10 @@ pub(crate) fn db_error(error: sqlx::Error) -> Error {
             "Повторите действие или перезапустите приложение",
         );
     };
-    // Текст триггеров миграции 0004.
+    if db.message().contains("OVERHAUL_BASE_CONFLICT") {
+        return er_core::base_conflict(db);
+    }
+    // Текст триггеров миграций 0004 и 0005.
     if db.message().contains("PROFILE_IN_SESSION") {
         return Error::new(
             "PROFILE_IN_SESSION",

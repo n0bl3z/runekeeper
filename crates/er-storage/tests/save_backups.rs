@@ -38,6 +38,7 @@ async fn setup() -> (TempDir, Storage, GameInstallation, Profile) {
         capabilities: Default::default(),
     };
     let profile = Profile {
+        overhaul: None,
         id: Uuid::new_v4(),
         name: "Моды".into(),
         installation_id: game.id,

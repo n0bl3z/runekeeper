@@ -21,6 +21,7 @@ impl Profile {
             runtime_id,
             engine_version_id: None,
             mode,
+            overhaul: None,
             save_policy: match mode {
                 ProfileMode::Vanilla => SavePolicy::Vanilla,
                 _ => SavePolicy::Isolated,
@@ -32,6 +33,7 @@ impl Profile {
 
     /// Ставит мод последним в порядке загрузки.
     pub fn add_mod(&mut self, mod_id: Uuid, version_id: Uuid, enabled: bool) -> Result<()> {
+        self.check_not_base(mod_id)?;
         if self.mods.iter().any(|m| m.mod_id == mod_id) {
             return Err(Error::new(
                 "DUPLICATE_PROFILE_MOD",
@@ -64,6 +66,9 @@ impl Profile {
 
     /// Новый порядок загрузки. Каждый мод профиля, в том числе выключенный, указан ровно один раз.
     pub fn set_load_order(&mut self, mod_ids: &[Uuid]) -> Result<()> {
+        for id in mod_ids {
+            self.check_not_base(*id)?;
+        }
         let unique: HashSet<_> = mod_ids.iter().collect();
         if mod_ids.len() != self.mods.len() || unique.len() != mod_ids.len() {
             return Err(Error::new(
@@ -81,7 +86,15 @@ impl Profile {
         Ok(())
     }
 
+    fn check_not_base(&self, mod_id: Uuid) -> Result<()> {
+        if self.overhaul.is_some_and(|base| base.mod_id == mod_id) {
+            return Err(crate::base_conflict(mod_id));
+        }
+        Ok(())
+    }
+
     fn position(&self, mod_id: Uuid) -> Result<usize> {
+        self.check_not_base(mod_id)?;
         let found = self.mods.iter().position(|m| m.mod_id == mod_id);
         found.ok_or_else(|| {
             Error::new(

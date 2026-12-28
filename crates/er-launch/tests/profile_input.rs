@@ -86,6 +86,7 @@ impl Setup {
     /// Ставит мод: файлы на диске и в индексе. Возвращает ID мода и папку версии.
     async fn install(&mut self, files: &[(&str, FileRole)]) -> (Uuid, std::path::PathBuf) {
         let item = Mod {
+            classification: Default::default(),
             id: Uuid::new_v4(),
             name: "Мод".into(),
             author: None,
@@ -304,6 +305,97 @@ async fn missing_mod_files_and_vanilla_are_refused() {
     s.profile.save_policy = SavePolicy::Vanilla;
     s.profile.engine_version_id = None;
     assert_eq!(s.blockers(&s.profile).await, ["VANILLA_LAUNCH_UNAVAILABLE"]);
+}
+
+#[tokio::test]
+async fn snapshot_checks_base_files_and_does_not_allow_an_unverified_save() {
+    let mut s = Setup::new().await;
+    let (id, dir) = s.install(&[("package/a", FileRole::Package)]).await;
+    let stale = s.profile.clone();
+    s.db.edit_profile(s.profile.id, |p| p.remove_mod(id))
+        .await
+        .unwrap();
+    s.db.classify_mod(
+        id,
+        &Classification {
+            content_kind: ContentKind::Overhaul,
+            provenance: Some(Provenance {
+                source: Evidence::User,
+                basis: "Выбор основы".into(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.blockers(&stale).await, ["OVERHAUL_BASE_CONFLICT"]);
+    let release = s.db.mod_versions(id).await.unwrap().pop().unwrap();
+    let mut p = Profile::new_overhaul(
+        "Новая",
+        s.game.id,
+        s.runtime.id,
+        &release,
+        LaunchStrategy::Me3Managed,
+    );
+    p.engine_version_id = Some(s.engine.id);
+    p.settings = json!({"saveVerified":true});
+    s.db.save_profile(&p).await.unwrap();
+    let snapshot =
+        s.db.create_snapshot(p.id)
+            .await
+            .unwrap()
+            .manifest()
+            .unwrap();
+    assert_eq!(
+        s.blockers(&snapshot.profile).await,
+        ["OVERHAUL_SAVE_ISOLATION_UNVERIFIED"]
+    );
+    assert_eq!(
+        er_launch::saves::profile_save_name(&p).unwrap_err().code,
+        "OVERHAUL_SAVE_ISOLATION_UNVERIFIED"
+    );
+    fs::remove_dir_all(dir.join("package")).unwrap();
+    assert_eq!(
+        s.blockers(&snapshot.profile).await,
+        ["OVERHAUL_SAVE_ISOLATION_UNVERIFIED", "MOD_FILES_MISSING"]
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_addon_cannot_launch_as_an_ordinary_mod() {
+    let mut s = Setup::new().await;
+    let (id, _) = s.install(&[("package/a", FileRole::Package)]).await;
+    s.db.classify_mod(
+        id,
+        &Classification {
+            content_kind: ContentKind::OverhaulAddon,
+            provenance: Some(Provenance {
+                source: Evidence::User,
+                basis: "Дополнение".into(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.blockers(&s.profile).await,
+        ["OVERHAUL_ADDON_TEST_REQUIRED"]
+    );
+    let target = AddonTarget {
+        mod_id: Uuid::new_v4(),
+        version_ids: vec![],
+        conditions: vec![],
+        provenance: Provenance {
+            source: Evidence::Author,
+            basis: "Инструкция".into(),
+        },
+    };
+    s.db.set_addon_target(s.profile.mods[0].version_id, Some(&target))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.blockers(&s.profile).await,
+        ["OVERHAUL_ADDON_INCOMPATIBLE"]
+    );
 }
 
 #[tokio::test]

@@ -1,5 +1,8 @@
 //! Атомарные правки профиля, зависимости, поиск конфликтов и данные для UI.
-use er_core::{ActiveFile, ActiveMod, Dependency, Error, Issue, Profile, Result, analyze};
+use er_core::{
+    ActiveFile, ActiveMod, ContentKind, Dependency, Error, Issue, OverhaulBase, Profile,
+    ProfileKind, Result, addon_issue, analyze, base_conflict,
+};
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite, Transaction};
 use uuid::Uuid;
@@ -31,6 +34,8 @@ pub struct ProfileView {
     pub runtime_id: Uuid,
     pub engine_version: Option<String>,
     pub separate_save: bool,
+    pub profile_kind: ProfileKind,
+    pub overhaul: Option<OverhaulBase>,
     pub mods: Vec<ProfileModView>,
     pub updated_at: String,
     /// От новых к старым.
@@ -77,7 +82,7 @@ impl Storage {
         Ok(profile)
     }
 
-    /// Копия с теми же модами, порядком и настройками. ID новый, поэтому и сейв будет отдельным.
+    /// Копия с теми же модами, основой и настройками. Изоляцию сейва основы надо проверить заново.
     /// Снапшоты и файлы профиля не копируются.
     pub async fn clone_profile(&self, id: Uuid, name: &str) -> Result<Profile> {
         let mut tx = self.write().await?;
@@ -126,24 +131,47 @@ impl Storage {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         let mut mods = Vec::new();
         let mut versions = Vec::new();
-        for item in profile.mods.iter().filter(|m| m.enabled) {
+        let mut issues = Vec::new();
+        for (mod_id, version_id) in profile.active_versions() {
             let row = sqlx::query(
-                "SELECT m.name, v.version_label FROM mod_versions v JOIN mods m ON m.id = v.mod_id
+                "SELECT m.name, m.content_kind, v.version_label, v.addon_target_json
+                 FROM mod_versions v JOIN mods m ON m.id = v.mod_id
                  WHERE v.id = ? AND v.mod_id = ?",
             )
-            .bind(item.version_id)
-            .bind(item.mod_id)
+            .bind(version_id)
+            .bind(mod_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_error)?
-            .ok_or_else(|| not_found(item.version_id))?;
+            .ok_or_else(|| not_found(version_id))?;
+            let kind = parse(&row, "content_kind")?;
+            let is_base = mods.is_empty() && profile.overhaul.is_some();
+            if is_base != (kind == ContentKind::Overhaul) {
+                issues.push(Issue {
+                    error: base_conflict(version_id),
+                    mod_ids: profile
+                        .overhaul
+                        .iter()
+                        .map(|b| b.mod_id)
+                        .chain([mod_id])
+                        .collect(),
+                    files: vec![],
+                });
+            } else if !is_base {
+                issues.extend(addon_issue(
+                    profile.overhaul,
+                    mod_id,
+                    kind,
+                    crate::overhaul::target(&row)?.as_ref(),
+                ));
+            }
             mods.push(ActiveMod {
-                mod_id: item.mod_id,
+                mod_id,
                 name: get(&row, "name")?,
                 version_label: get(&row, "version_label")?,
-                dependencies: dependencies(&mut tx, item.version_id).await?,
+                dependencies: dependencies(&mut tx, version_id).await?,
             });
-            versions.push(item.version_id);
+            versions.push(version_id);
         }
         if versions.is_empty() {
             return Ok(vec![]);
@@ -181,7 +209,8 @@ impl Storage {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(analyze(&mods, files))
+        issues.extend(analyze(&mods, files));
+        Ok(issues)
     }
 
     pub async fn load_points(&self, version_id: Uuid) -> Result<LoadPoints> {
@@ -246,7 +275,10 @@ impl Storage {
                 id: profile.id,
                 installation_id: profile.installation_id,
                 runtime_id: profile.runtime_id,
-                separate_save: profile.save_policy == er_core::SavePolicy::Isolated,
+                profile_kind: profile.kind(),
+                overhaul: profile.overhaul,
+                separate_save: profile.overhaul.is_none()
+                    && profile.save_policy == er_core::SavePolicy::Isolated,
                 mods: profile
                     .mods
                     .iter()

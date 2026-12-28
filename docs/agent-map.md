@@ -139,3 +139,21 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 - **Итоги сессии** (`errorCode`): `LAUNCHER_FAILED`, `GAME_NOT_STARTED`, `GAME_CRASHED`, `INTERRUPTED`, `DISMISSED`, при `recovery_required` — `GAME_START_TIMEOUT`, `GAME_STATE_UNKNOWN`, `GAME_RUNNING_UNCONFIRMED`, `LAUNCH_UNCONFIRMED` или код ошибки копирования сейва.
 
 Команды — в `README.md`. Граф SpannerCG не построен.
+
+## O01
+
+Будущие команды Tauri для мастера и профилей после B06. В этом срезе есть только Rust API. Имена полей ниже даны для DTO интерфейса, для `Classification` и `AddonTarget` потребуется преобразование snake_case в camelCase.
+
+| Команда | Ядро и данные для UI |
+|---|---|
+| `list_mods`, `classify_mod(modId, contentKind, basis)` | `Storage::mods` возвращает `Mod.classification`. Для ручного выбора вызвать `Storage::classify_mod` с `Provenance { source: Evidence::User, basis }`. Автор и рецепт задаются доверенным источником в ядре. Предупредить, что подтверждённую основу нельзя понизить до обычного мода. |
+| `create_overhaul_profile(name, installationId, runtimeId, modId, versionId, engineVersionId)` | Взять точную версию из `db.mod_versions(mod_id)`, вызвать `Profile::new_overhaul`, закрепить движок и вызвать `db.save_profile`. Без проверенной стратегии выбирать `ImportOnly`. Вернуть новый ID. Импорт B03 сам класс не определяет. |
+| `list_profiles`, `clone_profile`, `set_load_order`, `set_mod_enabled` | `db.profile_views()` добавляет `profileKind` и `overhaul: null \| { modId, versionId, launchStrategy }`. Для отдельной строки «Основа сборки» взять название и версию из библиотеки по обоим ID. В `mods` и порядок входят только редактируемые строки. `clone_profile` оставляет ту же основу. |
+| `get_addon_target(versionId)`, `set_addon_target(versionId, target)` | `db.addon_target` и `db.set_addon_target`. Поля цели — `modId`, `versionIds`, `conditions`, `provenance`. Пустой список версий или непроверенное условие не подтверждают совместимость. |
+| `analyze_profile`, `preflight`, `start_session` | Предпросмотр через `db.analyze_profile`, затем повторная проверка при сохранении и запуске. Отображать все замечания. Для Overhaul `separateSave: false` означает отсутствие подтверждения, доступ к Vanilla закрыт. Не предлагать первое копирование сейва. |
+
+- Виды профиля — `vanilla`, `modded_vanilla`, `overhaul`. Стратегии — `me3_managed`, `me2_managed_legacy`, `import_only`. Назначения модов перечислены в `er-core/src/model.rs` (`ContentKind`).
+- При `OVERHAUL_BASE_CONFLICT` у ошибки есть `action: "create_separate_profile"`, у `Check` также есть `actions`. Сохранить выбранную версию для кнопки «Создать отдельный профиль». Старый профиль не менять.
+- `OVERHAUL_ADDON_INCOMPATIBLE` блокирует запуск. `OVERHAUL_ADDON_UNKNOWN` — предупреждение. Для непроверенного дополнения вне сборки запуск закрывает `OVERHAUL_ADDON_TEST_REQUIRED`. Отсутствие замечаний не доказывает совместимость.
+- `OVERHAUL_SAVE_ISOLATION_UNVERIFIED` блокирует любой Overhaul в O01, `OVERHAUL_MANAGED_LAUNCH_UNSUPPORTED` дополнительно объясняет отказ для Legacy и Import Only. Включать Play только при наличии плана.
+- Код и тесты — `crates/er-core/src/overhaul.rs`, `crates/er-storage/{src,tests}/overhaul.rs`, `crates/er-storage/migrations/0005_overhaul.sql`, `crates/er-launch/src/input.rs`, `crates/er-launch/tests/{profile_input,session}.rs`.

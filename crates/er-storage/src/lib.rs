@@ -1,6 +1,7 @@
 //! Локальное рабочее пространство и SQLite. Правила данных — в `er-core`.
 mod backup;
 mod db;
+mod overhaul;
 mod path_blob;
 mod profiles;
 mod save_backups;

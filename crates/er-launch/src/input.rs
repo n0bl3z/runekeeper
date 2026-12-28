@@ -2,8 +2,8 @@
 use std::path::Path;
 
 use er_core::{
-    EngineStatus, EngineVersion, Error, GameInstallation, InstallationStatus, Issue, Profile,
-    ProfileMode, Result, Runtime, RuntimeKind, Severity,
+    EngineStatus, EngineVersion, Error, GameInstallation, InstallationStatus, Issue,
+    LaunchStrategy, OverhaulBase, Profile, ProfileMode, Result, Runtime, RuntimeKind, Severity,
 };
 use er_storage::{Storage, Workspace};
 
@@ -19,6 +19,30 @@ pub struct Preparation {
     pub issues: Vec<Issue>,
     /// `None`, если среди `issues` есть `Blocker`.
     pub input: Option<LaunchInput>,
+}
+
+/// В O01 нет проверенной привязки сейва к релизу, среде и аккаунту.
+/// Флаг в settings и стандартное имя ME3 такой проверкой служить не могут.
+pub(crate) fn isolation_unverified(base: OverhaulBase) -> Error {
+    Error::new(
+        "OVERHAUL_SAVE_ISOLATION_UNVERIFIED",
+        "Изоляция сохранения основы не проверена",
+        base.version_id,
+        "Дождитесь проверки способа сохранения для этого релиза и среды",
+    )
+}
+
+pub(crate) fn overhaul_blockers(base: OverhaulBase) -> Vec<Error> {
+    let mut errors = vec![isolation_unverified(base)];
+    if base.launch_strategy != LaunchStrategy::Me3Managed {
+        errors.push(Error::new(
+            "OVERHAUL_MANAGED_LAUNCH_UNSUPPORTED",
+            "Стратегия запуска основы не поддерживается",
+            base.launch_strategy.as_str(),
+            "Оставьте сборку в библиотеке до появления проверенного способа запуска",
+        ));
+    }
+    errors
 }
 
 /// Проверяет профиль и собирает вход плана. Для запуска передавать профиль из снапшота:
@@ -43,13 +67,31 @@ pub async fn prepare_launch(
         .into_iter()
         .map(Issue::from)
         .collect();
+    if let Some(base) = profile.overhaul {
+        issues.extend(overhaul_blockers(base).into_iter().map(Issue::from));
+    }
     issues.extend(db.analyze_profile(profile).await?);
+    if profile.overhaul.is_none()
+        && issues
+            .iter()
+            .any(|i| i.error.code == "OVERHAUL_ADDON_UNKNOWN")
+    {
+        issues.push(
+            Error::new(
+                "OVERHAUL_ADDON_TEST_REQUIRED",
+                "Дополнение нельзя проверить в обычном профиле",
+                profile.id,
+                "Отключите дополнение до проверки в отдельном тестовом профиле",
+            )
+            .into(),
+        );
+    }
 
     let mut packages = Vec::new();
     let mut natives = Vec::new();
-    for item in profile.mods.iter().filter(|m| m.enabled) {
-        let dir = workspace.mod_version_dir(item.mod_id, item.version_id);
-        let points = db.load_points(item.version_id).await?;
+    for (mod_id, version_id) in profile.active_versions() {
+        let dir = workspace.mod_version_dir(mod_id, version_id);
+        let points = db.load_points(version_id).await?;
         let mut missing = Vec::new();
         if points.package {
             let path = dir.join("package");
@@ -57,7 +99,7 @@ pub async fn prepare_launch(
                 missing.push("package".to_owned());
             }
             packages.push(Package {
-                id: item.mod_id.to_string(),
+                id: mod_id.to_string(),
                 path: text(&path)?,
             });
         }
@@ -77,7 +119,7 @@ pub async fn prepare_launch(
                     dir.display(),
                     "Подключите диск с библиотекой или установите мод заново",
                 ),
-                mod_ids: vec![item.mod_id],
+                mod_ids: vec![mod_id],
                 files: missing,
             });
         }

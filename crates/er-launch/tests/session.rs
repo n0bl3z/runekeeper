@@ -886,6 +886,7 @@ async fn preflight_reports_every_problem_with_actions() {
 
     // Мод испорчен после установки.
     let item = Mod {
+        classification: Default::default(),
         id: Uuid::new_v4(),
         name: "Мод".into(),
         author: None,
@@ -958,6 +959,66 @@ async fn preflight_reports_every_problem_with_actions() {
         env.blockers(&env.request(&coop)).await[0],
         "COOP_LAUNCH_UNSUPPORTED"
     );
+}
+
+#[tokio::test]
+async fn overhaul_blocked_before_save_copy_or_process_start() {
+    let env = Env::new().await;
+    let item = Mod {
+        classification: Classification {
+            content_kind: ContentKind::Overhaul,
+            provenance: Some(Provenance {
+                source: Evidence::User,
+                basis: "Подтверждено".into(),
+            }),
+        },
+        id: Uuid::new_v4(),
+        name: "Основа".into(),
+        author: None,
+        provider: Provider::Local,
+        provider_game: None,
+        provider_mod_id: None,
+        source_url: None,
+        created_at: now(),
+    };
+    let version = ModVersion {
+        id: Uuid::new_v4(),
+        mod_id: item.id,
+        version_label: "1".into(),
+        provider_file_id: None,
+        archive_hash: None,
+        manifest: json!({}),
+        installed_at: now(),
+        compatibility: Compatibility::Unknown,
+    };
+    env.db
+        .add_mod_version(Some(&item), &version, &[])
+        .await
+        .unwrap();
+    for strategy in [
+        LaunchStrategy::Me3Managed,
+        LaunchStrategy::Me2ManagedLegacy,
+        LaunchStrategy::ImportOnly,
+    ] {
+        let mut p = Profile::new_overhaul(
+            strategy.as_str(),
+            env.game.id,
+            env.runtime.id,
+            &version,
+            strategy,
+        );
+        p.engine_version_id = env.profile.engine_version_id;
+        env.db.save_profile(&p).await.unwrap();
+        let mut expected = vec!["OVERHAUL_SAVE_ISOLATION_UNVERIFIED"];
+        if strategy != LaunchStrategy::Me3Managed {
+            expected.push("OVERHAUL_MANAGED_LAUNCH_UNSUPPORTED");
+        }
+        assert_eq!(env.blockers(&env.request(&p)).await, expected);
+        assert_eq!(env.start(&p).await.unwrap_err().code, expected[0]);
+        assert!(env.db.snapshots(p.id).await.unwrap().is_empty());
+        assert_eq!(fs::read_dir(&env.saves).unwrap().count(), 1);
+        assert_eq!(fs::read(env.saves.join("ER0000.sl2")).unwrap(), b"VANILLA");
+    }
 }
 
 #[tokio::test]

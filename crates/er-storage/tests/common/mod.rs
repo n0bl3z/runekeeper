@@ -49,6 +49,7 @@ pub fn runtime(steam: &Path) -> Runtime {
 
 pub fn new_mod() -> Mod {
     Mod {
+        classification: Default::default(),
         id: Uuid::new_v4(),
         name: "Свет и тень".into(),
         author: None,
@@ -98,6 +99,7 @@ pub async fn profile(db: &Storage, root: &Path, mods: Vec<ProfileMod>) -> Profil
     db.save_installation(&game).await.unwrap();
     db.save_runtime(&env).await.unwrap();
     let profile = Profile {
+        overhaul: None,
         id: Uuid::new_v4(),
         name: "Основной".into(),
         installation_id: game.id,
