@@ -139,6 +139,9 @@ pub fn issues(list: impl IntoIterator<Item = Issue>) -> Vec<IssueView> {
         message: issue.error.message,
         fix: issue.error.fix,
     };
+    // Сначала то, что мешает запуску.
+    let mut list: Vec<_> = list.into_iter().collect();
+    list.sort_by_key(|issue| std::cmp::Reverse(issue.error.severity as u8));
     list.into_iter().enumerate().map(view).collect()
 }
 

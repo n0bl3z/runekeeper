@@ -124,10 +124,10 @@
           {#if failure}
             <Notice tone="blocker">
               <div class="row spread">
-                <span>
+                <p>
                   <strong>{t.home.lastFailed}:</strong>
                   {t.session.codes[failure.errorCode ?? '']}
-                </span>
+                </p>
                 <Button
                   small
                   icon={FileText}

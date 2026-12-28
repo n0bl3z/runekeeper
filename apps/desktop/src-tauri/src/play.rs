@@ -353,6 +353,10 @@ impl Core {
                 }
             })
             .collect();
+        // Состояние записывается и тогда, когда изменились только подробности сессии.
+        lines.dedup_by(|next, last| {
+            next.text.is_none() && (&next.status, &next.code) == (&last.status, &last.code)
+        });
         let total = lines.len();
         lines.drain(..total.saturating_sub(MAX_LOG_LINES));
         let watched = lock(&self.watched).contains(&last.id);

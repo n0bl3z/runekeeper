@@ -21,10 +21,12 @@
 | `crates/er-storage/src/sessions.rs`, `migrations/0004_launch_sessions.sql` | записи сессий и запрет менять профиль во время игры |
 | `crates/er-launch/fixtures/`, `crates/er-launch/tests/dry_run.rs` | виртуальная установка, эталон профиля и тесты CLI |
 | `docs/adr/0001-me3.md`, `docs/testing/` | проверка релиза A02, протокол A03 и матрица совместимости |
-| `apps/desktop/src-tauri/src/core.rs` | операции приложения поверх crates, без Tauri |
+| `apps/desktop/src-tauri/src/core.rs` | операции приложения поверх crates, без Tauri: игра, профили, моды, диагностика |
+| `apps/desktop/src-tauri/src/play.rs` | то же для ME3, запуска, сессий, лога и копий сохранений |
+| `apps/desktop/src-tauri/src/engine.rs` | адрес, хеш, загрузка и распаковка закреплённой ME3 |
 | `apps/desktop/src-tauri/src/commands.rs` | команды, события, системный диалог, открытие ядра |
 | `apps/desktop/src-tauri/src/views.rs`, `settings.rs` | ответы команд; `config/settings.json` |
-| `apps/desktop/src-tauri/src/tests.rs` | путь пользователя, ошибки, IPC; `write_fixture` готовит папку для ручной проверки |
+| `apps/desktop/src-tauri/src/tests.rs`, `tests/play.rs` | путь пользователя, ошибки, IPC; запуск, сохранения и установка ME3 на подделках; `write_fixture` готовит папку для ручной проверки и gate |
 | `apps/desktop/src-tauri/tauri.conf.json` | окно, CSP, сборка |
 | `apps/desktop/src-tauri/capabilities/default.json` | разрешения: шапка окна и подписка на события |
 | `apps/desktop/src-tauri/tests/config.rs` | охраняет заголовок окна и список разрешений |
@@ -38,6 +40,7 @@
 | `apps/desktop/src/lib/i18n/ru.ts` | все строки интерфейса |
 | `apps/desktop/src/styles/tokens.css` | цвета, кегли, отступы |
 | `apps/desktop/e2e/ui.mjs` | проверка собранного UI в Chromium и снимки |
+| `apps/desktop/e2e/gate.py` | gate MVP и сбои: release-сборка под Xvfb в песочнице |
 | `docs/DESIGN.md`, `docs/ui-screenshots/` | правила дизайна и снимки экранов |
 | `.github/workflows/ci.yml` | UI и Rust на Linux и Windows; ещё не запускался |
 | `docs/ui-reference/` | макеты; не менять |
@@ -82,6 +85,11 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 - `get_app_info` запускает поиск игры в фоне, по окончании приходит событие `installation/changed`.
 - Долгие команды (`inspect_archive`, `install_mod`) возвращают результат, а ход шлют событием `task/progress` с `id` архива. `cancel_task(id)` завершает их ошибкой `CANCELLED`.
 - Путь к файлу или папке окно не передаёт: диалог открывает Rust, окно получает номер архива.
+- `get_app_info` до ответа вызывает `recover_sessions`; завершённые им сессии приходят в `finished`.
+- **События сессии:** `session/state` с `SessionView` на каждое записанное состояние, `recovery/required` — если нужно действие. Интерфейс хранит незавершённые сессии в `app.sessions`, `app.lockReason(profileId)` объясняет, почему профиль закрыт, компонент `Locked` выключает поля внутри себя.
+- **Замечания** (`IssueView`) несут `actions`, кнопки по ним рисует `IssueActions.svelte`.
+- **Установка ME3:** `get_engine` → `install_engine`, ход в `task/progress` с `id` из `get_engine`, отмена через `cancel_task`.
+- **Лишние копии:** `plan_retention` возвращает номера, `remove_backups(ids)` удаляет ровно их, кроме закреплённых.
 - Среда из поиска (`Scan::candidates`) попадает в БД, когда её выбрали в профиле.
 - Код замечания относит к разделу диагностики `section()` в `core.rs`. Новый код без строки там попадёт в «Среду запуска».
 
@@ -110,7 +118,9 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 - `SaveLocation::from_runtime(&runtime, windows_appdata)` → `discover(&location)` возвращает кандидатов `SaveAccountCandidate` с обезличенным `account_ref`; выбор всегда явный, AppID не используется.
 - `profile_isolation`, `backup`, `verify`, `list_backups`, `set_pin`, `plan_retention` → `apply_retention`, `restore_to_profile`, `copy_save_to_profile`, `orphaned_backups` (копии удалённых профилей; восстанавливать в другой профиль того же аккаунта). Установка должна быть из профиля, аккаунт — из копии, иначе `INSTALLATION_MISMATCH` и `ACCOUNT_MISMATCH`. Все отчёты и ошибки возвращают `er_core::Error` без сырых идентификаторов аккаунтов.
 
-## Запуск: команды Tauri для B06
+## Запуск: команды Tauri
+
+Подключено в `play.rs`. Ниже — контракт `er-launch`, на который он опирается.
 
 ```rust
 let launcher = Launcher::new(workspace.clone(), db.clone());     // один на приложение
@@ -138,4 +148,4 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 - **Ротацию копий** запуск не выполняет: предложить `plan_retention` после сессии должен UI.
 - **Итоги сессии** (`errorCode`): `LAUNCHER_FAILED`, `GAME_NOT_STARTED`, `GAME_CRASHED`, `INTERRUPTED`, `DISMISSED`, при `recovery_required` — `GAME_START_TIMEOUT`, `GAME_STATE_UNKNOWN`, `GAME_RUNNING_UNCONFIRMED`, `LAUNCH_UNCONFIRMED` или код ошибки копирования сейва.
 
-Команды — в `README.md`. Граф SpannerCG не построен.
+Команды — в `README.md`.

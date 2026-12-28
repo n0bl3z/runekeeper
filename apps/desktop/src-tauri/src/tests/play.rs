@@ -219,6 +219,13 @@ async fn cycle_locks_the_profile_and_restores_the_save() {
     assert_eq!(fs::read(env.own_save()).unwrap(), b"PROGRESS");
 
     let log = core.session_log(env.modded).await.unwrap().unwrap();
+    let states: Vec<_> = log
+        .lines
+        .iter()
+        .filter_map(|l| l.status.as_deref())
+        .collect();
+    let expected = "preflight plan_ready preparing starting running cleaning completed";
+    assert_eq!(states.join(" "), expected);
     let text = format!("{log:?}");
     assert!(
         text.contains("<steamid>") || text.contains("<account>"),
@@ -446,6 +453,9 @@ async fn installation_outside_steam_is_for_mods_only() {
     let checks = core.analyze_profile(id).await.unwrap();
     let runtime = codes(&checks, "runtime");
     assert!(runtime.contains(&"LAUNCH_NOT_SUPPORTED"), "{runtime:?}");
+    // Причина отказа стоит первой, сведения и предупреждения — после неё.
+    let section = checks.iter().find(|c| c.id == "runtime").unwrap();
+    assert_eq!(section.issues[0].severity, "blocker");
     let request = LaunchRequest {
         profile_id: id,
         account_ref: None,

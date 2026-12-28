@@ -101,7 +101,7 @@
         {#if extra.ids.length}
           <Notice>
             <div class="row spread">
-              <span>{t.saves.extra(extra.ids.length, formatSize(extra.sizeBytes))}</span>
+              <p>{t.saves.extra(extra.ids.length, formatSize(extra.sizeBytes))}</p>
               <Button small onclick={() => (cleaning = true)}>{t.saves.extraOpen}</Button>
             </div>
           </Notice>

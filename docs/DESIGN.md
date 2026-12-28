@@ -62,6 +62,10 @@
 | `ModTable` | моды профиля: порядок, включение, конфликты |
 | `ImportDialog`, `InstallDialog` | установка из архива; предпросмотр мода из каталога. Общая часть — `PlanView` |
 | `LaunchDialog`, `ProfileDialog` | план запуска, создание профиля |
+| `EngineDialog`, `LogDialog` | установка ME3, лог последнего запуска. Открываются через `app.engineOpen` и `app.logOf` |
+| `CreateBackupDialog`, `RestoreDialog`, `PinDialog` | копии сохранений |
+| `Locked`, `SessionNotice` | поля, закрытые на время сессии; строка о сессии над экраном |
+| `IssueActions`, `AccountSelect` | кнопки исправления из ядра; выбор аккаунта |
 
 Готовые классы лежат в `base.css`: `card`, `row`, `stack`, `spread`, `grow`, `muted`, `small`, `clip` (одна строка), `clamp` (две строки).
 
@@ -85,7 +89,7 @@
 - Контракт — интерфейс `Backend` в `src/lib/api/types.ts`. Имена методов повторяют команды из раздела 13 SPEC.
 - Изменение делается через `app.act(() => backend.…, 'сообщение')`: выполнить, перечитать, сообщить результат.
 - Когда функция готова, её имя добавляется в `features` команды `get_app_info`. Замок исчезает, а кнопке нужен обработчик `onclick`.
-- Состояния открываются адресом `?demo=empty|first-run|loading|error` или в Настройках.
+- Состояния открываются адресом `?demo=empty|first-run|loading|error|session|recovery` или в Настройках.
 
 ## Тексты
 

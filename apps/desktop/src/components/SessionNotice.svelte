@@ -17,14 +17,16 @@
     {#if session.needsRecovery}
       <Notice tone="warning">
         <div class="row spread">
-          <span>{t.session.recoverFirst(name)}</span>
+          <p>{t.session.recoverFirst(name)}</p>
           <Button small href={href('home')}>{t.session.open}</Button>
         </div>
       </Notice>
     {:else}
       <Notice>
-        <strong>{t.session.status[session.status]}.</strong>
-        {t.session.live(name)}
+        <p>
+          <strong>{t.session.status[session.status]}.</strong>
+          {t.session.live(name)}
+        </p>
       </Notice>
     {/if}
   {/each}
