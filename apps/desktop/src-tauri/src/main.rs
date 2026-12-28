@@ -5,6 +5,7 @@ mod commands;
 mod core;
 mod engine;
 mod overhaul;
+mod own_proxy;
 mod play;
 mod recipes;
 mod safe_mode;

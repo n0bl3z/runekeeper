@@ -20,6 +20,7 @@ import {
   type Issue,
   type LayoutChoice,
   type Mod,
+  type OwnProxy,
   type Profile,
   type Relation,
   type Runtime,
@@ -76,6 +77,41 @@ const available: Feature[] = [
   'report',
   'folderImport',
   'safeMode',
+  'ownProxy',
+];
+
+const demoProxies = (profiles: Profile[]): OwnProxy[] => [
+  {
+    id: 'own-light',
+    title: 'Мягкий свет',
+    target: 'dxgi.dll',
+    loadOrder: 'n,b',
+    files: ['soft-light.ini', 'soft-light/bloom.fx', 'soft-light/tone.fx'],
+    sizeBytes: 4_300_000,
+    sha256: null,
+    folder: '/demo/runekeeper/proxies/own-light/files',
+    peX64: true,
+    profiles: profiles
+      .filter((p) => p.separateSave && !p.overhaul)
+      .slice(0, 1)
+      .map((p) => p.id),
+    changes: null,
+    issue: null,
+  },
+  {
+    id: 'own-contrast',
+    title: 'Контраст',
+    target: 'dxgi.dll',
+    loadOrder: 'n,b',
+    files: [],
+    sizeBytes: 900_000,
+    sha256: null,
+    folder: '/demo/runekeeper/proxies/own-contrast/files',
+    peX64: true,
+    profiles: [],
+    changes: { digest: 'demo', changed: ['dxgi.dll'], missing: [], added: ['contrast.log'] },
+    issue: null,
+  },
 ];
 
 const installations: Installation[] = [
@@ -990,8 +1026,17 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
             profileId: 'friends',
             installationId: 'inst-steam',
             status: scenario === 'session' ? 'running' : 'recovery_required',
-            errorCode: scenario === 'session' ? null : 'GAME_STATE_UNKNOWN',
+            errorCode: scenario === 'session' ? null : 'PROXY_CHANGED',
             needsRecovery: scenario === 'recovery',
+            proxy:
+              scenario === 'recovery'
+                ? {
+                    folder: '/demo/SteamLibrary/steamapps/common/ELDEN RING/Game',
+                    state: 'found',
+                    files: [{ path: 'dxgi.dll', state: 'changed' }],
+                    digest: 'demo',
+                  }
+                : null,
           },
         ]
       : [];
@@ -1012,6 +1057,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
   } | null = null;
   const damaged = new Set(blank ? [] : [versionId('balance', '2.0.3')]);
   let leftovers = blank ? [] : demoLeftovers();
+  let ownProxies = blank ? [] : demoProxies(profiles);
   /** Состав сборки в снимках. У снимков из примера его задаёт savedMods. */
   const saved: Record<Id, Profile['mods']> = {};
   const manifests: Record<Id, BuildManifest> = {};
@@ -1688,8 +1734,55 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       Promise.reject(
         new BackendError('DEMO_ONLY', 'demo', t.launch.demo.title, t.launch.demo.body),
       ),
+    listOwnProxies: () => reply(() => ownProxies),
+    pickOwnProxy: (kind) =>
+      reply(() => ({
+        id: `pick-${nextId++}`,
+        name: { dll: 'dxgi.dll', file: 'effects.ini', folder: 'effects' }[kind],
+        folder: kind === 'folder',
+        files: kind === 'folder' ? 12 : 1,
+        sizeBytes: MB,
+        target: kind === 'dll' ? 'dxgi.dll' : null,
+        peX64: kind === 'dll',
+      })),
+    saveOwnProxy: (input) =>
+      reply(() => {
+        const old = ownProxies.find((x) => x.id === input.id);
+        const id = old?.id ?? `own-${nextId++}`;
+        const next = {
+          ...(old ?? { ...demoProxies([])[0], files: [] }),
+          id,
+          title: input.title,
+          target: input.target,
+          loadOrder: input.loadOrder,
+        };
+        ownProxies = old ? ownProxies.map((x) => (x === old ? next : x)) : [...ownProxies, next];
+        return id;
+      }),
+    resolveOwnProxy: (id) =>
+      reply(() => {
+        ownProxies = ownProxies.map((x) => (x.id === id ? { ...x, changes: null } : x));
+      }),
+    removeOwnProxy: (id) =>
+      reply(() => {
+        ownProxies = ownProxies.filter((x) => x.id !== id);
+      }),
+    setOwnProxy: ({ id, profileId, enabled }) =>
+      reply(() => {
+        const target = ownProxies.find((x) => x.id === id)?.target;
+        ownProxies = ownProxies.map((x) => {
+          if (x.target !== target) return x;
+          const rest = x.profiles.filter((p) => p !== profileId);
+          return { ...x, profiles: x.id === id && enabled ? [...rest, profileId] : rest };
+        });
+      }),
     listSessions: () => reply(() => sessions),
     recoverSession: () => reply(() => ({ finished: [], issues: [] })),
+    leaveSessionFiles: (id) =>
+      reply(() => {
+        sessions = sessions.filter((s) => s.id !== id);
+      }),
+    resetProxySettings: () => reply(() => {}),
     dismissSession: (id) =>
       reply(() => {
         sessions = sessions.filter((s) => s.id !== id);

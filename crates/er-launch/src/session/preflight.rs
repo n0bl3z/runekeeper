@@ -8,7 +8,7 @@ use std::{
 
 use er_core::{
     Error, GameInstallation, InstallationStatus, Issue, Profile, ProfileMode, Result, Runtime,
-    Severity,
+    Severity, Sha256,
 };
 use er_platform::{APP_ID, Discovery, FLATPAK};
 use er_storage::{Storage, Workspace, ensure_space};
@@ -47,7 +47,7 @@ const PROXY_DLLS: &[&str] = &[
     "xinput9_1_0.dll",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LaunchRequest {
     pub profile_id: Uuid,
@@ -56,6 +56,18 @@ pub struct LaunchRequest {
     /// Согласие на первое копирование `ER0000.sl2` в отдельный сейв профиля.
     #[serde(default)]
     pub confirm_first_copy: bool,
+    /// Разместить и proxy-DLL модов по их рецептам. Свои DLL включаются в профиле.
+    #[serde(default)]
+    pub mod_proxies: bool,
+    /// Хеш показанного плана размещения. Для проверки не нужен, без него запуска нет.
+    #[serde(default)]
+    pub proxy: Option<String>,
+    /// «Всё равно запустить»: хеш показанного списка чужих DLL.
+    #[serde(default)]
+    pub foreign_dlls: Option<String>,
+    /// Запомнить этот ответ для профиля. Без него прежний ответ забывается.
+    #[serde(default)]
+    pub remember_foreign_dlls: bool,
 }
 
 /// Что пользователь может сделать с замечанием.
@@ -77,6 +89,8 @@ pub enum Action {
     CleanGameFolder,
     ViewLog,
     InstallDependency,
+    /// Настройки, раздел «Свои proxy DLL».
+    OpenProxies,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -122,7 +136,10 @@ impl From<Issue> for Check {
             | "OVERHAUL_RECIPE_MISSING"
             | "OVERHAUL_REQUIREMENT_UNKNOWN" => &[EditProfile],
             "EXTERNAL_CHANGE" => &[RefreshInstallations, EditProfile],
-            "GAME_DIR_MODIFIED" | "GAME_UNKNOWN_DLL" => &[CleanGameFolder, Retry],
+            "GAME_DIR_MODIFIED" | "GAME_UNKNOWN_DLL" | "PROXY_OCCUPIED" => {
+                &[CleanGameFolder, Retry]
+            }
+            "PROXY_STORAGE_CHANGED" | "PROXY_SAME_NAME" => &[OpenProxies, Retry],
             "EXTERNAL_SYNC_CONFLICT" | "SAFE_MODE_CLOSING" => &[Retry],
             _ if issue.error.severity == Severity::Blocker => &[EditProfile, Retry],
             _ => &[],
@@ -139,6 +156,9 @@ impl From<Issue> for Check {
 #[serde(rename_all = "camelCase")]
 pub struct SessionPlan {
     pub mode: ProfileMode,
+    pub proxy: Option<super::proxy::ProxyPlan>,
+    /// Чужие DLL в папке игры. Лаунчер их не трогает, но запуск с ними требует согласия.
+    pub foreign_dlls: Option<ForeignDlls>,
     pub program: PathBuf,
     pub argv: Vec<String>,
     pub env_overrides: std::collections::BTreeMap<String, String>,
@@ -152,6 +172,16 @@ pub struct SessionPlan {
     pub copies_vanilla_save: bool,
     /// Только safe mode: имя сейва основного профиля, с которого начнётся тестовый.
     pub copies_profile_save: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignDlls {
+    /// Имя и SHA-256.
+    pub files: Vec<(String, Sha256)>,
+    pub confirmation: Sha256,
+    /// Человек уже согласился именно на эти файлы.
+    pub remembered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -249,7 +279,7 @@ impl Launcher {
                     self.processes.as_ref(),
                     &mut issues,
                 );
-                check_game(game, profile.mode == ProfileMode::Vanilla, &mut issues);
+                let foreign = check_game(game, profile.mode == ProfileMode::Vanilla, &mut issues);
                 plan = match profile.mode {
                     ProfileMode::Vanilla => vanilla_plan(game, runtime, &mut issues),
                     ProfileMode::Modded => {
@@ -265,6 +295,54 @@ impl Launcher {
                         None
                     }
                 };
+                if !foreign.is_empty()
+                    && let Some(plan) = &mut plan
+                {
+                    // Согласие основного профиля действует и для его диагностической копии.
+                    let owner = main.as_ref().map_or(profile.id, |main| main.id);
+                    let saved = self.db.accepted_dlls(owner).await?;
+                    let game = game.clone();
+                    match blocking(move || foreign_dlls(&game, foreign)).await {
+                        Ok(mut found) => {
+                            found.remembered = saved == Some(found.confirmation.to_string());
+                            plan.foreign_dlls = Some(found);
+                        }
+                        Err(e) => issues.push(e),
+                    }
+                }
+                let own = if profile.mode == ProfileMode::Modded && profile.overhaul.is_none() {
+                    self.db.profile_proxies(profile.id).await?
+                } else {
+                    vec![]
+                };
+                if (request.mod_proxies || !own.is_empty())
+                    && let Some(plan) = &mut plan
+                {
+                    let mods = request.mod_proxies;
+                    if profile.mode != ProfileMode::Modded
+                        || profile.overhaul.is_some()
+                        || main.is_some()
+                    {
+                        issues.push(super::proxy::invalid("profile"));
+                    } else {
+                        match super::proxy::prepare(
+                            &self.db,
+                            &self.workspace,
+                            &profile,
+                            game,
+                            own,
+                            mods,
+                            plan,
+                        )
+                        .await
+                        {
+                            Ok(()) => issues
+                                .0
+                                .retain(|i| !mods || i.error.code != "PROXY_NOT_LOADED"),
+                            Err(e) => issues.push(e),
+                        }
+                    }
+                }
                 let account = if profile.overhaul.is_none() {
                     self.check_save(request, &profile, main.as_ref(), game, runtime, &mut issues)?
                 } else {
@@ -586,7 +664,8 @@ pub(super) fn update_checks(
     Ok(issues.0)
 }
 
-fn check_game(game: &GameInstallation, vanilla: bool, issues: &mut Issues) {
+/// Возвращает имена чужих DLL, которые игра загрузит из своей папки.
+fn check_game(game: &GameInstallation, vanilla: bool, issues: &mut Issues) -> Vec<String> {
     if !game.exe_path.is_file() {
         issues.push(Error::new(
             "GAME_NOT_FOUND",
@@ -606,7 +685,7 @@ fn check_game(game: &GameInstallation, vanilla: bool, issues: &mut Issues) {
                 "Проверьте права чтения",
             ));
         }
-        return;
+        return vec![];
     };
     let mut foreign = Vec::new();
     let mut unknown = Vec::new();
@@ -635,13 +714,54 @@ fn check_game(game: &GameInstallation, vanilla: bool, issues: &mut Issues) {
         issues.push(issue);
     }
     if !foreign.is_empty() {
-        issues.push(Error::new(
-            "GAME_DIR_MODIFIED",
-            "В папке игры лежат посторонние DLL, игра загрузит их в любом режиме",
-            foreign.join(", "),
-            "Уберите эти файлы из папки игры. Лаунчер их не ставил и сам не удаляет",
-        ));
+        foreign.sort();
+        let names = foreign.join(", ");
+        issues.push(if vanilla {
+            Error::new(
+                "GAME_DIR_MODIFIED",
+                "В папке игры лежат посторонние DLL. Vanilla закрыта",
+                names,
+                "Уберите эти файлы из папки игры. Лаунчер их не ставил и сам не удаляет",
+            )
+        } else {
+            warning(
+                "GAME_DIR_MODIFIED",
+                "В папке игры лежат посторонние DLL, игра загрузит их вместе с модами",
+                &names,
+                "Работа вместе с ME3 не проверена, генерация кадров может с ним конфликтовать. Файлы останутся без изменений, запуск с ними требует вашего согласия",
+            )
+        });
     }
+    foreign
+}
+
+/// Хеши: согласие относится к содержимому, а не к именам.
+fn foreign_dlls(game: &GameInstallation, names: Vec<String>) -> Result<ForeignDlls> {
+    let mut files = Vec::new();
+    for name in names {
+        let path = game.game_root.join(&name);
+        let read = || {
+            if !path.metadata()?.is_file() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            Sha256::read(fs::File::open(&path)?)
+        };
+        let hash = read().map_err(|e| {
+            Error::new(
+                "GAME_UNREADABLE",
+                "Не удалось проверить DLL в папке игры",
+                format!("{name}: {e}"),
+                "Проверьте права чтения и что это обычный файл",
+            )
+        })?;
+        files.push((name, hash));
+    }
+    let seen: String = files.iter().map(|(n, h)| format!("{h} {n}\n")).collect();
+    Ok(ForeignDlls {
+        confirmation: Sha256::of(format!("{}\n{seen}", game.id).as_bytes()),
+        files,
+        remembered: false,
+    })
 }
 
 /// Vanilla запускает сам Steam, со своими проверками и античитом. ME3 не участвует.
@@ -690,6 +810,8 @@ fn vanilla_plan(
         backs_up_save: false,
         copies_vanilla_save: false,
         copies_profile_save: None,
+        proxy: None,
+        foreign_dlls: None,
     })
 }
 
@@ -756,6 +878,8 @@ async fn modded_plan(
         backs_up_save: false,
         copies_vanilla_save: false,
         copies_profile_save: None,
+        proxy: None,
+        foreign_dlls: None,
     }))
 }
 

@@ -121,6 +121,15 @@
               <CircleX size={24} />{t.doctor.errors(count(checks, 'blocker'))}
             </span>
             <span class="grow"></span>
+            <Button
+              icon={FolderOpen}
+              onclick={() => {
+                picked = 'folder';
+                void app.act(() => backend.discoverInstallations(), t.doctor.rerunDone);
+              }}
+            >
+              {t.launch.proxyInspect}
+            </Button>
             <Button feature="report" onclick={() => (reporting = true)}>{t.doctor.report}</Button>
             <Button
               variant="primary"

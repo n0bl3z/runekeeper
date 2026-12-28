@@ -59,9 +59,10 @@ pub struct Core {
     pub(crate) report: Shown<String>,
     /// Показанный рецепт из чужого файла.
     pub(crate) recipe: Shown<Recipe>,
+    /// Файлы и папки, выбранные для своей DLL.
+    pub(crate) own_picks: Mutex<HashMap<Uuid, PathBuf>>,
     /// Профиль последней проверки и её отчёт.
     pub(crate) last_report: Mutex<Option<(Uuid, String)>>,
-    pub recovered: usize,
     pub notices: Vec<Error>,
 }
 
@@ -219,7 +220,7 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
 /// Раздел диагностики для кода ядра.
 fn section(code: &str) -> &'static str {
     match code {
-        "GAME_DIR_MODIFIED" | "GAME_UNKNOWN_DLL" | "EXTERNAL_CHANGE" => "folder",
+        "GAME_DIR_MODIFIED" | "GAME_UNKNOWN_DLL" | "EXTERNAL_CHANGE" | "PROXY_OCCUPIED" => "folder",
         "GAME_START_TIMEOUT" => "runtime",
         "REGULATION_VERSION_MISMATCH" => "game",
         "OVERHAUL_SAVE_ISOLATION_UNVERIFIED" => "saves",
@@ -243,34 +244,24 @@ fn section(code: &str) -> &'static str {
         | "MOD_FILES_DAMAGED"
         | "LIBRARY_UNREADABLE" => "dependencies",
         "FILE_OVERWRITE" | "MERGE_REQUIRED" | "DUPLICATE_FILES" | "DUPLICATE_NATIVE"
-        | "PROXY_COLLISION" | "PROXY_NOT_LOADED" => "conflicts",
+        | "PROXY_COLLISION" | "PROXY_NOT_LOADED" | "PROXY_SAME_NAME" | "PROXY_ENV_CONFLICT" => {
+            "conflicts"
+        }
         _ => "runtime",
     }
 }
 
 impl Core {
-    /// Готовит папки, открывает БД с миграциями и убирает прерванный импорт.
+    /// Готовит папки, открывает БД с миграциями.
     pub async fn open(locations: Locations, sources: Sources) -> Result<Self> {
         let workspace = blocking(move || Workspace::open(locations)).await??;
         let (settings, notice) = Settings::load(&workspace.locations().config)?;
-        let mut notices: Vec<Error> = notice.into_iter().collect();
+        let notices: Vec<Error> = notice.into_iter().collect();
         let path = workspace.db_path();
         let db = Storage::open(&path).await.map_err(|e| Error {
             detail: format!("{}: {}", path.display(), e.detail),
             ..e
         })?;
-        let recovered = match clean_staging(&workspace, &db).await {
-            Ok(done) => {
-                notices.extend(done.stuck.into_iter().map(|(_, error)| stuck(error)));
-                done.finished
-            }
-            // Импорт идёт во второй копии приложения, он не прерван.
-            Err(e) if e.code == "IMPORT_BUSY" => 0,
-            Err(e) => {
-                notices.push(e);
-                0
-            }
-        };
         Ok(Self {
             launcher: Launcher::new(workspace.clone(), db.clone()),
             watched: Default::default(),
@@ -291,10 +282,28 @@ impl Core {
             snapshot_removal_plan: Default::default(),
             report: Default::default(),
             recipe: Default::default(),
+            own_picks: Default::default(),
             last_report: Default::default(),
-            recovered,
             notices,
         })
+    }
+
+    /// Уборка прерванного импорта идёт после восстановления папки игры.
+    pub async fn recover_import(&self) -> (usize, Vec<Error>) {
+        let mut notices = Vec::new();
+        let recovered = match clean_staging(&self.workspace, &self.db).await {
+            Ok(done) => {
+                notices.extend(done.stuck.into_iter().map(|(_, error)| stuck(error)));
+                done.finished
+            }
+            // Импорт идёт во второй копии приложения, он не прерван.
+            Err(e) if e.code == "IMPORT_BUSY" => 0,
+            Err(e) => {
+                notices.push(e);
+                0
+            }
+        };
+        (recovered, notices)
     }
 
     pub async fn close(&self) {

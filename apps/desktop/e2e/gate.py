@@ -3,7 +3,7 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions|import|safemode] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions|import|safemode|proxy|ownproxy] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
@@ -617,6 +617,214 @@ def scenario_failures(g):
     win.click("Повторить восстановление")
     win.see("Активный профиль", 40)
     g.ok("копию после игры сделать нельзя: экран восстановления, повтор завершает сессию")
+
+
+def scenario_proxy(g):
+    import zipfile
+
+    win = g.win
+    g.first_profile()
+    game = Path((g.ctl / "exe").read_text()).parent
+    before = tree(game)
+    files = {"dxgi.dll": b"fake graphics plugin", "screen.ini": b"quality=2"}
+    recipe = {
+        "requiresGameRoot": True,
+        "files": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()},
+        "environment": {"WINEDLLOVERRIDES": "dxgi=n,b", "DXVK_LOG_LEVEL": "warn"},
+    }
+    archive = g.root / "graphics.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for name, contents in files.items():
+            z.writestr(name, contents)
+        z.writestr("runekeeper-proxy.json", json.dumps(recipe))
+    fake = g.ctl / "fake"
+    write(fake, fake.read_text().replace(
+        "printf ", 'echo "$WINEDLLOVERRIDES $DXVK_LOG_LEVEL" > "$ctl/env"\nprintf ', 1), 0o755)
+    g.install_engine()
+    win.click("Обзор модов")
+    win.click("Выбрать архив")
+    win.pick(archive)
+    win.choose("Папка с DLL")
+    win.see("Пересечения с профилем")
+    win.click("Установить", last=True)
+    win.see("1 мод")
+    win.click("Диагностика")
+    win.click("Проверить папку игры")
+    win.click("Главная")
+    win.click("Играть")
+    win.choose("Аккаунт с сохранениями")
+    win.check("Создать для профиля отдельную копию")
+    win.see("Команда запуска")
+    win.check("Временно разместить proxy-DLL")
+    win.see("Временные файлы в папке игры")
+    win.see("screen.ini")
+    win.see("dxgi.dll")
+    assert tree(game) == before
+    win.check("Я прочитал предупреждения")
+    win.click("Запустить игру")
+    g.running()
+    win.see("Временные файлы в папке игры")
+    assert (g.ctl / "env").read_text().strip() == "dxgi=n,b warn"
+    win.crash()
+    win.start()
+    g.running()
+    win.see("Временные файлы в папке игры")
+    for name, contents in files.items():
+        assert (game / name).read_bytes() == contents
+    g.stop()
+    g.finished()
+    assert tree(game) == before
+    g.ok("proxy: согласие, рецепт, окружение, перезапуск при живой игре, восстановление по хешам")
+
+    def play(saved):
+        (g.ctl / "stop").unlink(missing_ok=True)
+        win.click("Главная")
+        win.click("Играть")
+        win.see("Команда запуска")
+        win.check("Временно разместить proxy-DLL")
+        win.see("Временные файлы в папке игры")
+        assert ("Ваши настройки с прошлой игры" in win.text()) == saved
+        win.check("Я прочитал предупреждения")
+        win.click("Запустить игру")
+        g.running()
+
+    # Плагин сохранил настройки: папка чистая без вопросов, следующий запуск ставит их снова.
+    play(saved=False)
+    (game / "screen.ini").write_bytes(b"quality=9")
+    g.stop()
+    g.finished()
+    assert tree(game) == before
+    play(saved=True)
+    assert (game / "screen.ini").read_bytes() == b"quality=9"
+    g.ok("proxy: настройки, изменённые во время игры, сохранены для профиля и поставлены снова")
+
+    # Изменённая DLL ждёт решения человека. Остальное убрано, экран называет папку и файл.
+    (game / "dxgi.dll").write_bytes(b"changed")
+    g.stop()
+    win.see("В папке игры остались временные файлы", 40)
+    assert str(game) in win.text() and "Файлы игры не затронуты" not in win.text()
+    assert not (game / "screen.ini").exists()
+    win.shot("proxy-recovery")
+    win.click("Оставить файлы и закрыть…")
+    win.see("Оставить файлы в папке игры?")
+    win.click("Оставить и закрыть сессию")
+    win.see("Активный профиль", 40)
+    assert (game / "dxgi.dll").read_bytes() == b"changed"
+    (game / "dxgi.dll").unlink()
+    assert tree(game) == before
+    g.ok("proxy: изменённая DLL не тронута, сессия закрыта по решению человека")
+
+
+def scenario_ownproxy(g):
+    win = g.win
+    g.first_profile()
+    g.profile("Ваниль", vanilla=True)
+    game = Path((g.ctl / "exe").read_text()).parent
+    before = tree(game)
+    fake = g.ctl / "fake"
+    write(fake, fake.read_text().replace(
+        "printf ", 'echo "[$WINEDLLOVERRIDES]" > "$ctl/env"\nprintf ', 1), 0o755)
+    g.install_engine()
+
+    def ask():
+        (g.ctl / "stop").unlink(missing_ok=True)
+        win.click("Главная")
+        win.click("Играть")
+        win.see("Команда запуска")
+
+    def play():
+        win.check("Я прочитал предупреждения")
+        win.click("Запустить игру")
+        g.running()
+
+    # Чужая DLL: согласие, память о нём и новый вопрос после изменения.
+    foreign = game / "winmm.dll"
+    foreign.write_bytes(b"foreign")
+    win.click("Главная")
+    win.click("Играть")
+    win.choose("Аккаунт с сохранениями")
+    win.check("Создать для профиля отдельную копию")
+    win.see("В папке игры лежат посторонние DLL")
+    win.see("Генерация кадров может конфликтовать с ME3")
+    win.check("Я прочитал предупреждения")
+    assert not win.find("Запустить игру", win.BUTTON), "запуск открыт без согласия"
+    win.check("Всё равно запустить")
+    win.check("Запомнить для профиля")
+    win.shot("foreign")
+    win.click("Запустить игру")
+    g.running()
+    assert (g.ctl / "env").read_text().strip() == "[]"
+    g.stop()
+    g.finished()
+    ask()
+    play()
+    g.stop()
+    g.finished()
+    foreign.write_bytes(b"updated")
+    ask()
+    win.check("Я прочитал предупреждения")
+    assert not win.find("Запустить игру", win.BUTTON), "новый состав принят без вопроса"
+    win.keys("Escape")
+    win.click("Профили")
+    win.click("Ваниль")
+    win.click("Играть")
+    win.see("Vanilla закрыта")
+    win.keys("Escape")
+    assert foreign.read_bytes() == b"updated"
+    foreign.unlink()
+    assert tree(game) == before
+    g.ok("чужая DLL: согласие, память, новый вопрос после изменения, Vanilla закрыта, файл не тронут")
+
+    # Своя DLL с папкой, без рецепта.
+    source = g.root / "graphics"
+    write(source / "dxgi.dll", "own proxy")
+    write(source / "effects/sub/tone.fx", "effect")
+    win.click("Настройки")
+    win.click("Добавить DLL…")
+    win.click("Выбрать DLL…")
+    win.pick(source / "dxgi.dll")
+    win.see("не похож на 64-битную DLL")
+    win.click("Добавить папку")
+    win.pick(source / "effects")
+    win.see("effects/")
+    win.check("Я доверяю этой DLL")
+    win.shot("own-proxy")
+    win.click("Сохранить DLL")
+    win.see("Имя в папке игры: dxgi.dll")
+    assert tree(game) == before
+    ask()
+    assert "Временные файлы в папке игры" not in win.text(), "своя DLL включена сама"
+    win.keys("Escape")
+    win.click("Настройки")
+    win.check("Включить «dxgi»")
+    ask()
+    win.see("Временные файлы в папке игры")
+    play()
+    assert (g.ctl / "env").read_text().strip() == "[dxgi=n,b]"
+    assert (game / "dxgi.dll").read_text() == "own proxy"
+    assert (game / "effects/sub/tone.fx").read_text() == "effect"
+    win.crash()
+    win.start()
+    g.running()
+    g.stop()
+    g.finished()
+    assert tree(game) == before and not (game / "effects").exists()
+    g.ok("своя DLL: добавлена в настройках, включена в профиле, размещена и убрана после перезапуска")
+
+    [stored] = (g.data / "proxies").glob("*/*/files/dxgi.dll")
+    stored.write_text("own proxy 2")
+    win.click("Главная")
+    win.click("Настройки")
+    win.see("Файлы в хранилище изменились")
+    win.click("Принять новую версию")
+    win.gone("Файлы в хранилище изменились")
+    ask()
+    play()
+    assert (game / "dxgi.dll").read_text() == "own proxy 2"
+    g.stop()
+    g.finished()
+    assert tree(game) == before
+    g.ok("своя DLL: новая версия в хранилище принята человеком и запущена")
 
 
 def scenario_outside(g):
@@ -1352,7 +1560,8 @@ def inside(root, scenario):
         g.isolation()
         {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside,
          "overhaul": scenario_overhaul, "versions": scenario_versions,
-         "import": scenario_import, "safemode": scenario_safemode}[scenario](g)
+         "import": scenario_import, "safemode": scenario_safemode, "proxy": scenario_proxy,
+         "ownproxy": scenario_ownproxy}[scenario](g)
         g.private()
         g.originals()
         print(f"{scenario}: пройдено", flush=True)
@@ -1373,7 +1582,7 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
         parser.add_argument("scenario", nargs="?", default="gate", 
-                            choices=["gate", "failures", "outside", "overhaul", "versions", "import", "safemode"])
+                            choices=["gate", "failures", "outside", "overhaul", "versions", "import", "safemode", "proxy", "ownproxy"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
         sys.exit(host(parser.parse_args()))

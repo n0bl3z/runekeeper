@@ -30,6 +30,9 @@
       </Notice>
     {:else}
       <Notice>
+        {#if session.proxyFiles?.length}
+          <p>{t.launch.proxyList} · {session.proxyFiles.join(', ')}</p>
+        {/if}
         <p>
           <strong>{t.session.status[session.status]}.</strong>
           {app.checkOf(session.profileId) ? t.safe.live(name) : t.session.live(name)}

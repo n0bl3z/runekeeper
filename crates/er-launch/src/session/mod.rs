@@ -7,6 +7,7 @@ mod log;
 pub use diagnostics::{DiagnosticReport, DiagnosticService};
 mod preflight;
 mod process;
+mod proxy;
 mod safe_mode;
 mod versions;
 pub use versions::{AppliedChange, FileDiff, VersionChange, VersionEntry, VersionPlan};
@@ -27,6 +28,7 @@ use uuid::Uuid;
 
 pub use preflight::{Action, Check, LaunchRequest, Preflight, SessionPlan};
 pub use process::{GameGuard, ProcessSource, SystemProcesses};
+pub use proxy::{FolderState, LeftFile, LeftState, ProxyReport};
 
 use crate::saves::{
     FsSyncChecker, GameProcessChecker, GameProcessState, SaveAccountCandidate, SaveLocation,
@@ -228,6 +230,34 @@ impl Launcher {
             game,
             account,
         } = target;
+        if let Some(proxy) = &plan.proxy
+            && request.proxy.as_deref() != Some(proxy.confirmation.to_string().as_str())
+        {
+            return Err(Error::new(
+                "PROXY_CONFIRMATION",
+                "Нужно подтвердить точный план размещения",
+                profile.id,
+                "Сверьте файлы и подтвердите временное размещение ещё раз",
+            ));
+        }
+        if let Some(foreign) = &plan.foreign_dlls {
+            let shown = foreign.confirmation.to_string();
+            let agreed = request.foreign_dlls.as_ref() == Some(&shown);
+            if !agreed && !foreign.remembered {
+                return Err(Error::new(
+                    "FOREIGN_DLL_CONFIRMATION",
+                    "В папке игры посторонние DLL, и согласия на их нынешний состав нет",
+                    profile.id,
+                    "Сверьте список файлов и отметьте «Всё равно запустить» ещё раз",
+                ));
+            }
+            if agreed {
+                let run = self.db.safe_mode_by_copy(profile.id).await?;
+                let owner = run.and_then(|r| r.source_profile_id).unwrap_or(profile.id);
+                let keep = request.remember_foreign_dlls.then_some(shown.as_str());
+                self.db.accept_dlls(owner, keep).await?;
+            }
+        }
         record.snapshot_id = Some(self.snapshot(&profile).await?);
         record.runtime_id = Some(profile.runtime_id);
         record.account_ref = account.as_ref().map(|a| a.account_ref.as_str().to_owned());
@@ -280,9 +310,17 @@ impl Launcher {
             ));
         }
 
+        if let Some(proxy) = &plan.proxy {
+            proxy::deploy(&self.db, record.id, &game, proxy).await?;
+            self.require_stopped(&game)?;
+        }
         record.status = Status::Starting;
         record.launched_at = Some(now());
         self.save(record, observe).await?;
+        if plan.proxy.is_some() {
+            proxy::verify(&self.db, record.id, &game).await?;
+            self.require_stopped(&game)?;
+        }
         let child = spawn(&plan, &log::raw_path(&self.workspace, record))?;
         Ok((game, child))
     }
@@ -302,7 +340,11 @@ impl Launcher {
                 results.push(Recovered::Finished(record));
                 continue;
             }
-            results.push(self.recover_one(record, lock, observe).await?);
+            let id = record.id;
+            results.push(match self.recover_one(record, lock, observe).await {
+                Ok(result) => result,
+                Err(e) => Recovered::Unresolved(self.db.session(id).await?, e),
+            });
         }
         Ok(results)
     }
@@ -310,12 +352,39 @@ impl Launcher {
     /// Закрывает сессию без копии сейва по явному решению пользователя, например когда prefix удалён
     /// и `recover` завершить её не может. Отказывает, если игра или ME3 ещё могут работать.
     pub async fn dismiss(&self, id: Uuid, observe: Observer<'_>) -> Result<SessionRecord> {
+        self.close(id, None, observe).await
+    }
+
+    /// Закрывает сессию, а временные файлы оставляет в папке игры. `digest` — из показанного
+    /// `proxy_report`: если с тех пор что-то изменилось, решение нужно принять заново.
+    pub async fn leave_files(
+        &self,
+        id: Uuid,
+        digest: &str,
+        observe: Observer<'_>,
+    ) -> Result<SessionRecord> {
+        self.close(id, Some(digest), observe).await
+    }
+
+    async fn close(
+        &self,
+        id: Uuid,
+        leave: Option<&str>,
+        observe: Observer<'_>,
+    ) -> Result<SessionRecord> {
         let installation_id = self.db.session(id).await?.installation_id;
         let lock = lock_session(&self.workspace, installation_id)?
             .ok_or_else(|| session_active(installation_id))?;
         let record = self.db.session(id).await?;
         if record.status.is_finished() {
             return Ok(record);
+        }
+        if record.game.is_none()
+            && record.launched_at.is_some()
+            && record.launch_age() <= self.timing.start_timeout
+            && self.db.proxy_journal(id).await?.is_some()
+        {
+            return Err(start_timeout_error(id));
         }
         let game = self.installation(record.installation_id).await?;
         let seen = scan_game(&self.processes, &game).await?;
@@ -328,6 +397,25 @@ impl Launcher {
                 "Закройте Elden Ring и ME3 и повторите",
             ));
         }
+        if let Some(report) = proxy::inspect(&self.db, id, &game).await? {
+            if leave.is_some_and(|digest| digest != report.digest) {
+                return Err(Error::new(
+                    "PLAN_EXPIRED",
+                    "Папка игры изменилась",
+                    id,
+                    "Посмотрите новый список файлов и повторите",
+                ));
+            }
+            // Папки нет, убирать нечего. Это явное решение человека, а не вывод программы.
+            if leave.is_some() || report.state == proxy::FolderState::Missing {
+                self.db.finish_proxy(id).await?;
+            }
+        }
+        let code = if leave.is_some() {
+            "FILES_LEFT"
+        } else {
+            "DISMISSED"
+        };
         let mut session = Session {
             launcher: self.clone(),
             record,
@@ -335,9 +423,7 @@ impl Launcher {
             child: None,
             _lock: lock,
         };
-        session
-            .end(Status::Failed, Some("DISMISSED"), observe)
-            .await?;
+        session.end(Status::Failed, Some(code), observe).await?;
         Ok(session.record)
     }
 
@@ -366,7 +452,8 @@ impl Launcher {
         if matches!(
             record.status,
             Status::Preflight | Status::PlanReady | Status::Preparing
-        ) {
+        ) || record.launched_at.is_none() && self.db.proxy_journal(record.id).await?.is_some()
+        {
             self.finish(&mut record, Status::Failed, Some("INTERRUPTED"), observe)
                 .await?;
             return Ok(Recovered::Finished(record));
@@ -493,6 +580,39 @@ impl Launcher {
         Ok(())
     }
 
+    fn require_stopped(&self, game: &GameInstallation) -> Result<()> {
+        if self.process_checker().check_game_process(game)? != GameProcessState::NotRunning {
+            return Err(Error::new(
+                "GAME_STATE_UNKNOWN",
+                "Нельзя подтвердить закрытие игры",
+                game.id,
+                "Закройте игру и повторите восстановление",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn restore_proxy(&self, record: &SessionRecord) -> Result<()> {
+        if self.db.proxy_journal(record.id).await?.is_none() {
+            return Ok(());
+        }
+        let game = self.installation(record.installation_id).await?;
+        self.require_stopped(&game)?;
+        if [&record.game, &record.launcher]
+            .into_iter()
+            .flatten()
+            .any(is_alive)
+        {
+            return Err(Error::new(
+                "LAUNCHER_STILL_RUNNING",
+                "Игра закрыта, но ME3 или Proton ещё работает",
+                record.id,
+                "Дождитесь их завершения или закройте их окна, затем повторите восстановление",
+            ));
+        }
+        proxy::restore(&self.db, record.id, &game).await
+    }
+
     async fn finish(
         &self,
         record: &mut SessionRecord,
@@ -500,6 +620,14 @@ impl Launcher {
         code: Option<&str>,
         observe: Observer<'_>,
     ) -> Result<()> {
+        if status.is_finished()
+            && let Err(e) = self.restore_proxy(record).await
+        {
+            record.status = Status::RecoveryRequired;
+            record.error_code = Some(e.code.to_owned());
+            self.save(record, observe).await?;
+            return Err(e);
+        }
         record.status = status;
         record.error_code = code.map(str::to_owned);
         record.ended_at = status.is_finished().then(now);
@@ -567,7 +695,20 @@ impl Session {
                 game_gone = None;
                 continue;
             }
-            if game_gone.get_or_insert_with(Instant::now).elapsed() >= timing.settle {
+            let gone = game_gone.get_or_insert_with(Instant::now).elapsed();
+            if gone >= timing.settle {
+                // ME3 и Proton могут дорабатывать после игры, а файлы убираются только после них.
+                if launcher_gone.is_none()
+                    && gone < timing.start_timeout
+                    && self
+                        .launcher
+                        .db
+                        .proxy_journal(self.record.id)
+                        .await?
+                        .is_some()
+                {
+                    continue;
+                }
                 self.clean(observe).await?;
                 return Ok(self.record);
             }
@@ -600,7 +741,15 @@ impl Session {
         self.record.status = Status::Cleaning;
         self.record.error_code = None;
         self.launcher.save(&self.record, observe).await?;
-        match self.backup_after().await {
+        let restored = self.launcher.restore_proxy(&self.record).await;
+        let backup = self.backup_after().await;
+        if let Err(e) = restored {
+            self.record.backup_after = backup.ok().flatten();
+            return self
+                .end(Status::RecoveryRequired, Some(e.code), observe)
+                .await;
+        }
+        match backup {
             Ok(id) => self.record.backup_after = id,
             Err(e) => {
                 return self

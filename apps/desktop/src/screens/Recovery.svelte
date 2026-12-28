@@ -14,6 +14,19 @@
   let working = $state(false);
   let issues = $state.raw<Issue[]>([]);
   let dismissing = $state.raw<Session | null>(null);
+  let leaving = $state.raw<Session | null>(null);
+
+  /** Без отчёта в папке игры ничего нашего нет. */
+  const dismissable = ({ proxy }: Session) =>
+    !proxy ||
+    proxy.state === 'missing' ||
+    (proxy.state === 'found' && proxy.files.every((f) => f.state === 'placed'));
+  const dismissBody = ({ proxy }: Session) =>
+    !proxy
+      ? t.recovery.dismissBody
+      : proxy.state === 'missing'
+        ? t.recovery.dismissMissing
+        : t.recovery.dismissClean;
 
   const reason = ({ errorCode, status }: Session) =>
     status !== 'recovery_required' || !errorCode
@@ -45,7 +58,26 @@
           <p>{reason(session)}</p>
         </div>
       </div>
-      <p class="muted">{t.recovery.body}</p>
+      {#if session.proxy}
+        {const { state, files, folder } = $derived(session.proxy)}
+        <div class="stack report">
+          <p>{t.recovery.states[state === 'found' && !files.length ? 'clean' : state]}</p>
+          <p class="small muted">{t.recovery.folder}</p>
+          <code>{folder}</code>
+          {#if files.length}
+            <ul>
+              {#each files as file (file.path)}
+                <li><code>{file.path}</code> · {t.recovery.files[file.state]}</li>
+              {/each}
+            </ul>
+          {/if}
+          {#if files.some((f) => f.state !== 'placed') && state === 'found'}
+            <p>{t.recovery.advice}</p>
+          {/if}
+        </div>
+      {:else}
+        <p class="muted">{t.recovery.body}</p>
+      {/if}
       <div class="row wrap">
         <Button variant="primary" icon={RefreshCw} disabled={working} onclick={recover}>
           {t.recovery.retry}
@@ -53,9 +85,16 @@
         <Button icon={FileText} feature="logs" onclick={() => (app.logOf = session.profileId)}>
           {t.doctor.log}
         </Button>
-        <Button variant="danger" disabled={working} onclick={() => (dismissing = session)}>
-          {t.recovery.dismiss}
-        </Button>
+        {#if dismissable(session)}
+          <Button variant="danger" disabled={working} onclick={() => (dismissing = session)}>
+            {t.recovery.dismiss}
+          </Button>
+        {/if}
+        {#if session.proxy && session.proxy.state !== 'missing'}
+          <Button variant="danger" disabled={working} onclick={() => (leaving = session)}>
+            {t.recovery.leave}
+          </Button>
+        {/if}
       </div>
     </section>
   {/each}
@@ -65,13 +104,25 @@
 </div>
 
 {#if dismissing}
-  {const { id } = $derived(dismissing)}
+  {const session = $derived(dismissing)}
   <Confirm
     title={t.recovery.dismissTitle}
-    body={t.recovery.dismissBody}
+    body={dismissBody(session)}
     action={t.recovery.dismissAction}
-    onconfirm={() => void app.act(() => backend.dismissSession(id), t.recovery.dismissed)}
+    onconfirm={() => void app.act(() => backend.dismissSession(session.id), t.recovery.dismissed)}
     onclose={() => (dismissing = null)}
+  />
+{/if}
+
+{#if leaving?.proxy}
+  {const { id, proxy } = $derived({ id: leaving.id, proxy: leaving.proxy })}
+  <Confirm
+    title={t.recovery.leaveTitle}
+    body={proxy.state === 'found' ? t.recovery.leaveBody(proxy.folder) : t.recovery.leaveUnknown}
+    action={t.recovery.leaveAction}
+    onconfirm={() =>
+      void app.act(() => backend.leaveSessionFiles(id, proxy.digest), t.recovery.left)}
+    onclose={() => (leaving = null)}
   />
 {/if}
 
@@ -79,5 +130,15 @@
   section {
     max-width: 820px;
     padding: var(--s5);
+  }
+  .report {
+    gap: var(--s2);
+  }
+  ul {
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  code {
+    overflow-wrap: anywhere;
   }
 </style>

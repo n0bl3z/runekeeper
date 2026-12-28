@@ -191,7 +191,7 @@ fn dlls(mods: &[ActiveMod], files: &[ActiveFile]) -> Vec<Issue> {
             severity: Severity::Warning,
             ..Error::new(
                 "PROXY_NOT_LOADED",
-                "DLL с именем системной не будет загружена: для неё нужна запись в папку игры, это пока не поддерживается",
+                "Временное размещение proxy-DLL выключено. Эта DLL не загрузится",
                 &mods[order].name,
                 "Остальные файлы мода загрузятся. Если мод без этой DLL не работает, отключите его",
             )

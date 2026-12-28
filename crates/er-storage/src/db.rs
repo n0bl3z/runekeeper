@@ -48,6 +48,7 @@ impl Storage {
             .filename(path)
             .create_if_missing(true)
             .foreign_keys(true)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
             .journal_mode(SqliteJournalMode::Wal);
         // Миграции идут в отдельном пуле: соединение, открытое до ALTER TABLE, держит старую схему,
         // и sqlx паникует на `SELECT *` с новым столбцом.
@@ -507,7 +508,18 @@ async fn prepare(pool: &SqlitePool, path: &Path) -> Result<()> {
         return Err(corrupt(check));
     }
     backup::before_migration(pool, path).await?;
-    MIGRATOR.run(pool).await.map_err(|error| match error {
+    // 0008 пересоздаёт launch_sessions. Если 0009 уже применена, DROP TABLE каскадом стёр бы
+    // журнал размещения, поэтому на время миграций внешние ключи выключены. Соединение в этом
+    // пуле одно, и PRAGMA действует на все миграции.
+    let late = late_0008(pool).await?;
+    if late {
+        foreign_keys(pool, false).await?;
+    }
+    let done = MIGRATOR.run(pool).await;
+    if late {
+        foreign_keys(pool, true).await?;
+    }
+    done.map_err(|error| match error {
         MigrateError::Execute(e) | MigrateError::ExecuteMigration(e, _) => db_error(e),
         MigrateError::VersionMissing(version)
             if MIGRATOR.iter().all(|known| known.version < version) =>
@@ -526,6 +538,38 @@ async fn prepare(pool: &SqlitePool, path: &Path) -> Result<()> {
             "Сохраните копию файла базы и установите версию приложения, которая её создала",
         ),
     })
+}
+
+async fn late_0008(pool: &SqlitePool) -> Result<bool> {
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_sqlx_migrations')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(db_error)?;
+    if !known {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 9)
+            AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 8)",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(db_error)
+}
+
+async fn foreign_keys(pool: &SqlitePool, on: bool) -> Result<()> {
+    let sql = if on {
+        "PRAGMA foreign_keys = ON"
+    } else {
+        "PRAGMA foreign_keys = OFF"
+    };
+    sqlx::query(sql)
+        .execute(pool)
+        .await
+        .map(drop)
+        .map_err(db_error)
 }
 
 pub(crate) async fn write_profile(

@@ -484,6 +484,8 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
         "report",
         "folderImport",
         "safeMode",
+        #[cfg(target_os = "linux")]
+        "ownProxy",
     ];
     assert_eq!(info["features"], json!(ready));
     assert_eq!(info["finished"], json!([]));
@@ -530,4 +532,40 @@ async fn unusable_data_folder_is_reported() {
     let fixture = Fixture::new();
     common::write(fixture.root.join("app"), "файл вместо папки");
     assert_eq!(open(&fixture).await.err().unwrap().code, "WORKSPACE_IO");
+}
+
+/// C04-REVIEW, пункт 7: после переноса из Core::open прерванный импорт убирает первая команда окна,
+/// и при повторном вызове (перезагрузка окна) ничего не ломается.
+#[test]
+fn first_command_cleans_interrupted_import() {
+    let fixture = installed();
+    let places = (locations(&fixture), fixture.sources());
+    let staging = er_storage::Workspace::open(places.0.clone())
+        .unwrap()
+        .staging_dir();
+    let job = staging.join(format!("import-{}_{}", Uuid::new_v4(), Uuid::new_v4()));
+    common::write(job.join("half"), "x");
+    let app = mock_builder()
+        .manage(App::new(move || Ok(places.clone())))
+        .invoke_handler(handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    for expected in [1, 0] {
+        let request = InvokeRequest {
+            cmd: "get_app_info".into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: InvokeBody::Json(json!({})),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        };
+        let info = get_ipc_response(&window, request).unwrap();
+        let info = info.deserialize::<Value>().unwrap();
+        assert_eq!(info["recovered"], expected);
+        assert!(!job.exists());
+    }
 }

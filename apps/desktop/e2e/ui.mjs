@@ -58,6 +58,30 @@ const screens = [
   ['saves', '#/saves'],
   ['downloads', '#/downloads'],
   ['settings', '#/settings'],
+  [
+    'settings-own-proxies',
+    '#/settings',
+    (page) => page.getByRole('heading', { name: 'Свои proxy DLL' }).scrollIntoViewIfNeeded(),
+  ],
+  [
+    'dialog-own-proxy',
+    '#/settings',
+    async (page) => {
+      await click('Добавить DLL…')(page);
+      await click('Выбрать DLL…')(page);
+      await click('Добавить папку')(page);
+      await page.getByRole('checkbox', { name: /Я доверяю этой DLL/ }).click();
+    },
+  ],
+  [
+    'dialog-own-proxy-choose',
+    '#/settings',
+    (page) =>
+      page
+        .getByRole('switch', { name: /^Включить «Контраст»/ })
+        .first()
+        .click(),
+  ],
   ['mod-details', '#/mods/balance'],
   [
     'mod-damaged',

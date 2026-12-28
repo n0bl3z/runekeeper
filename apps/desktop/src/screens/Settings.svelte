@@ -4,6 +4,7 @@
   import { untrack } from 'svelte';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
+  import OwnProxies from '../components/OwnProxies.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import Select from '../components/Select.svelte';
   import { backend } from '../lib/api';
@@ -12,6 +13,7 @@
   import { app } from '../lib/app.svelte';
   import { t } from '../lib/i18n';
   import {
+    Boxes,
     Compass,
     FlaskConical,
     Folder,
@@ -126,6 +128,9 @@
         </div>
       {/snippet}
       {@render section(t.settings.library, Folder, library)}
+
+      {#snippet proxies()}<OwnProxies />{/snippet}
+      {@render section(t.ownProxy.title, Boxes, proxies)}
     </div>
 
     <div class="stack">

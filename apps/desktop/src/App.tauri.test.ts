@@ -318,6 +318,157 @@ const session = (status: string, extra = {}) => ({
 const box = (label: string) =>
   document.querySelector<HTMLInputElement>(`dialog [aria-label="${label}"]`);
 
+test('proxy: предпросмотр отдельно от согласия, запуск с хешем проверенного плана', async () => {
+  commands.analyze_profile = () => [{ id: 'game', severity: 'ok', value: null, issues: [] }];
+  commands.preflight = ({ request }) => {
+    const preview = (request as Record<string, unknown>).modProxies === true;
+    const proxy = {
+      root: '/Game',
+      confirmation: 'digest',
+      files: [{ name: 'dxgi.dll', source: '/mods/dxgi.dll', sha256: '123', keepExisting: false }],
+    };
+    return {
+      checks: preview ? [] : [{ ...issue('PROXY_NOT_LOADED'), severity: 'warning' }],
+      plan: {
+        mode: 'modded',
+        program: '/me3',
+        argv: [],
+        saveName: 'rk.sl2',
+        proxy: preview ? proxy : null,
+      },
+    };
+  };
+  commands.start_session = () => session('starting');
+  open();
+  await see(t.home.ready);
+  button(t.home.play).click();
+  await vi.waitFor(() => expect(box(t.launch.proxy)).not.toBeNull());
+  expect(text()).not.toContain('dxgi.dll');
+  box(t.launch.proxy)!.click();
+  await see('dxgi.dll');
+  expect(button(t.launch.run).disabled).toBe(true);
+  box(t.launch.accept)!.click();
+  await vi.waitFor(() => expect(button(t.launch.run).disabled).toBe(false));
+  button(t.launch.run).click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      'start_session',
+      { request: expect.objectContaining({ profileId: 'p1', proxy: 'digest' }) },
+    ]),
+  );
+});
+
+test('чужая DLL: запуск только после «Всё равно запустить», новый состав спрашивается снова', async () => {
+  commands.analyze_profile = () => [{ id: 'game', severity: 'ok', value: null, issues: [] }];
+  let confirmation = 'первый';
+  commands.preflight = () => ({
+    checks: [{ ...issue('GAME_DIR_MODIFIED'), severity: 'warning' }],
+    plan: {
+      mode: 'modded',
+      program: '/me3',
+      argv: [],
+      saveName: 'rk.sl2',
+      proxy: null,
+      foreignDlls: { files: [['winmm.dll', '123']], confirmation, remembered: false },
+    },
+  });
+  commands.start_session = () => {
+    confirmation = 'второй';
+    throw failure('FOREIGN_DLL_CONFIRMATION', 'Состав изменился');
+  };
+  open();
+  await see(t.home.ready);
+  button(t.home.play).click();
+  await see('winmm.dll');
+  expect(text()).toContain(t.launch.foreignRisk);
+  expect(button(t.launch.run).disabled).toBe(true);
+  box(t.launch.foreignAccept)!.click();
+  box(t.launch.foreignRemember)!.click();
+  await vi.waitFor(() => expect(button(t.launch.run).disabled).toBe(false));
+  button(t.launch.run).click();
+  await see('Состав изменился');
+  expect(calls).toContainEqual([
+    'start_session',
+    { request: expect.objectContaining({ foreignDlls: 'первый', rememberForeignDlls: true }) },
+  ]);
+  await vi.waitFor(() => expect(box(t.launch.foreignAccept)!.checked).toBe(false));
+  expect(button(t.launch.run).disabled).toBe(true);
+});
+
+test('своя DLL: подсказка имени, согласие с риском, выбор одной из двух на одно имя', async () => {
+  const own = (id: string, title: string, profiles: string[]) => ({
+    id,
+    title,
+    target: 'dxgi.dll',
+    loadOrder: 'n,b',
+    files: [],
+    sizeBytes: 1,
+    sha256: null,
+    folder: '/data',
+    peX64: false,
+    profiles,
+    changes: null,
+    issue: null,
+  });
+  commands.list_own_proxies = () => [own('a', 'Первая', ['p1']), own('b', 'Вторая', [])];
+  commands.pick_own_proxy = () => ({
+    id: 'pick',
+    name: 'DXGI (1).dll',
+    folder: false,
+    files: 1,
+    sizeBytes: 1,
+    target: 'dxgi.dll',
+    peX64: false,
+  });
+  commands.save_own_proxy = () => 'c';
+  commands.set_own_proxy = () => null;
+  const info = commands.get_app_info({}) as { features: string[] };
+  commands.get_app_info = () => ({ ...info, features: [...info.features, 'ownProxy'] });
+  location.hash = '#/settings';
+  open();
+  await see('Вторая');
+
+  document
+    .querySelector<HTMLInputElement>(`[aria-label="${t.ownProxy.enable('Вторая', 'Основной')}"]`)!
+    .click();
+  await see(t.ownProxy.chooseTitle('dxgi.dll'));
+  expect(calls.some(([name]) => name === 'set_own_proxy')).toBe(false);
+  button(t.ownProxy.choose('Вторая')).click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      'set_own_proxy',
+      { input: { id: 'b', profileId: 'p1', enabled: true, replace: true } },
+    ]),
+  );
+
+  button(t.ownProxy.add).click();
+  await see(t.ownProxy.dialog.none);
+  button(t.ownProxy.dialog.pick).click();
+  // Неожиданный формат — предупреждение, а не запрет.
+  await see(t.ownProxy.notPe);
+  expect(button(t.ownProxy.dialog.save).disabled).toBe(true);
+  box(t.ownProxy.dialog.trust)!.click();
+  await vi.waitFor(() => expect(button(t.ownProxy.dialog.save).disabled).toBe(false));
+  button(t.ownProxy.dialog.save).click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      'save_own_proxy',
+      {
+        input: {
+          id: null,
+          title: 'DXGI (1)',
+          target: 'dxgi.dll',
+          loadOrder: 'n,b',
+          dll: 'pick',
+          add: [],
+          remove: [],
+          trusted: true,
+        },
+      },
+    ]),
+  );
+});
+
 test('запуск: аккаунт, согласие, отказ ядра, затем сессия закрывает профиль до выхода', async () => {
   commands.analyze_profile = () => [{ id: 'game', severity: 'ok', value: null, issues: [] }];
   commands.preflight = ({ request }) => {
@@ -404,6 +555,61 @@ test('незавершённая сессия занимает Главную, �
   expect(calls.some(([cmd]) => cmd === 'dismiss_session')).toBe(false);
   button(t.recovery.dismissAction).click();
   await see(t.home.blocked);
+});
+
+test('восстановление честно называет файлы в папке игры и даёт выход из любого состояния', async () => {
+  const lost = (state: string, files: unknown[]) =>
+    session('recovery_required', {
+      errorCode: 'PROXY_CHANGED',
+      needsRecovery: true,
+      proxyFiles: ['dxgi.dll'],
+      proxy: { folder: '/game/Game', state, files, digest: `seen-${state}` },
+    });
+  const changed = [{ path: 'dxgi.dll', state: 'changed' }];
+  commands.recover_session = () => ({ finished: [], issues: [] });
+  commands.list_sessions = () => [lost('found', changed)];
+  open();
+  await see(t.recovery.states.found);
+  expect(text()).toContain('/game/Game');
+  expect(text()).toContain(t.recovery.files.changed);
+  // Прежний текст здесь был бы неправдой.
+  expect(text()).not.toContain(t.recovery.body);
+  expect(button(t.recovery.dismiss)).toBeUndefined();
+
+  for (const [state, files] of [
+    ['other', [{ path: 'dxgi.dll', state: 'unknown' }]],
+    ['unreadable', []],
+    ['journal_damaged', []],
+  ] as const) {
+    commands.list_sessions = () => [lost(state, [...files])];
+    button(t.recovery.retry).click();
+    await see(t.recovery.states[state]);
+    expect(button(t.recovery.leave)).toBeDefined();
+    expect(button(t.recovery.dismiss)).toBeUndefined();
+  }
+  commands.list_sessions = () => [lost('missing', [{ path: 'dxgi.dll', state: 'unknown' }])];
+  button(t.recovery.retry).click();
+  await see(t.recovery.states.missing);
+  expect(button(t.recovery.leave)).toBeUndefined();
+  button(t.recovery.dismiss).click();
+  await see(t.recovery.dismissMissing);
+  button(t.common.cancel).click();
+
+  commands.list_sessions = () => [lost('found', changed)];
+  button(t.recovery.retry).click();
+  await see(t.recovery.states.found);
+  commands.leave_session_files = () => {
+    commands.list_sessions = () => [];
+    return null;
+  };
+  button(t.recovery.leave).click();
+  await see(t.recovery.leaveBody('/game/Game'));
+  button(t.recovery.leaveAction).click();
+  await see(t.home.blocked);
+  expect(calls).toContainEqual([
+    'leave_session_files',
+    { id: lost('', []).id, digest: 'seen-found' },
+  ]);
 });
 
 test('ME3 ставится только по кнопке, ошибка хеша видна, отмена доходит до ядра', async () => {
