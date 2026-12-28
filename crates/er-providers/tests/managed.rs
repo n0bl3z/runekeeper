@@ -891,4 +891,19 @@ async fn managed_update_checks_addons_and_rollback_selects_original_config() {
         f.db.profile(second.profile.id).await.unwrap(),
         second.profile
     );
+
+    // Пользователь правил настройки новой основы, откатился и обновился снова.
+    let slot_dir = f.ws.profile_dir(id).join(format!("runtime-{slot}"));
+    fs::write(slot_dir.join(INI), "personal").unwrap();
+    let plan = launcher.plan_version_change(id, change).await.unwrap();
+    launcher.apply_version_change(&plan).await.unwrap();
+    assert!(
+        fs::read_to_string(slot_dir.join(INI))
+            .unwrap()
+            .contains("scale=3")
+    );
+    let kept = fs::read_dir(f.ws.profile_dir(id))
+        .unwrap()
+        .any(|d| fs::read(d.unwrap().path().join(INI)).is_ok_and(|bytes| bytes == b"personal"));
+    assert!(kept, "правки пользователя потеряны");
 }

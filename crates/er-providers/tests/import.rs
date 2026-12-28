@@ -990,3 +990,39 @@ async fn mid_removal_io_failure_recovers_cleanly_on_restart() {
         assert!(env.db.mod_versions(v.mod_id).await.unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn cancelled_repair_leaves_the_damaged_version_as_it_was() {
+    let env = env().await;
+    let ws = &env.workspace;
+    let path = env.archive("mod.zip", &zip(&[("parts/a", b"abc"), ("parts/b", b"123")]));
+    let v = env.install(&path, new_mod("mod"), "1").await;
+    let root = env.version_dir(&v);
+    fs::write(root.join("package/parts/a"), "правка").unwrap();
+    // Отмена на каждом шаге, пока ремонт не успеет закончиться.
+    let mut cancelled = 0;
+    for stop_at in 0.. {
+        let request = env.request(&path, new_mod("mod"), "1").await;
+        let mut step = 0;
+        let progress = move |_: Progress| {
+            step += 1;
+            if step > stop_at {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let done = import(ws, &env.db, request, Limits::default(), progress).await;
+        if done.is_ok() {
+            break;
+        }
+        cancelled += 1;
+        assert_eq!(
+            fs::read_to_string(root.join("package/parts/a")).unwrap(),
+            "правка"
+        );
+        assert_eq!(recover(ws, &env.db).await.unwrap(), 0);
+    }
+    assert!(cancelled > 0);
+    assert!(verify_version(ws, &env.db, v.id).await.unwrap().intact());
+}

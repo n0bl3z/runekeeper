@@ -1505,3 +1505,48 @@ async fn diagnostic_service_covers_section_10_checks_and_external_change() {
     assert_eq!(exported["schemaVersion"], 1);
     assert!(exported["checks"].as_array().unwrap().len() >= 4);
 }
+
+#[tokio::test]
+async fn full_rollback_keeps_the_current_name_even_if_the_old_one_is_taken() {
+    let env = Env::new().await;
+    let id = env.profile.id;
+    let snapshot = env.db.create_snapshot(id).await.unwrap();
+    env.db
+        .edit_profile(id, |p| {
+            p.name = "Новое имя".into();
+            p.settings = json!({"quality":2});
+            Ok(())
+        })
+        .await
+        .unwrap();
+    env.db.clone_profile(id, "Сборка").await.unwrap();
+    let change = er_launch::VersionChange::Rollback {
+        snapshot_id: snapshot.id,
+        mod_id: None,
+    };
+    let plan = env.launcher.plan_version_change(id, change).await.unwrap();
+    env.launcher.apply_version_change(&plan).await.unwrap();
+    let after = env.db.profile(id).await.unwrap();
+    assert_eq!(after.name, "Новое имя");
+    assert_eq!(after.settings, env.profile.settings);
+}
+
+#[tokio::test]
+async fn launch_after_a_game_update_records_the_new_game_revision() {
+    let env = Env::new().await;
+    let id = env.profile.id;
+    let old = env.db.create_snapshot(id).await.unwrap();
+    let mut game = env.game.clone();
+    game.version = Some("9.9.9".into());
+    env.db.save_installation(&game).await.unwrap();
+    let session = env.start(&env.profile).await.unwrap();
+    let (end, _) = env.play(session).await;
+    let used = end.snapshot_id.unwrap();
+    assert_ne!(used, old.id);
+    let revision = env.db.snapshot_game(used).await.unwrap();
+    assert_eq!(revision.version.as_deref(), Some("9.9.9"));
+    // Без нового изменения игры и профиля записи не копятся.
+    env.restart();
+    let session = env.start(&env.profile).await.unwrap();
+    assert_eq!(env.play(session).await.0.snapshot_id, Some(used));
+}

@@ -449,3 +449,92 @@ async fn upgrade_from_0005_preserves_data_and_pins_overhaul_base() {
     );
     assert!(versions(&path).await.contains(&6));
 }
+
+/// Данные записаны на каждой прежней схеме, а не только на последней перед 0006.
+#[tokio::test]
+async fn every_older_schema_upgrades_with_its_data() {
+    use er_core::Sha256;
+    for from in 1..=5 {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, id) = old_database(dir.path()).await;
+        let mut conn = raw(&path, false).await;
+        sqlx::migrate!().run_to(from, &mut conn).await.unwrap();
+        let old = serde_json::json!({"schema_version":1,"profile":{
+            "id":id,"name":"Старый","installation_id":id,"runtime_id":id,"engine_version_id":null,
+            "mode":"modded","save_policy":"isolated","settings":{},
+            "mods":[{"mod_id":id,"version_id":id,"enabled":true,"options":{"a":1}}]
+        }})
+        .to_string();
+        for sql in [
+            "INSERT INTO mods (id, name, provider, created_at) VALUES (?1, 'Мод', 'local', 1)",
+            "INSERT INTO mod_versions (id, mod_id, version_label, manifest, installed_at,
+                compatibility) VALUES (?1, ?1, '1', '{}', 1, 'unknown')",
+            "INSERT INTO mod_files VALUES (?1, 'a', 'package/a', 'package/a', zeroblob(32), 1,
+                'package')",
+            "INSERT INTO profile_mods VALUES (?1, ?1, ?1, 1, 0, '{\"a\":1}')",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut conn).await.unwrap();
+        }
+        sqlx::query("INSERT INTO profile_snapshots VALUES (?1, ?1, NULL, ?2, ?3, 50)")
+            .bind(id)
+            .bind(Sha256::of(old.as_bytes()).0.to_vec())
+            .bind(&old)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let mut rest = vec!["INSERT INTO snapshot_mods VALUES (?1, ?1, ?1)"];
+        if from >= 2 {
+            rest.push("INSERT INTO dependencies VALUES (?1, 'required', 'x', ?1, NULL, 'author')");
+        }
+        if from >= 3 {
+            rest.push(
+                "INSERT INTO save_backups VALUES (?1, ?1, 'Старый', ?1, 'ref', 's', 'own',
+                    zeroblob(32), NULL, x'2f61', 1, 1, 0, NULL)",
+            );
+        }
+        if from >= 4 {
+            rest.push(
+                "INSERT INTO launch_sessions (id, profile_id, installation_id, snapshot_id, status,
+                    started_at) VALUES (?1, ?1, ?1, ?1, 'completed', 60)",
+            );
+        }
+        for sql in rest {
+            sqlx::query(sql).bind(id).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+
+        let db = Storage::open(&path).await.unwrap();
+        let profile = db.profile(id).await.unwrap();
+        let snapshot = db.snapshots(id).await.unwrap().pop().unwrap();
+        assert_eq!(
+            snapshot.manifest().unwrap().profile,
+            profile,
+            "схема {from}"
+        );
+        assert!(db.snapshot_game(id).await.unwrap().version.is_none());
+        assert_eq!(db.mod_files(id).await.unwrap().len(), 1);
+        assert_eq!(
+            db.dependencies(id).await.unwrap().len(),
+            (from >= 2) as usize
+        );
+        assert_eq!(db.sessions(id).await.unwrap().len(), (from >= 4) as usize);
+        let plan = db.plan_removal(id).await.unwrap();
+        assert_eq!((plan.profiles, plan.snapshots), (vec![id], vec![id]));
+        db.create_snapshot(id).await.unwrap();
+        db.close().await;
+        let mut conn = raw(&path, false).await;
+        let broken = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert!(broken.is_empty(), "схема {from}");
+        if from >= 3 {
+            let copies: i64 = sqlx::query_scalar("SELECT count(*) FROM save_backups")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(copies, 1);
+        }
+        conn.close().await.unwrap();
+    }
+}

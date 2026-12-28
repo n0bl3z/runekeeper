@@ -410,12 +410,21 @@ impl Launcher {
         Ok(Recovered::Active(Box::new(session)))
     }
 
-    /// Снапшот точных версий. Неизменённый профиль использует прежний, чтобы не копить записи.
+    /// Снапшот точных версий. Неизменённый профиль на той же игре использует прежний,
+    /// чтобы не копить записи.
     async fn snapshot(&self, profile: &Profile) -> Result<Uuid> {
         let current = Snapshot::new(profile)?.manifest_hash;
         let last = self.db.snapshots(profile.id).await?.pop();
         if let Some(last) = last.filter(|s| s.manifest_hash == current) {
-            return Ok(last.id);
+            let old = self.db.snapshot_game(last.id).await?;
+            let games = self.db.installations().await?;
+            if games.iter().any(|g| {
+                g.id == profile.installation_id
+                    && g.version == old.version
+                    && g.regulation_hash == old.regulation_hash
+            }) {
+                return Ok(last.id);
+            }
         }
         let new = self.db.create_snapshot(profile.id).await?;
         if new.manifest_hash != current {

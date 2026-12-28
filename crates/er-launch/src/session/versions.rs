@@ -277,7 +277,11 @@ impl Launcher {
                         item.options = old.options;
                     }
                 } else {
-                    after = saved;
+                    // Имя не часть сборки: старое мог занять другой профиль, и откат стал бы невозможен.
+                    after = Profile {
+                        name: before.name.clone(),
+                        ..saved
+                    };
                 }
             }
         }
@@ -425,7 +429,9 @@ impl Launcher {
         }
         if let VersionChange::ManagedBase { source_profile } = plan.change {
             let donor = self.db.profile(source_profile).await?;
-            copy_configs(&self.workspace, &donor, &plan.after)?;
+            let in_use = config_dir(&self.workspace, &plan.before)?
+                == config_dir(&self.workspace, &plan.after)?;
+            copy_configs(&self.workspace, &donor, &plan.after, in_use)?;
         }
         self.db
             .commit_version_change(&plan.before, &plan.after, &plan.game)
@@ -589,7 +595,8 @@ fn config_hashes(p: &Profile) -> Result<BTreeMap<String, Sha256>> {
 
 /// Новый каталог публикуется до транзакции. После сбоя прежний профиль по-прежнему
 /// указывает на прежние файлы. Повторно используем только проверенную готовую копию.
-fn copy_configs(ws: &Workspace, donor: &Profile, target: &Profile) -> Result<()> {
+/// Изменённую копию, если она не `in_use`, сохраняем рядом: в ней могут быть правки пользователя.
+fn copy_configs(ws: &Workspace, donor: &Profile, target: &Profile, in_use: bool) -> Result<()> {
     let from = config_dir(ws, donor)?;
     let to = config_dir(ws, target)?;
     let hashes = config_hashes(target)?;
@@ -605,37 +612,53 @@ fn copy_configs(ws: &Workspace, donor: &Profile, target: &Profile) -> Result<()>
         }
         _ => return Err(unavailable(target.id)),
     }
-    match to.symlink_metadata() {
+    let drifted = match to.symlink_metadata() {
         Ok(m) if is_safe_dir(&m) => {
-            return if hashes
+            if hashes
                 .iter()
                 .all(|(name, hash)| private_matches(&to, name, *hash))
             {
-                Ok(())
-            } else {
-                Err(unavailable(target.id))
-            };
+                return Ok(());
+            }
+            if in_use {
+                return Err(unavailable(target.id));
+            }
+            true
         }
         Ok(_) => return Err(unavailable(target.id)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(invalid(e)),
-    }
+    };
     let stage = parent.join(format!(".config-{}", Uuid::new_v4()));
     fs::create_dir(&stage).map_err(invalid)?;
     let result = (|| {
-        for (name, hash) in hashes {
-            if !private_matches(&from, &name, hash) {
-                return Err(unavailable(&name));
+        for (name, &hash) in &hashes {
+            if !private_matches(&from, name, hash) {
+                return Err(unavailable(name));
             }
-            let path = stage.join(&name);
+            let path = stage.join(name);
             fs::create_dir_all(path.parent().unwrap()).map_err(invalid)?;
-            fs::copy(from.join(&name), &path).map_err(invalid)?;
+            fs::copy(from.join(name), &path).map_err(invalid)?;
             fs::File::open(&path)
                 .and_then(|f| f.sync_all())
                 .map_err(invalid)?;
-            if !private_matches(&stage, &name, hash) {
-                return Err(unavailable(&name));
+            if !private_matches(&stage, name, hash) {
+                return Err(unavailable(name));
             }
+        }
+        // Имена файлов сохраняем до публикации: иначе обрыв питания оставит неполную копию.
+        #[cfg(unix)]
+        for name in hashes.keys() {
+            let file = stage.join(name);
+            for dir in file.ancestors().skip(1).take_while(|d| *d != parent) {
+                fs::File::open(dir)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(invalid)?;
+            }
+        }
+        if drifted {
+            let kept = parent.join(format!("changed-config-{}", Uuid::new_v4()));
+            fs::rename(&to, kept).map_err(invalid)?;
         }
         fs::rename(&stage, to).map_err(invalid)?;
         #[cfg(unix)]

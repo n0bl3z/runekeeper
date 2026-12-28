@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs, io,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
 };
 use uuid::Uuid;
 
@@ -143,55 +143,14 @@ pub fn remove_dir_bounded(path: &Path, allowed_parent: &Path) -> Result<()> {
         }
     }
 
-    // Итеративный обход в обратном порядке без рекурсии и без перехода по симлинкам.
-    let mut stack: Vec<(PathBuf, bool)> = vec![(path.to_path_buf(), false)];
-    while let Some((dir, visited)) = stack.pop() {
-        if visited {
-            match fs::remove_dir(&dir) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(invalid(format!("{}: {e}", dir.display()))),
-            }
-            continue;
+    // std держит открытые папки и не идёт по ссылке, даже если папку подменили во время обхода.
+    // Обход по путям такой гонки не выдерживает.
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(invalid(format!("{}: {e}", path.display())))
         }
-        stack.push((dir.clone(), true));
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(invalid(format!("{}: {e}", dir.display()))),
-        };
-        for item in entries {
-            let item = item.map_err(|e| invalid(format!("{}: {e}", dir.display())))?;
-            let entry_path = item.path();
-            let meta = item
-                .metadata()
-                .map_err(|e| invalid(format!("{}: {e}", entry_path.display())))?;
-            if is_link_or_reparse(&meta) {
-                #[cfg(windows)]
-                let removed = if meta.is_dir() {
-                    fs::remove_dir(&entry_path)
-                } else {
-                    fs::remove_file(&entry_path)
-                };
-                #[cfg(not(windows))]
-                let removed = fs::remove_file(&entry_path);
-                match removed {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(invalid(format!("{}: {e}", entry_path.display()))),
-                }
-            } else if meta.is_dir() {
-                stack.push((entry_path, false));
-            } else {
-                match fs::remove_file(&entry_path) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(invalid(format!("{}: {e}", entry_path.display()))),
-                }
-            }
-        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Блокирующая операция. Путь строится Rust через Workspace::mod_version_dir.
