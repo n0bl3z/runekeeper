@@ -13,6 +13,7 @@ export type Feature =
   | 'engine'
   | 'logs'
   | 'rollback'
+  | 'snapshotRemoval'
   | 'safeMode'
   | 'report'
   | 'nexus'
@@ -172,6 +173,8 @@ export interface Snapshot {
   /** Ядро причину пока не хранит. */
   reason: null | 'created' | 'mods-changed' | 'order-changed' | 'settings-changed';
   modCount: number;
+  /** Совпадает с нынешней сборкой профиля: такой снимок удалить нельзя. */
+  current: boolean;
 }
 
 export type Template = 'empty' | 'vanilla' | 'performance' | 'coop' | 'overhaul';
@@ -376,6 +379,29 @@ export interface RemovalPlan {
   files: Integrity | null;
   /** Кто в библиотеке останется без подходящей версии. */
   impact: Issue[];
+}
+
+export interface FreedVersion {
+  modId: Id;
+  versionId: Id;
+  name: string;
+  label: string;
+  sizeBytes: number;
+}
+
+export interface SnapshotRemovalPlan {
+  id: Id;
+  removable: boolean;
+  blocker: Issue | null;
+  freedVersions: FreedVersion[];
+  freedBytes: number;
+}
+
+export interface SnapshotRemoved {
+  freedVersions: FreedVersion[];
+  freedBytes: number;
+  /** Замечание — снимок уже удалён, но старый слот настроек стереть не удалось. */
+  stuck: Issue | null;
 }
 
 /** Папка, которую не удалось стереть, или отложенная копия. */
@@ -790,6 +816,8 @@ export interface Backend {
   planVersionRemoval(versionId: Id, onprogress?: OnProgress): Promise<RemovalPlan>;
   /** Замечание — версии уже нет, но её папку стереть не удалось. */
   removeModVersion(planId: Id, onprogress?: OnProgress): Promise<Issue | null>;
+  planSnapshotRemoval(profileId: Id, snapshotId: Id): Promise<SnapshotRemovalPlan>;
+  removeSnapshot(planId: Id): Promise<SnapshotRemoved>;
   listLeftovers(): Promise<Leftover[]>;
   removeLeftover(id: Id): Promise<void>;
   /** text — ровно то, что попадёт в файл. */

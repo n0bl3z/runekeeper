@@ -41,7 +41,7 @@ type RawInstallation = Omit<Installation, 'gameVersion'> & { exeVersion: string 
 type RawRuntime = Omit<Runtime, 'version'> & { version: string | null };
 type RawProfile = Omit<Profile, 'template' | 'cover' | 'history'> & {
   template: Template | null;
-  history: Omit<Snapshot, 'reason'>[];
+  history: (Omit<Snapshot, 'reason' | 'current'> & { current?: boolean })[];
 };
 interface RawDependency extends Pick<Dependency, 'name' | 'relation' | 'evidence'> {
   mod_id: Id | null;
@@ -110,7 +110,7 @@ const toProfile = (raw: RawProfile): Profile => {
     ...raw,
     template,
     cover: templateCover[template],
-    history: raw.history.map((s) => ({ ...s, reason: null })),
+    history: raw.history.map((s) => ({ ...s, reason: null, current: s.current ?? false })),
   };
 };
 
@@ -232,6 +232,9 @@ export const createTauriBackend = (): Backend => ({
     withProgress(versionId, onprogress, () => call('plan_version_removal', { versionId })),
   removeModVersion: (planId, onprogress) =>
     withProgress(planId, onprogress, () => call('remove_mod_version', { planId })),
+  planSnapshotRemoval: (profileId, snapshotId) =>
+    call('plan_snapshot_removal', { profileId, snapshotId }),
+  removeSnapshot: (planId) => call('remove_snapshot', { planId }),
   async listLeftovers() {
     type Raw = Omit<Leftover, 'modified'> & { modified: number | null };
     const list = await call<Raw[]>('list_leftovers');

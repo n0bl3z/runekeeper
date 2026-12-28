@@ -61,6 +61,13 @@ pub struct SnapshotView {
     pub id: Uuid,
     pub created_at: String,
     pub mod_count: i64,
+    pub current: bool,
+}
+
+/// Совпадает ли снимок с нынешней сборкой профиля (переименование профиля сборку не меняет).
+pub(crate) fn is_current_snapshot(profile: &Profile, mut saved: Profile) -> bool {
+    saved.name.clone_from(&profile.name);
+    saved == *profile
 }
 
 impl Storage {
@@ -206,7 +213,8 @@ impl Storage {
         for row in &rows {
             let profile = load_profile(&mut tx, row).await?;
             let history = sqlx::query(
-                "SELECT s.id, strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at, 'unixepoch') AS created,
+                "SELECT s.id, s.profile_id, s.created_at, s.manifest_hash, s.manifest_json,
+                    strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at, 'unixepoch') AS created,
                     (SELECT count(*) FROM snapshot_mods m WHERE m.snapshot_id = s.id) AS mods
                  FROM profile_snapshots s WHERE s.profile_id = ?
                  ORDER BY s.created_at DESC, s.rowid DESC",
@@ -217,10 +225,14 @@ impl Storage {
             .map_err(db_error)?
             .iter()
             .map(|row| {
+                let snapshot = crate::db::load_snapshot(row)?;
                 Ok(SnapshotView {
-                    id: get(row, "id")?,
+                    id: snapshot.id,
                     created_at: get(row, "created")?,
                     mod_count: get(row, "mods")?,
+                    current: snapshot
+                        .manifest()
+                        .is_ok_and(|m| is_current_snapshot(&profile, m.profile)),
                 })
             })
             .collect::<Result<_>>()?;

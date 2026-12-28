@@ -96,6 +96,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         repair_mod_version,
         plan_version_removal,
         remove_mod_version,
+        plan_snapshot_removal,
+        remove_snapshot,
         list_leftovers,
         remove_leftover,
         preview_report,
@@ -182,6 +184,7 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
             "engine",
             "logs",
             "rollback",
+            "snapshotRemoval",
             "report",
             "folderImport",
             "safeMode",
@@ -403,6 +406,23 @@ async fn remove_mod_version<R: Runtime>(
     let core = app.core().await?;
     core.remove_version(plan_id, reporter(handle, plan_id))
         .await
+}
+
+#[tauri::command]
+async fn plan_snapshot_removal(
+    app: State<'_, App>,
+    profile_id: Uuid,
+    snapshot_id: Uuid,
+) -> Result<SnapshotRemovalView> {
+    app.core()
+        .await?
+        .plan_snapshot_removal(profile_id, snapshot_id)
+        .await
+}
+
+#[tauri::command]
+async fn remove_snapshot(app: State<'_, App>, plan_id: Uuid) -> Result<SnapshotRemovedView> {
+    app.core().await?.remove_snapshot(plan_id).await
 }
 
 #[tauri::command]

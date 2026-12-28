@@ -419,7 +419,7 @@ async fn profile_view_matches_ui_contract() {
             "overhaul": null,
             "mods": [{"modId": a.mod_id, "versionId": a.id, "enabled": true}],
             "updatedAt": updated,
-            "history": [{"id": snapshot.id, "createdAt": created, "modCount": 1}],
+            "history": [{"id": snapshot.id, "createdAt": created, "modCount": 1, "current": true}],
         })
     );
 }

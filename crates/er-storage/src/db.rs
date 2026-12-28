@@ -483,17 +483,19 @@ impl Storage {
         .await
         .map_err(db_error)?
         .iter()
-        .map(|row| {
-            Ok(Snapshot {
-                id: get(row, "id")?,
-                profile_id: get(row, "profile_id")?,
-                manifest_hash: hash(row, "manifest_hash")?,
-                manifest_json: get(row, "manifest_json")?,
-                created_at: get(row, "created_at")?,
-            })
-        })
+        .map(load_snapshot)
         .collect()
     }
+}
+
+pub(crate) fn load_snapshot(row: &SqliteRow) -> Result<Snapshot> {
+    Ok(Snapshot {
+        id: get(row, "id")?,
+        profile_id: get(row, "profile_id")?,
+        manifest_hash: hash(row, "manifest_hash")?,
+        manifest_json: get(row, "manifest_json")?,
+        created_at: get(row, "created_at")?,
+    })
 }
 
 async fn prepare(pool: &SqlitePool, path: &Path) -> Result<()> {
@@ -754,13 +756,21 @@ pub(crate) fn db_error(error: sqlx::Error) -> Error {
     if db.message().contains("OVERHAUL_BASE_CONFLICT") {
         return er_core::base_conflict(db);
     }
-    // Текст триггеров миграций 0004 и 0005.
+    // Текст триггеров миграций 0004, 0005 и 0008.
     if db.message().contains("PROFILE_IN_SESSION") {
         return Error::new(
             "PROFILE_IN_SESSION",
             "Профиль занят незавершённой сессией игры",
             db,
             "Закройте игру и дождитесь завершения сессии, затем повторите",
+        );
+    }
+    if db.message().contains("SAFE_MODE_ACTIVE") {
+        return Error::new(
+            "SAFE_MODE_ACTIVE",
+            "Снимок принадлежит открытой проверке безопасного режима",
+            db,
+            "Завершите проверку безопасного режима, затем повторите",
         );
     }
     match db.kind() {

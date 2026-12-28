@@ -8,7 +8,10 @@ use er_providers::{
     ImportRequest, LayoutChoice, Limits, Outcome, Progress, Target, clean_staging, import,
     managed::{Environment, Lookup},
 };
-use er_storage::{Integrity, KeptOwner, RemovalPlan, kept_copies, remove_kept, verified_bytes};
+use er_storage::{
+    FreedVersion, Integrity, KeptOwner, RemovalPlan, SnapshotRemovalPlan, kept_copies, remove_kept,
+    verified_bytes,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -170,6 +173,24 @@ pub struct RemovalView {
     pub impact: Vec<IssueView>,
     /// Что лежит в папке сверх индекса. `None` — версию держат ссылки, папку не проверяли.
     pub files: Option<IntegrityView>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotRemovalView {
+    pub id: Uuid,
+    pub removable: bool,
+    pub blocker: Option<IssueView>,
+    pub freed_versions: Vec<FreedVersion>,
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotRemovedView {
+    pub freed_versions: Vec<FreedVersion>,
+    pub freed_bytes: u64,
+    pub stuck: Option<IssueView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -626,6 +647,50 @@ impl Core {
             let _ = self.db.delete_mod(plan.mod_id).await;
         }
         Ok(removed.and_then(|e| errors(&[stuck(e)]).pop()))
+    }
+
+    // Удаление снимка истории
+
+    pub async fn plan_snapshot_removal(
+        &self,
+        profile_id: Uuid,
+        snapshot_id: Uuid,
+    ) -> Result<SnapshotRemovalView> {
+        let plan: SnapshotRemovalPlan =
+            er_providers::plan_snapshot_removal(&self.workspace, &self.db, profile_id, snapshot_id)
+                .await?;
+        let removable = plan.removable();
+        let blocker = plan
+            .blocker
+            .as_ref()
+            .and_then(|e| errors(std::slice::from_ref(e)).pop());
+        let freed_versions = plan.freed_versions.clone();
+        let freed_bytes = freed_versions.iter().map(|v| v.size_bytes).sum();
+        let id = self.snapshot_removal_plan.put(plan);
+        Ok(SnapshotRemovalView {
+            id,
+            removable,
+            blocker,
+            freed_versions,
+            freed_bytes,
+        })
+    }
+
+    /// Удаляет показанный снимок истории. Файлы освободившихся версий модов остаются на диске.
+    pub async fn remove_snapshot(&self, plan_id: Uuid) -> Result<SnapshotRemovedView> {
+        let plan = self.snapshot_removal_plan.take(plan_id)?;
+        if let Some(blocker) = plan.blocker {
+            return Err(blocker);
+        }
+        let (freed_versions, cleanup_error) =
+            er_providers::remove_snapshot(&self.workspace, &self.db, &plan).await?;
+        let stuck_err = cleanup_error.and_then(|e| errors(&[stuck(e)]).pop());
+        let freed_bytes = freed_versions.iter().map(|v| v.size_bytes).sum();
+        Ok(SnapshotRemovedView {
+            freed_versions,
+            freed_bytes,
+            stuck: stuck_err,
+        })
     }
 
     /// На основу ссылаются дополнения: без записи они потеряли бы свою цель.

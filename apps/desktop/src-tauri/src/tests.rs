@@ -437,6 +437,7 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
         "engine",
         "logs",
         "rollback",
+        "snapshotRemoval",
         "report",
         "folderImport",
         "safeMode",
