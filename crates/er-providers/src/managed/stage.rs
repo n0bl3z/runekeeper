@@ -269,7 +269,7 @@ impl Staged {
     ) -> Result<Self> {
         let meta = source.symlink_metadata().map_err(io_error)?;
         if !regular(&meta) {
-            return Err(invalid("Ожидался ZIP или каталог без ссылок"));
+            return Err(invalid("Ожидался архив (ZIP/7z) или каталог без ссылок"));
         }
         let root = source.canonicalize().map_err(io_error)?;
         let staging = ws.staging_dir();

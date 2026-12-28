@@ -21,7 +21,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    archive::{Archive, ArchiveEntry, Limits, Progress, changed, write_error},
+    archive::{Archive, ArchiveEntry, ArchiveFormat, Limits, Progress, changed, write_error},
     layout::{Layout, LayoutChoice, Roots},
 };
 
@@ -31,6 +31,7 @@ const CONTENT: &str = "content";
 /// Данные для окна установки. На диск ничего не записано.
 #[derive(Debug, Serialize)]
 pub struct ImportPreview {
+    pub format: ArchiveFormat,
     pub archive_hash: Sha256,
     pub archive_size: u64,
     /// Имя файла без расширения.
@@ -92,6 +93,7 @@ pub async fn preview(
     let roots = Roots::find(&archive.files);
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     Ok(ImportPreview {
+        format: archive.format,
         archive_hash: archive.hash,
         archive_size: archive.size,
         suggested_name: name.into_owned(),
