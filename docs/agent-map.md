@@ -31,6 +31,10 @@
 | `apps/desktop/src-tauri/src/safe_mode.rs` | связи модов, план зависимостей и безопасный режим для окна |
 | `apps/desktop/src-tauri/src/recipes.rs` | предпросмотр и сохранение чужого рецепта |
 | `apps/desktop/src-tauri/src/tests/overhaul.rs` | то же на вымышленных релизах; их же берёт gate |
+| `apps/desktop/src-tauri/src/mcp.rs`, `mcp/plan.rs` | сервер `runekeeper mcp`: доступ, инструменты поверх `Core`; планы в два шага и согласие ([MCP.md](MCP.md)) |
+| `apps/desktop/src-tauri/src/agent.rs` | то же со стороны окна: доступ, строки подключения, журнал, `agent_state` |
+| `crates/er-storage/src/agent.rs`, `migrations/0013_agent.sql` | журнал агента и запросы согласия, общие для процессов |
+| `apps/desktop/src-tauri/src/tests/play/mcp.rs`, `tests/mcp.rs` | протокол на поддельной игре рядом со вторым ядром; сам бинарник без дисплея |
 | `apps/desktop/src-tauri/src/engine.rs` | адрес, хеш, загрузка и распаковка закреплённой ME3 |
 | `apps/desktop/src-tauri/src/commands.rs` | команды, события, системный диалог, открытие ядра |
 | `apps/desktop/src-tauri/src/views.rs`, `settings.rs` | ответы команд; `config/settings.json` |

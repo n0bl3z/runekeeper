@@ -298,12 +298,23 @@ impl Core {
         view
     }
 
+    pub(crate) fn is_watching(&self) -> bool {
+        !lock(&self.watched).is_empty()
+    }
+
+    pub(crate) fn is_watched(&self, id: Uuid) -> bool {
+        lock(&self.watched).contains(&id)
+    }
+
     /// Незавершённые сессии.
     pub async fn sessions(&self) -> Result<Vec<SessionView>> {
         let found = self.db.unfinished_sessions().await?;
         let mut views = Vec::new();
         for record in found {
-            let mut view = session(&record, lock(&self.watched).contains(&record.id));
+            // Сессию может вести и другой процесс: окно или сервер для ИИ. Восстанавливать её рано.
+            let live = lock(&self.watched).contains(&record.id)
+                || self.launcher.is_busy(record.installation_id)?;
+            let mut view = session(&record, live);
             // Нечитаемая запись одной сессии не прячет остальные: о ней скажет отчёт.
             view.proxy_files = (self.launcher.pending_proxy(record.id).await).unwrap_or_default();
             if view.needs_recovery {
@@ -510,7 +521,7 @@ impl Core {
 
     /// Копии сверх предела. Ничего не удаляет.
     pub async fn retention(&self) -> Result<RetentionView> {
-        let limit = lock(&self.settings).backup_limit;
+        let limit = self.settings_now().backup_limit;
         let all = self.all_backups().await?;
         let owners: BTreeSet<Uuid> = all.iter().map(|(b, _)| b.profile_id).collect();
         let mut view = RetentionView::default();

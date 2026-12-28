@@ -1,6 +1,7 @@
 <script lang="ts">
   import WineSetup from '../components/WineSetup.svelte';
   import type { Component, Snippet } from 'svelte';
+  import AgentAccess from '../components/AgentAccess.svelte';
   import { untrack } from 'svelte';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
@@ -23,6 +24,7 @@
     HardDrive,
     Layers,
     Monitor,
+    Power,
     Puzzle,
     Save,
     Search,
@@ -187,6 +189,9 @@
         </div>
       {/snippet}
       {@render section(t.settings.interface, Monitor, ui)}
+
+      {#snippet agent()}<AgentAccess />{/snippet}
+      {@render section(t.agent.title, Power, agent)}
 
       {#if app.info?.demo}
         {#snippet demo()}

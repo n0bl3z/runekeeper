@@ -25,6 +25,8 @@ use crate::{
     views::SessionView,
 };
 
+mod mcp;
+
 const STEAM_ID: &str = "76561198000012345";
 const TIMING: Timing = Timing {
     poll: Duration::from_millis(20),
@@ -279,7 +281,7 @@ async fn launcher_failure_and_restart_are_visible() {
     let next = quick(&env.fx).await;
     let busy = next.recover_sessions(env.emit()).await.unwrap();
     assert_eq!(busy.issues[0].code, "SESSION_BUSY");
-    assert!(next.sessions().await.unwrap()[0].needs_recovery);
+    assert!(!next.sessions().await.unwrap()[0].needs_recovery);
     assert_eq!(
         next.start_session(&request, env.emit())
             .await

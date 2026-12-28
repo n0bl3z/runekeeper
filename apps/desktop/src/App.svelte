@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack, type Component } from 'svelte';
+  import AgentRequestDialog from './components/AgentRequestDialog.svelte';
   import BaseConflictDialog from './components/BaseConflictDialog.svelte';
   import BuildDialog from './components/BuildDialog.svelte';
   import Dialog from './components/Dialog.svelte';
@@ -62,6 +63,11 @@
     shown = route;
     main.scrollTop = 0;
     main.focus({ preventScroll: true });
+  });
+
+  $effect(() => {
+    const timer = setInterval(() => void app.watchAgent(), 1000);
+    return () => clearInterval(timer);
   });
 
   function onkeydown(e: KeyboardEvent) {
@@ -137,6 +143,10 @@
   {#if profile && mod}
     <BaseConflictDialog {profile} {mod} onclose={() => (app.baseConflict = null)} />
   {/if}
+{/if}
+{#if app.agentRequests.length}
+  {const request = $derived(app.agentRequests[0])}
+  {#key request.id}<AgentRequestDialog {request} />{/key}
 {/if}
 <Toasts />
 

@@ -17,12 +17,14 @@ use tokio::sync::{OnceCell, oneshot};
 use uuid::Uuid;
 
 use crate::{
+    agent::{AgentState, AgentView},
     core::{Core, InstallModsRequest, InstallRequest, NewProfile, ProfilePatch, SplitMod},
     overhaul::*,
     own_proxy::*,
     play::Emit,
     recipes::RecipePreview,
     safe_mode::*,
+    settings::AgentAccess,
     versions::*,
     views::*,
 };
@@ -48,12 +50,29 @@ impl App {
         }
     }
 
-    async fn core(&self) -> Result<&Core> {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_core(self, core: Arc<Core>) -> Self {
+        Self {
+            core: OnceCell::from(core),
+            ..self
+        }
+    }
+
+    /// Папки приложения. Ничего не создаёт и не открывает.
+    pub(crate) fn locations(&self) -> Result<Locations> {
+        (self.places)().map(|(locations, _)| locations)
+    }
+
+    pub(crate) fn opened(&self) -> Option<&Arc<Core>> {
+        self.core.get()
+    }
+
+    pub(crate) async fn core(&self) -> Result<&Arc<Core>> {
         let open = async || {
             let (locations, sources) = (self.places)()?;
             Core::open(locations, sources).await.map(Arc::new)
         };
-        self.core.get_or_try_init(open).await.map(|core| &**core)
+        self.core.get_or_try_init(open).await
     }
 
     pub async fn close(&self) {
@@ -163,6 +182,10 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         resolve_own_proxy,
         remove_own_proxy,
         set_own_proxy,
+        get_agent_access,
+        set_agent_access,
+        agent_state,
+        answer_agent,
     ]
 }
 
@@ -987,6 +1010,27 @@ async fn remove_own_proxy(app: State<'_, App>, id: Uuid) -> Result<()> {
 #[tauri::command]
 async fn set_own_proxy(app: State<'_, App>, input: OwnProxySwitch) -> Result<()> {
     app.core().await?.set_own_proxy(input).await
+}
+
+#[tauri::command]
+async fn get_agent_access(app: State<'_, App>) -> Result<AgentView> {
+    app.core().await?.agent_access().await
+}
+
+#[tauri::command]
+async fn set_agent_access(app: State<'_, App>, access: AgentAccess) -> Result<()> {
+    app.core().await?.set_agent_access(access)
+}
+
+/// Окно спрашивает раз в секунду: сервер для ИИ работает в другом процессе.
+#[tauri::command]
+async fn agent_state(app: State<'_, App>) -> Result<AgentState> {
+    app.core().await?.agent_state().await
+}
+
+#[tauri::command]
+async fn answer_agent(app: State<'_, App>, id: Uuid, approved: bool) -> Result<()> {
+    app.core().await?.db.answer_agent(id, approved).await
 }
 
 /// Состояния сессии для окна. О необходимости восстановления сообщает отдельное событие.

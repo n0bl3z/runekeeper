@@ -825,6 +825,29 @@ export interface Settings {
   backupLimit: number;
 }
 
+/** Уровни доступа ИИ-агента: каждый включает предыдущие. */
+export type AgentLevel = 'read' | 'change' | 'launch';
+export interface AgentAccess {
+  enabled: boolean;
+  level: AgentLevel;
+  /** Агент сам даёт согласие, которое обычно даёт человек. */
+  consent: boolean;
+}
+export interface AgentSettings {
+  access: AgentAccess;
+  /** Готовые команды для терминала. */
+  claude: string;
+  codex: string;
+  /** Последние действия, от новых к старым. at — секунды Unix. */
+  log: { id: number; at: number; tool: string; subject: string; code: string | null }[];
+}
+/** Агент ждёт согласия человека. */
+export interface AgentRequest {
+  id: Id;
+  title: string;
+  details: string[];
+}
+
 /** Структурированная ошибка: текст для человека подбирает errorText() по коду. */
 export class BackendError extends Error {
   constructor(
@@ -1052,6 +1075,11 @@ export interface Backend {
   /** replace — выключить в профиле другую DLL с тем же именем. */
   setOwnProxy(input: { id: Id; profileId: Id; enabled: boolean; replace?: boolean }): Promise<void>;
   listDownloads(): Promise<Download[]>;
+  getAgentAccess(): Promise<AgentSettings>;
+  setAgentAccess(access: AgentAccess): Promise<void>;
+  /** token меняется, когда агент в другом процессе изменил данные. */
+  agentState(): Promise<{ token: string; requests: AgentRequest[] }>;
+  answerAgent(id: Id, approved: boolean): Promise<void>;
   /** Данные изменились не по команде окна, например закончился поиск игры. */
   onChanged(listener: () => void): void;
   onSession(listener: (session: Session) => void): void;

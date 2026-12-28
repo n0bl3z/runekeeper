@@ -109,6 +109,21 @@ const screens = [
         .first()
         .click(),
   ],
+  [
+    'settings-agent',
+    '#/settings',
+    async (page) => {
+      await page.getByRole('switch', { name: 'Разрешить доступ' }).click();
+      await page.getByRole('switch', { name: 'Агент сам даёт согласие' }).click();
+      await page.getByText('Последние действия агента').click();
+      await page.getByRole('heading', { name: 'Управление через ИИ' }).scrollIntoViewIfNeeded();
+    },
+  ],
+  [
+    'dialog-agent-request',
+    '?demo=agent#/home',
+    (page) => page.getByRole('heading', { name: 'ИИ-агент просит согласия' }).waitFor(),
+  ],
   ['mod-details', '#/mods/balance'],
   [
     'mod-damaged',

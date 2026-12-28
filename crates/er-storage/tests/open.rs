@@ -59,6 +59,8 @@ async fn migrates_from_scratch_and_reopens_with_data() {
         tables,
         [
             "accepted_dlls",
+            "agent_log",
+            "agent_requests",
             "base_transition",
             "dependencies",
             "engine_versions",
@@ -79,6 +81,7 @@ async fn migrates_from_scratch_and_reopens_with_data() {
             "safe_mode_runs",
             "save_backups",
             "snapshot_mods",
+            "sqlite_sequence",
         ]
     );
     let mode: String = sqlx::query_scalar("PRAGMA journal_mode")

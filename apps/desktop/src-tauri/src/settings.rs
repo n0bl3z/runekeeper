@@ -9,6 +9,25 @@ use er_core::{Error, Result, Severity};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Что разрешено ИИ-агенту. Каждый уровень включает предыдущие.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLevel {
+    #[default]
+    Read,
+    Change,
+    Launch,
+}
+
+/// Управление через ИИ (docs/MCP.md). По умолчанию выключено.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAccess {
+    pub enabled: bool,
+    pub level: AgentLevel,
+    /// Агент сам подтверждает то, на что обычно соглашается человек в окне.
+    pub consent: bool,
+}
+
 const SCHEMA_VERSION: u32 = 1;
 /// Сколько незакреплённых копий сохранений можно хранить на профиль.
 pub const BACKUP_LIMITS: RangeInclusive<usize> = 1..=50;
@@ -20,6 +39,8 @@ pub struct Settings {
     /// Поля не было в первых файлах настроек.
     #[serde(default = "default_limit")]
     pub backup_limit: usize,
+    #[serde(default)]
+    pub agent: AgentAccess,
 }
 
 fn default_limit() -> usize {
@@ -32,6 +53,7 @@ impl Default for Settings {
             schema_version: SCHEMA_VERSION,
             active_profile: None,
             backup_limit: default_limit(),
+            agent: AgentAccess::default(),
         }
     }
 }
@@ -78,6 +100,13 @@ impl Settings {
             )
         };
         Ok((Self::default(), Some(notice)))
+    }
+
+    /// Очередь на изменение настроек между окном и сервером для ИИ. Снимается вместе с файлом.
+    pub fn lock(config: &Path) -> Result<fs::File> {
+        let path = config.join("settings.lock");
+        let file = fs::File::create(&path).and_then(|file| file.lock().map(|()| file));
+        file.map_err(|e| failed(&path, &e))
     }
 
     pub fn save(&self, config: &Path) -> Result<()> {

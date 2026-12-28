@@ -336,7 +336,7 @@ impl Core {
         Ok(SettingsView {
             library_path: self.workspace.locations().library.display().to_string(),
             engine_version: self.installed_engine().await?.map(|e| e.version),
-            backup_limit: lock(&self.settings).backup_limit,
+            backup_limit: self.settings_now().backup_limit,
         })
     }
 
@@ -486,7 +486,7 @@ impl Core {
 
     pub async fn profiles(&self) -> Result<ProfilesView> {
         let profiles = self.db.profile_views().await?;
-        let chosen = lock(&self.settings).active_profile;
+        let chosen = self.settings_now().active_profile;
         let active = profiles.iter().find(|p| Some(p.id) == chosen);
         Ok(ProfilesView {
             active_id: active.or(profiles.first()).map(|p| p.id),
@@ -560,7 +560,7 @@ impl Core {
 
     pub async fn remove_profile(&self, id: Uuid) -> Result<()> {
         self.db.delete_profile(id).await?;
-        if lock(&self.settings).active_profile == Some(id)
+        if self.settings_now().active_profile == Some(id)
             && let Some(next) = self.profiles().await?.active_id
         {
             let _ = self.set_active_profile(next).await;
@@ -573,13 +573,23 @@ impl Core {
         self.change_settings(|s| s.active_profile = Some(id))
     }
 
+    /// Настройки из файла: их мог изменить другой процесс. Нечитаемый файл заменяют последние известные.
+    pub(crate) fn settings_now(&self) -> Settings {
+        let mut settings = lock(&self.settings);
+        if let Ok((found, None)) = Settings::load(&self.workspace.locations().config) {
+            *settings = found;
+        }
+        settings.clone()
+    }
+
     /// Настройки в памяти меняются только вместе с файлом.
     pub(crate) fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
-        let mut settings = lock(&self.settings);
-        let mut next = settings.clone();
+        let config = &self.workspace.locations().config;
+        let _other_process = Settings::lock(config)?;
+        let mut next = self.settings_now();
         change(&mut next);
-        next.save(&self.workspace.locations().config)?;
-        *settings = next;
+        next.save(config)?;
+        *lock(&self.settings) = next;
         Ok(())
     }
 

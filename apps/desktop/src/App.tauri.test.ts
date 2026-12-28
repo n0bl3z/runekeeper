@@ -1499,3 +1499,32 @@ test('история профиля: текущий снимок закрыт, �
   expect(calls).toContainEqual(['remove_snapshot', { planId: 'sp-old' }]);
   expect(document.querySelector('.freed a')?.getAttribute('href')).toBe('#/mods/m1');
 });
+
+test('агент меняет данные в другом процессе: окно перечитывает их и спрашивает согласие', async () => {
+  let token = '1';
+  let requests: unknown[] = [];
+  commands.agent_state = () => ({ token, requests });
+  commands.answer_agent = () => null;
+  open();
+  await see('Основной');
+  await vi.waitFor(() => expect(calls.some(([c]) => c === 'agent_state')).toBe(true), 3000);
+  const reads = () => calls.filter(([c]) => c === 'list_profiles').length;
+  const before = reads();
+  commands.list_profiles = () => ({
+    profiles: [{ ...profile, name: 'Имя от агента' }],
+    activeId: 'p1',
+  });
+  token = '2';
+  await vi.waitFor(() => expect(text()).toContain('Имя от агента'), 3000);
+  expect(reads()).toBe(before + 1);
+
+  requests = [{ id: 'plan-1', title: 'Запустить игру', details: ['dxgi.dll'] }];
+  await vi.waitFor(() => expect(text()).toContain(t.agent.requestTitle), 3000);
+  expect(text()).toContain('dxgi.dll');
+  requests = [];
+  button(t.agent.allow).click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual(['answer_agent', { id: 'plan-1', approved: true }]),
+  );
+  expect(text()).not.toContain(t.agent.requestTitle);
+});

@@ -1,4 +1,5 @@
 //! Локальное рабочее пространство и SQLite. Правила данных — в `er-core`.
+mod agent;
 mod backup;
 mod db;
 mod integrity;
@@ -12,6 +13,7 @@ mod save_backups;
 mod sessions;
 mod versions;
 mod workspace;
+pub use agent::{AGENT_PLAN_TTL, AgentEntry, AgentRequest};
 pub use db::Storage;
 pub use integrity::{
     Integrity, KeptCopy, KeptOwner, check_dir_chain, check_library_parent, is_link_or_reparse,

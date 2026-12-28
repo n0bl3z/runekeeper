@@ -139,6 +139,11 @@ impl Launcher {
         }
     }
 
+    /// Сессию этой установки сейчас ведёт этот или другой процесс.
+    pub fn is_busy(&self, installation_id: Uuid) -> Result<bool> {
+        session_is_locked(&self.workspace, installation_id)
+    }
+
     /// Проверяет, делает копию сейва и запускает. Возвращается сразу после старта процесса;
     /// дальше нужен `Session::wait`. При отказе возвращает первую блокирующую причину, полный
     /// список даёт `preflight`.

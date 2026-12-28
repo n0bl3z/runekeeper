@@ -1,6 +1,7 @@
 import { backend } from './api';
 import {
   BackendError,
+  type AgentRequest,
   type AppInfo,
   type Feature,
   type Id,
@@ -73,6 +74,8 @@ class AppState {
     done: string;
     issues: Issue[];
   } | null>(null);
+  /** ИИ-агент ждёт согласия на эти действия. */
+  agentRequests = $state.raw<AgentRequest[]>([]);
   /** Растёт после каждого изменения: по нему экраны перечитывают свои данные. */
   revision = $state(0);
   #toastId = 0;
@@ -80,6 +83,7 @@ class AppState {
   #listening = false;
   #stale = false;
   #sessionEvents = 0;
+  #agentToken: string | null = null;
 
   active = $derived(this.profiles.find((p) => p.id === this.activeId) ?? null);
 
@@ -250,6 +254,22 @@ class AppState {
     // Подсказка необязательна: лишние копии видны и в разделе «Сохранения».
     const extra = await backend.planRetention().catch(() => null);
     if (extra?.ids.length) this.notify(t.session.extra(extra.ids.length));
+  }
+
+  /** Агент работает в другом процессе, событий от него нет. Сбой опроса окну не мешает. */
+  async watchAgent() {
+    if (this.status !== 'ready') return;
+    const state = await backend.agentState().catch(() => null);
+    if (!state) return;
+    if (state.requests.map((r) => r.id).join() !== this.agentRequests.map((r) => r.id).join())
+      this.agentRequests = state.requests;
+    if (this.#agentToken !== null && this.#agentToken !== state.token) this.#reload();
+    this.#agentToken = state.token;
+  }
+
+  async answerAgent(id: Id, approved: boolean) {
+    this.agentRequests = this.agentRequests.filter((r) => r.id !== id);
+    await backend.answerAgent(id, approved).catch(this.fail);
   }
 
   reload() {

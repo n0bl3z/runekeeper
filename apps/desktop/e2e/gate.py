@@ -3,7 +3,7 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|proton|overhaul|versions|import|safemode|proxy|ownproxy] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|proton|overhaul|versions|import|safemode|proxy|ownproxy|mcp] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
@@ -1637,6 +1637,107 @@ def scenario_safemode(g):
     g.ok("завершение: копия и тестовый сейв убраны, основной профиль и сейв совпали по SHA-256")
 
 
+class Agent:
+    """Клиент MCP: тот же бинарник без дисплея, протокол построчно."""
+
+    def __init__(self):
+        env = {k: v for k, v in os.environ.items() if k != "DISPLAY"}
+        self.process = subprocess.Popen(["/app/runekeeper", "mcp"], env=env, text=True,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.number = 0
+        start = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "gate", "version": "1"}}
+        self.request("initialize", start)
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def send(self, message):
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+
+    def request(self, method, params):
+        self.number += 1
+        self.send({"jsonrpc": "2.0", "id": self.number, "method": method, "params": params})
+        answer = json.loads(self.process.stdout.readline())
+        assert answer["id"] == self.number, answer
+        return answer["result"]
+
+    def call(self, tool, /, code=None, **arguments):
+        result = self.request("tools/call", {"name": tool, "arguments": arguments})
+        value = result["structuredContent"]
+        assert value.get("code") == code and result["isError"] == bool(code), value
+        return value
+
+    def close(self):
+        self.process.stdin.close()
+        assert self.process.wait(20) == 0
+
+
+def scenario_mcp(g):
+    win = g.win
+    g.first_profile()
+    g.install_engine()
+    agent = Agent()
+    agent.call("overview", code="AGENT_ACCESS_OFF")
+    win.click("Настройки")
+    win.check("Разрешить доступ")
+    win.see("claude mcp add --scope user runekeeper -- '/app/runekeeper' mcp")
+    seen = agent.call("overview")
+    assert seen["access"] == {"level": "read", "agent_may_consent": False}, seen
+    new = {"name": "От агента", "installation_id": seen["installations"][0]["id"], "runtime_id": seen["runtimes"][0]["id"]}
+    agent.call("create_profile", code="AGENT_LEVEL_LOW", **new)
+    win.click("Что разрешено", ("combo box",))
+    win.keys("Down", "Down", "Return")
+    win.see("Агент может ещё и запускать игру")
+    win.shot("agent-settings")
+    g.ok("доступ закрыт по умолчанию, выключатель и уровень из окна действуют сразу")
+
+    win.click("Профили")
+    made = agent.call("create_profile", **new)["profile_id"]
+    win.see("Действия: От агента")
+    active = seen["active_profile_id"]
+    found = agent.call("preview_import", path=str(g.root / "first.zip"), profile_id=active)
+    agent.call("import_mod", import_id=found["import_id"], name="Мод агента", version="1.0", profile_id=active)
+    win.click("Мои моды")
+    win.see("Мод агента")
+    g.ok("открытое окно показало профиль и мод агента без перезапуска")
+
+    doomed = agent.call("plan_action", action={"kind": "delete_profile", "profile_id": made})
+    g.profile("Из окна")
+    agent.call("execute_plan", code="PLAN_EXPIRED", plan_id=doomed["plan_id"])
+    assert ("От агента",) in library_profiles(g)
+    g.ok("изменение в окне отменило план удаления")
+
+    account = agent.call("list_saves", profile_id=active)["accounts"]["accounts"][0]["id"]
+    launch = {"kind": "launch", "profile_id": active, "account_id": account}
+    plan = agent.call("plan_action", action=launch)
+    agent.call("execute_plan", code="CONSENT_REQUIRED", plan_id=plan["plan_id"])
+    win.see("ИИ-агент просит согласия")
+    win.see("Обычное сохранение будет скопировано")
+    win.shot("agent-request")
+    assert not list(g.saves.glob("rk-*.sl2"))
+    win.click("Разрешить", ("button", "push button"))
+    win.gone("ИИ-агент просит согласия")
+    agent.call("execute_plan", plan_id=plan["plan_id"])
+    win.click("Профили")
+    g.running()
+    # Клиент отключился, а сервер доводит сессию до конца.
+    agent.process.stdin.close()
+    time.sleep(2)
+    assert agent.process.poll() is None, "сервер бросил идущую игру"
+    g.stop()
+    g.finished()
+    assert agent.process.wait(20) == 0
+    assert g.own().read_text() == "PROGRESS"
+    g.ok("запуск после согласия в окне: окно видело сессию, сервер дождался выхода из игры")
+
+    win.click("Настройки")
+    # Роль заголовка <details> у WebKitGTK своя, поэтому она берётся из дерева.
+    roles = {win.describe(node)[0] for node in win.nodes() if "Последние действия агента" in win.describe(node)[1:]}
+    win.click("Последние действия агента", roles)
+    win.see("CONSENT_REQUIRED")
+    win.shot("agent-log")
+    g.ok("журнал действий агента показан")
+
+
 def library_profiles(g):
     with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
         return db.execute("SELECT name FROM profiles").fetchall()
@@ -1658,7 +1759,7 @@ def inside(root, scenario):
         {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside, "proton": scenario_proton,
          "overhaul": scenario_overhaul, "versions": scenario_versions,
          "import": scenario_import, "safemode": scenario_safemode, "proxy": scenario_proxy,
-         "ownproxy": scenario_ownproxy}[scenario](g)
+         "ownproxy": scenario_ownproxy, "mcp": scenario_mcp}[scenario](g)
         g.private()
         g.originals()
         print(f"{scenario}: пройдено", flush=True)
@@ -1679,7 +1780,7 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
         parser.add_argument("scenario", nargs="?", default="gate", 
-                            choices=["gate", "failures", "outside", "proton", "overhaul", "versions", "import", "safemode", "proxy", "ownproxy"])
+                            choices=["gate", "failures", "outside", "proton", "overhaul", "versions", "import", "safemode", "proxy", "ownproxy", "mcp"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
         sys.exit(host(parser.parse_args()))

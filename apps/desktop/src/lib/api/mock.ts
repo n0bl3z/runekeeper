@@ -3,6 +3,8 @@ import { t } from '../i18n';
 import { templateCover } from './covers';
 import {
   BackendError,
+  type AgentAccess,
+  type AgentRequest,
   type Archive,
   type FileKind,
   type PlanItem,
@@ -54,6 +56,7 @@ export const scenarios = [
   'session',
   'recovery',
   'safe-mode',
+  'agent',
 ] as const;
 export type Scenario = (typeof scenarios)[number];
 
@@ -1120,6 +1123,22 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
     backupLimit: 10,
   };
 
+  let agentAccess: AgentAccess = { enabled: scenario === 'agent', level: 'launch', consent: false };
+  let agentRequests: AgentRequest[] =
+    scenario === 'agent'
+      ? [
+          {
+            id: 'agent-launch',
+            title: 'Запустить игру с профилем «Поход с друзьями»',
+            details: [
+              'Обычное сохранение будет скопировано в отдельное сохранение профиля',
+              'На время игры в папку игры будет помещён файл dxgi.dll',
+              'Пока игра работает, менять профиль нельзя',
+            ],
+          },
+        ]
+      : [];
+
   async function reply<T>(make: () => T): Promise<T> {
     if (scenario === 'loading') return new Promise<T>(() => {});
     if (delayMs) await new Promise((done) => setTimeout(done, delayMs));
@@ -2130,6 +2149,28 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
     finishSafeMode: (id) =>
       reply(() => {
         runs = runs.filter((c) => c.id !== id);
+      }),
+    getAgentAccess: () =>
+      reply(() => ({
+        access: agentAccess,
+        claude: "claude mcp add --scope user runekeeper -- '/demo/Runekeeper.AppImage' mcp",
+        codex: "codex mcp add runekeeper -- '/demo/Runekeeper.AppImage' mcp",
+        log: agentAccess.enabled
+          ? [
+              { tool: 'execute_plan', subject: 'Запустить игру', code: 'CONSENT_REQUIRED' },
+              { tool: 'set_mod_enabled', subject: 'Большой ребаланс', code: null },
+              { tool: 'overview', subject: '', code: null },
+            ].map((entry, id) => ({ ...entry, id, at: Date.now() / 1000 - id * 60 }))
+          : [],
+      })),
+    setAgentAccess: (access) =>
+      reply(() => {
+        agentAccess = access;
+      }),
+    agentState: () => reply(() => ({ token: '', requests: agentRequests })),
+    answerAgent: (id) =>
+      reply(() => {
+        agentRequests = agentRequests.filter((r) => r.id !== id);
       }),
     listDownloads: () => reply(() => (blank ? [] : downloads)),
     onChanged: () => {},

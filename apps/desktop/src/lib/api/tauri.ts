@@ -322,6 +322,10 @@ export const createTauriBackend = (): Backend => ({
   resolveOwnProxy: (id, digest, accept) => call('resolve_own_proxy', { id, digest, accept }),
   removeOwnProxy: (id) => call('remove_own_proxy', { id }),
   setOwnProxy: (input) => call('set_own_proxy', { input }),
+  getAgentAccess: () => call('get_agent_access'),
+  setAgentAccess: (access) => call('set_agent_access', { access }),
+  agentState: () => call('agent_state'),
+  answerAgent: (id, approved) => call('answer_agent', { id, approved }),
   // Загрузок приложение ещё не ведёт: список честно пуст.
   listDownloads: async () => [],
   onChanged: (listener) => void listen('installation/changed', listener),
