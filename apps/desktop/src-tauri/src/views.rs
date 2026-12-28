@@ -83,6 +83,26 @@ pub struct VersionView {
     pub installed_at: i64,
     pub compatibility: &'static str,
     pub dependencies: Vec<Dependency>,
+    /// Установлена мастером большого мода: состав и настройки хранит профиль.
+    pub managed: bool,
+    pub addon_target: Option<TargetView>,
+}
+
+/// Для какой основы и каких её версий сделано дополнение.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetView {
+    pub mod_id: Uuid,
+    pub version_ids: Vec<Uuid>,
+}
+
+impl From<er_core::AddonTarget> for TargetView {
+    fn from(target: er_core::AddonTarget) -> Self {
+        Self {
+            mod_id: target.mod_id,
+            version_ids: target.version_ids,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -92,6 +112,8 @@ pub struct ModView {
     pub name: String,
     pub author: Option<String>,
     pub source: &'static str,
+    /// Назначение: `ContentKind`.
+    pub kind: &'static str,
     /// От новых к старым, хотя бы одна.
     pub versions: Vec<VersionView>,
 }
@@ -113,6 +135,8 @@ pub struct IssueView {
     pub mod_ids: Vec<Uuid>,
     pub subject: String,
     pub file_count: usize,
+    /// Первые файлы или подробности, всего их `file_count`.
+    pub files: Vec<String>,
     pub message: &'static str,
     pub fix: &'static str,
     /// Какие кнопки предложить.
@@ -136,6 +160,7 @@ pub fn issues(list: impl IntoIterator<Item = Issue>) -> Vec<IssueView> {
         mod_ids: issue.mod_ids,
         subject: issue.error.detail,
         file_count: issue.files.len(),
+        files: issue.files.into_iter().take(20).collect(),
         message: issue.error.message,
         fix: issue.error.fix,
     };

@@ -23,6 +23,7 @@
 
   const links: Partial<Record<Action, string>> = $derived({
     edit_profile: href('profiles', profileId),
+    create_separate_profile: href('mods'),
     refresh_installations: href('settings'),
     reinstall_mod: href('browse'),
     restore_backup: href('saves'),

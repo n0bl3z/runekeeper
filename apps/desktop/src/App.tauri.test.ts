@@ -27,6 +27,8 @@ let app: Record<string, unknown> | undefined;
 const version = {
   id: 'v1',
   label: '1.0',
+  managed: false,
+  addonTarget: null,
   sourceFile: 'mod.zip',
   installedAt: 1_766_880_000,
   compatibility: 'unknown',
@@ -41,6 +43,7 @@ const profile = {
   runtimeId: 'r1',
   engineVersion: null,
   separateSave: true,
+  overhaul: null,
   mods: [{ modId: 'm1', versionId: 'v1', enabled: true }],
   updatedAt: '2026-12-28T00:00:00Z',
   history: [],
@@ -99,7 +102,14 @@ beforeEach(async () => {
     ],
     list_profiles: () => ({ profiles: [profile], activeId: 'p1' }),
     list_mods: () => [
-      { id: 'm1', name: 'Первый мод', author: null, source: 'local', versions: [version] },
+      {
+        id: 'm1',
+        name: 'Первый мод',
+        author: null,
+        source: 'local',
+        kind: 'unknown',
+        versions: [version],
+      },
     ],
     analyze_profile: () => [
       { id: 'conflicts', severity: 'blocker', value: null, issues: [conflict] },
@@ -144,7 +154,7 @@ test('повреждённая база показывает объяснени�
   await see('База данных повреждена');
   expect(text()).toContain('Файл не изменён');
   expect(text()).toContain('DB_CORRUPT: подробность DB_CORRUPT');
-  expect(text()).not.toContain('Seamless Adventure');
+  expect(text()).not.toContain('Поход с друзьями');
   commands.get_app_info = works;
   button(t.common.retry).click();
   await see('Основной');
@@ -467,4 +477,185 @@ test('копии: сверка, закрепление, лишние удаля�
   button(t.saves.restoreAction).click();
   await see(t.saves.restored);
   expect(calls).toContainEqual(['restore_backup', { id: 'b1', profileId: 'p1' }]);
+});
+
+const big = {
+  id: 'm2',
+  name: 'Полая корона',
+  author: null,
+  source: 'local',
+  kind: 'overhaul',
+  versions: [{ ...version, id: 'v2', label: 'r7', managed: true }],
+};
+const type = (label: string, value: string) => {
+  const found = [...document.querySelectorAll('dialog label')].find((l) =>
+    l.textContent?.includes(label),
+  )!;
+  const input = found.querySelector<HTMLInputElement>('input')!;
+  input.value = value;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+};
+const check = (label: string) =>
+  document.querySelector<HTMLInputElement>(`dialog [aria-label="${label}"]`)!;
+
+test('вторая основа открывает окно с новым профилем, прежний профиль не меняется', async () => {
+  const list = commands.list_mods({}) as unknown[];
+  commands.list_mods = () => [...list, big];
+  commands.set_profile_mod = fail('OVERHAUL_BASE_CONFLICT');
+  commands.create_overhaul_profile = () => 'p1';
+  location.hash = '#/mods';
+  open();
+  await see('Полая корона');
+  button(t.mods.addToProfile).click();
+  await see(t.overhaul.conflictPlain('Основной', 'Полая корона'));
+  expect(calls.map(([cmd]) => cmd)).not.toContain('remove_profile_mod');
+  button(t.overhaul.conflictCreate).click();
+  await see(t.overhaul.buildBody);
+  const dialog = document.querySelector('dialog')!;
+  [...dialog.querySelectorAll('button')].at(-1)!.click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      'create_overhaul_profile',
+      {
+        input: {
+          name: 'Полая корона',
+          installationId: 'g1',
+          runtimeId: 'r1',
+          modId: 'm2',
+          versionId: 'v2',
+        },
+      },
+    ]),
+  );
+});
+
+test('мастер ведёт незнакомый мод до сборки и отправляет только разметку', async () => {
+  const needs = {
+    gameVersions: [],
+    gamePatches: [],
+    dlc: [],
+    me3Versions: [],
+    runtimes: [],
+    unsupportedStep: null,
+    savePolicy: 'unknown',
+    sourceUrl: null,
+  };
+  const row = { file: 'a.ini', key: 'ui.scale', author: 1, effective: 1, layer: 'author' };
+  const lock = { file: 'a.ini', key: 'ui.net', author: 1, effective: 0, layer: 'mandatory' };
+  Object.assign(commands, {
+    pick_overhaul: () => 's1',
+    inspect_overhaul: () => ({
+      id: 's1',
+      suggestedName: 'Пустошь',
+      hash: 'ab',
+      sizeBytes: 10,
+      freeBytes: 10,
+      fileCount: 2,
+      excluded: ['run.bat'],
+      variants: [],
+      recipes: [],
+      installed: [],
+    }),
+    list_overhaul_folder: () => ({
+      folders: [
+        { path: 'core', sizeBytes: 5, files: 1, role: 'package', excluded: false },
+        { path: 'docs', sizeBytes: 5, files: 1, role: 'package', excluded: false },
+      ],
+      files: [{ path: 'run.bat', sizeBytes: 1, files: 1, role: null, excluded: true }],
+      total: 3,
+    }),
+    review_overhaul: () => ({
+      classification: 'unknown',
+      confidence: 0,
+      evidence: [],
+      method: 'heuristic',
+      source: '',
+      lookup: 'missing',
+      differences: [],
+      components: [],
+      needs,
+      saveHint: null,
+    }),
+    plan_overhaul: () => ({
+      version: '1',
+      hash: 'ab',
+      recipeVersion: 1,
+      launch: 'import_only',
+      support: [],
+      issues: [
+        {
+          ...conflict,
+          id: 'i',
+          code: 'OVERHAUL_SAVE_ISOLATION_UNVERIFIED',
+          modIds: [],
+          subject: '',
+        },
+      ],
+      components: [],
+      collisions: [],
+      collisionCount: 0,
+      excluded: ['run.bat'],
+      excludedCount: 1,
+      settings: [
+        { ...row, allowed: null },
+        { ...lock, allowed: null },
+      ],
+      needs,
+      saveHint: null,
+    }),
+    confirm_overhaul: () => ({
+      profileId: 'p1',
+      modId: 'm2',
+      versionId: 'v2',
+      reused: false,
+      recipeSaved: true,
+      notices: [],
+    }),
+    discard_overhaul: () => null,
+    get_overhaul: () => null,
+  });
+  location.hash = '#/browse';
+  open();
+  await see(t.overhaul.cardTitle);
+  button(t.overhaul.pickFolder).click();
+  await see(t.overhaul.required);
+  expect(button(t.common.next).disabled).toBe(true);
+  type(t.overhaul.version, '1');
+  await vi.waitFor(() => expect(button(t.common.next).disabled).toBe(false));
+  button(t.common.next).click();
+  await see(t.overhaul.partsEmpty);
+  const add = () => document.querySelector<HTMLElement>('[aria-label="Добавить в сборку: core"]');
+  await vi.waitFor(() => expect(add()).not.toBeNull());
+  expect(document.querySelector('[aria-label="Добавить в сборку: run.bat"]')).toBeNull();
+  add()!.click();
+  await vi.waitFor(() => expect(button(t.common.next).disabled).toBe(false));
+  button(t.common.next).click();
+  await see(t.overhaul.needsIntro);
+  button(t.common.next).click();
+  await see(t.doctor.issues.OVERHAUL_SAVE_ISOLATION_UNVERIFIED.title());
+  // Обязательное значение показано, но поля для него нет.
+  expect(text()).toContain(t.overhaul.layers.mandatory);
+  expect(check(t.overhaul.valueOf('ui.net'))).toBeNull();
+  expect(button(t.overhaul.create).disabled).toBe(true);
+  const scale = check(t.overhaul.valueOf('ui.scale'));
+  scale.value = '2.5';
+  scale.dispatchEvent(new Event('change', { bubbles: true }));
+  const plans = () => calls.filter(([cmd]) => cmd === 'plan_overhaul').map(([, args]) => args);
+  await vi.waitFor(() => expect(plans()).toHaveLength(2));
+  expect(plans()[1]).toMatchObject({
+    id: 's1',
+    request: {
+      components: [{ path: 'core', role: 'package', required: true }],
+      overrides: { 'a.ini': { 'ui.scale': 2.5 } },
+    },
+  });
+  check(t.overhaul.accept).click();
+  await vi.waitFor(() => expect(button(t.overhaul.create).disabled).toBe(false));
+  button(t.overhaul.create).click();
+  await see(t.overhaul.created('Пустошь'));
+  expect(calls).toContainEqual([
+    'confirm_overhaul',
+    { id: 's1', request: { modName: 'Пустошь', profileName: 'Пустошь', saveRecipe: true } },
+  ]);
+  await vi.waitFor(() => expect(calls).toContainEqual(['discard_overhaul', { id: 's1' }]));
 });

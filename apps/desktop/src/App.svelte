@@ -1,9 +1,12 @@
 <script lang="ts">
   import { untrack, type Component } from 'svelte';
+  import BaseConflictDialog from './components/BaseConflictDialog.svelte';
+  import BuildDialog from './components/BuildDialog.svelte';
   import Dialog from './components/Dialog.svelte';
   import EngineDialog from './components/EngineDialog.svelte';
   import ErrorState from './components/ErrorState.svelte';
   import LogDialog from './components/LogDialog.svelte';
+  import OverhaulDialog from './components/OverhaulDialog.svelte';
   import SearchDialog from './components/SearchDialog.svelte';
   import SessionNotice from './components/SessionNotice.svelte';
   import Sidebar from './components/Sidebar.svelte';
@@ -109,6 +112,21 @@
 {/if}
 {#if app.engineOpen}<EngineDialog onclose={() => (app.engineOpen = false)} />{/if}
 {#if app.logOf}<LogDialog profileId={app.logOf} onclose={() => (app.logOf = null)} />{/if}
+{#if app.importing}
+  {#key app.importing}
+    <OverhaulDialog id={app.importing} onclose={() => (app.importing = null)} />
+  {/key}
+{/if}
+{#if app.building}
+  <BuildDialog mod={app.building} onclose={() => (app.building = null)} />
+{/if}
+{#if app.baseConflict}
+  {const profile = $derived(app.profiles.find((p) => p.id === app.baseConflict?.profileId))}
+  {const mod = $derived(app.mod(app.baseConflict?.modId ?? ''))}
+  {#if profile && mod}
+    <BaseConflictDialog {profile} {mod} onclose={() => (app.baseConflict = null)} />
+  {/if}
+{/if}
 <Toasts />
 
 <style>

@@ -93,7 +93,8 @@
         <p>{errorText(error).body}</p>
       </Notice>
     {/if}
-    {#if found.accounts.length}
+    <!-- Обычное сохранение основе не передаётся, выбирать аккаунт незачем. -->
+    {#if found.accounts.length && !profile.overhaul}
       <AccountSelect
         accounts={found.accounts}
         value={accountRef}

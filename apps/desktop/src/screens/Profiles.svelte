@@ -1,16 +1,20 @@
 <script lang="ts">
   import Badge from '../components/Badge.svelte';
+  import BaseRow from '../components/BaseRow.svelte';
   import Button from '../components/Button.svelte';
   import Confirm from '../components/Confirm.svelte';
   import Cover from '../components/Cover.svelte';
   import Empty from '../components/Empty.svelte';
   import LaunchDialog from '../components/LaunchDialog.svelte';
+  import Loader from '../components/Loader.svelte';
   import Locked from '../components/Locked.svelte';
+  import ManifestView from '../components/ManifestView.svelte';
   import Menu, { type MenuItem } from '../components/Menu.svelte';
   import ModTable from '../components/ModTable.svelte';
   import Notice from '../components/Notice.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import ProfileDialog from '../components/ProfileDialog.svelte';
+  import StrategyBadges from '../components/StrategyBadges.svelte';
   import Tabs from '../components/Tabs.svelte';
   import Toggle from '../components/Toggle.svelte';
   import { backend } from '../lib/api';
@@ -136,6 +140,9 @@
         <div class="banner">
           <div class="cover"><Cover cover={selected.cover} wide /></div>
           <div class="title grow">
+            {#if selected.overhaul}
+              <div class="row badges"><StrategyBadges base={selected.overhaul} /></div>
+            {/if}
             <h2 class="clamp" title={selected.name}>{selected.name}</h2>
             <p class="row wrap small">
               <span><Layers size={16} />{t.common.nMods(selected.mods.length)}</span>
@@ -163,7 +170,11 @@
           panel="profile-panel"
           bind:value={tab}
           tabs={[
-            { value: 'mods', label: t.profiles.tabs.mods, icon: Layers },
+            {
+              value: 'mods',
+              label: selected.overhaul ? t.profiles.addons : t.profiles.tabs.mods,
+              icon: Layers,
+            },
             { value: 'settings', label: t.profiles.tabs.settings, icon: Settings },
             { value: 'history', label: t.profiles.tabs.history, icon: History },
           ]}
@@ -171,17 +182,34 @@
         <div id="profile-panel" role="tabpanel" aria-label={t.profiles.tabs[tab]} class="panel">
           {#key selected.id}
             {#if tab === 'mods'}
+              {#if selected.overhaul}<BaseRow base={selected.overhaul} status={false} />{/if}
               {#if selected.mods.length}
                 <div class="table">
                   <Locked profileId={selected.id}><ModTable profile={selected} /></Locked>
                 </div>
               {:else}
-                <Empty icon={Layers} title={t.mods.emptyProfile} body={t.mods.emptyProfileBody}>
-                  <Button icon={Plus} href={href('browse')}>{t.mods.add}</Button>
+                <Empty
+                  icon={Layers}
+                  title={selected.overhaul ? t.overhaul.noAddons : t.mods.emptyProfile}
+                  body={selected.overhaul ? t.overhaul.noAddonsBody : t.mods.emptyProfileBody}
+                >
+                  {#if selected.overhaul}
+                    <Button icon={Layers} href={href('mods')}>{t.nav.mods}</Button>
+                  {:else}
+                    <Button icon={Plus} href={href('browse')}>{t.mods.add}</Button>
+                  {/if}
                 </Empty>
               {/if}
             {:else if tab === 'settings'}
               <Locked profileId={selected.id}><ProfileSettings profile={selected} /></Locked>
+              {#if selected.overhaul}
+                <Loader load={() => backend.getOverhaul(selected.id)} rows={3}>
+                  {#snippet children(manifest)}
+                    {#if manifest}<ManifestView {manifest} />
+                    {:else}<Notice>{t.overhaul.noManifest}</Notice>{/if}
+                  {/snippet}
+                </Loader>
+              {/if}
             {:else}
               <Notice>{t.profiles.historyHint}</Notice>
               <ol class="history">
@@ -207,20 +235,30 @@
         <div class="save row">
           <span class="muted"><Save size={26} strokeWidth={1.5} /></span>
           <div class="grow">
-            <h3>{t.profiles.separateSave}</h3>
-            <p class="small {selected.separateSave ? 'muted' : 'warning'}">
-              {selected.separateSave ? t.profiles.separateSaveHint : t.profiles.saveOffWarning}
-            </p>
+            {#if selected.overhaul}
+              <h3>{t.overhaul.saveTitle}</h3>
+              <p class="small warning">{t.overhaul.saveClosed}</p>
+            {:else}
+              <h3>{t.profiles.separateSave}</h3>
+              <p class="small {selected.separateSave ? 'muted' : 'warning'}">
+                {selected.separateSave ? t.profiles.separateSaveHint : t.profiles.saveOffWarning}
+              </p>
+            {/if}
           </div>
-          <Locked profileId={selected.id} quiet>
-            <Toggle
-              kind="switch"
-              checked={selected.separateSave}
-              label={t.profiles.separateSave}
-              onchange={(separateSave) =>
-                app.act(() => backend.updateProfile(selected.id, { separateSave }), app.changed())}
-            />
-          </Locked>
+          {#if selected.overhaul}
+            <Button small href={href('doctor', selected.id)}>{t.overhaul.why}</Button>
+          {:else}<Locked profileId={selected.id} quiet>
+              <Toggle
+                kind="switch"
+                checked={selected.separateSave}
+                label={t.profiles.separateSave}
+                onchange={(separateSave) =>
+                  app.act(
+                    () => backend.updateProfile(selected.id, { separateSave }),
+                    app.changed(),
+                  )}
+              />
+            </Locked>{/if}
         </div>
       </section>
     </div>
@@ -339,6 +377,10 @@
     display: inline-flex;
     align-items: center;
     gap: 7px;
+  }
+  .badges {
+    gap: var(--s2);
+    margin-bottom: 6px;
   }
   .panel {
     display: grid;

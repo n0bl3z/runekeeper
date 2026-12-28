@@ -3,12 +3,12 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
 """
-import argparse, hashlib, json, os, shutil, signal, socket, ssl, stat, subprocess, sys, tempfile, threading, time
+import argparse, hashlib, json, os, shutil, signal, socket, sqlite3, ssl, stat, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 STEAM_ID = "76561198000012345"
@@ -206,6 +206,12 @@ class Window:
             if self.app.poll() is not None:
                 break
             time.sleep(0.2)
+        for node in list(self.nodes()):  # код ошибки спрятан в раскрывающемся блоке
+            if self.describe(node)[1] == "Подробности":
+                box = node.get_extents(self.atspi.CoordType.SCREEN)
+                subprocess.run(["xdotool", "mousemove", str(box.x + 9), str(box.y + 9), "click", "1"])
+                time.sleep(0.5)
+                break
         self.shot("fail")
         raise AssertionError(f"нет текста «{part}»\n--- на экране:\n{self.text()[:4000]}")
 
@@ -281,8 +287,16 @@ class Window:
         self.see("File Chooser Widget")
         # Из списка недавних папку по пути не выбрать.
         self.click("Home", ("label", "list item"))
-        self.keys("ctrl+l", "ctrl+a")
-        self.type(str(path))
+        self.keys("ctrl+l")
+        # Набор по буквам портит автодополнение GTK, поэтому путь вставляется целиком.
+        focused = self.atspi.StateType.FOCUSED
+        for _ in range(20):
+            time.sleep(0.2)
+            fields = [n for n in self.nodes() if n.is_editable_text() and n.get_state_set().contains(focused)]
+            if fields and self.atspi.EditableText.set_text_contents(fields[-1], str(path)):
+                break
+        else:
+            raise AssertionError("нет поля для пути в диалоге выбора")
         self.keys("End")
         # Без оконного менеджера диалог шире экрана, поэтому кнопка нажимается не мышью. Для папки
         # она включается после Enter: первый принимает путь, следующий подтверждает выбор.
@@ -602,6 +616,120 @@ def scenario_outside(g):
     g.ok("установка вне Steam: причина показана, моды доступны")
 
 
+ENTRY = ("entry", "text", "text box")
+
+
+def wizard(g, button, path, version=None):
+    """От системного диалога до шага «Состав»."""
+    win = g.win
+    win.click("Обзор модов")
+    win.click(button)
+    win.pick(path)
+    win.see("Шаг 1 из 4")
+    if version:
+        win.click("Точная версия релиза", ENTRY)
+        win.type(version)
+    win.click("Далее")
+    win.see("Шаг 2 из 4")
+
+
+def finish(g, name):
+    """Требования, предпросмотр и подтверждение."""
+    win = g.win
+    win.click("Далее")
+    win.see("Шаг 3 из 4")
+    win.click("Далее")
+    win.see("Шаг 4 из 4")
+    win.see("Отдельное сохранение не подтверждено")
+    assert not win.find("Создать сборку", win.BUTTON), "сборка доступна без подтверждения"
+    win.check("Это большой мод")
+    win.shot("overhaul-plan")
+    win.click("Создать сборку", last=True)
+    win.see(f"Действия: {name}", 40)
+    win.see("Основа сборки")
+
+
+def builds(g):
+    """Сборки из БД: профиль → (мод, версия, стратегия)."""
+    with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
+        return {name: rest for name, *rest in db.execute(
+            "SELECT p.name, m.name, v.version_label, p.launch_strategy_kind FROM profiles p"
+            " JOIN mod_versions v ON v.id = p.overhaul_base_version_id JOIN mods m ON m.id = v.mod_id")}
+
+
+def scenario_overhaul(g):
+    win = g.win
+    g.first_profile()
+    wizard(g, "Выбрать ZIP", g.root / "duskfall.zip", "1.0")
+    win.see("профиль ME3")
+    finish(g, "duskfall")
+    g.ok("первый большой мод: ZIP, профиль автора, отдельная сборка")
+
+    source = g.root / "hollow-crown"
+    before = tree(source)
+    wizard(g, "Выбрать папку мода", source, "r7")
+    win.see("Состав незнакомый")
+    win.click("Убрать из сборки: release/extra")
+    win.click("Добавить в сборку: release/extra")
+    win.check("Обязательный компонент: release/bin/hollow.dll")
+    win.shot("overhaul-parts")
+    finish(g, "hollow-crown")
+    g.ok("незнакомый большой мод: папка, ручная разметка, отдельная сборка")
+
+    both = builds(g)
+    assert both == {"duskfall": ["duskfall", "1.0", "import_only"],
+                    "hollow-crown": ["hollow-crown", "r7", "import_only"]}, both
+    win.click("Действия: duskfall")
+    win.click("Сделать активным")
+    time.sleep(1)
+    win.click("Мои моды")
+    win.see("Основа сборки")
+    win.click("Добавить в профиль")
+    win.see("Нужна отдельная сборка")
+    win.see("Профиль «duskfall» не изменён")
+    win.click("Посмотреть конфликты")
+    win.see("regulation.bin")
+    win.shot("overhaul-conflict")
+    win.click("Создать новый профиль")
+    win.see("Новая сборка: hollow-crown")
+    win.click("Создать сборку", last=True)
+    win.see("Действия: hollow-crown 2")
+    now = builds(g)
+    assert now == {**both, "hollow-crown 2": both["hollow-crown"]}, now
+    g.ok("две основы вместе: отказ, прежний профиль цел, новый создан из установленного")
+
+    # Перезапуск: рецепт читается с диска, а не из памяти.
+    win.crash()
+    win.start()
+    win.see("Активный профиль", 40)
+    wizard(g, "Выбрать папку мода", source)
+    win.see("Состав и требования заданы рецептом")
+    assert not win.find("Убрать из сборки", win.BUTTON), "состав точного рецепта можно менять"
+    finish(g, "hollow-crown 3")
+    assert builds(g)["hollow-crown 3"] == both["hollow-crown"]
+    versions = [p for p in g.data.glob("mods/*/*") if p.is_dir()]
+    assert len(versions) == 2, versions
+    assert len(list(g.data.glob("recipes/*.json"))) == 2
+    g.ok("тот же источник после перезапуска: рецепт применён, файлы второй раз не копировались")
+
+    win.click("Играть")
+    win.see("Отдельное сохранение не подтверждено")
+    win.see("Запустить игру")
+    assert not win.find("Запустить игру", win.BUTTON), "запуск с непроверенным сейвом открыт"
+    win.shot("overhaul-launch")
+    win.keys("Escape")
+    win.click("Диагностика")
+    win.see("Большой мод и его требования")
+    win.see("Проверенного рецепта нет")
+    win.shot("overhaul-doctor")
+    assert not (g.ctl / "argv").exists(), "ME3 или Steam вызывались"
+    names = [p.name for p in (g.data / "mods").rglob("*")]
+    assert "launcher.exe" not in names and "update.bat" not in names, names
+    assert not [p for p in (g.data / "staging").iterdir() if p.is_dir()], "остался временный снимок"
+    assert tree(source) == before, "папка мода изменилась"
+    g.ok("запуск закрыт с причиной, программ автора в библиотеке нет, источник не изменён")
+
+
 def inside(root, scenario):
     log = open(root / "xvfb.log", "wb")
     screen = subprocess.Popen(["Xvfb", ":7", "-screen", "0", "1280x800x24", "-nolisten", "tcp",
@@ -615,7 +743,8 @@ def inside(root, scenario):
     g = Gate(root)
     try:
         g.isolation()
-        {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside}[scenario](g)
+        {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside,
+         "overhaul": scenario_overhaul}[scenario](g)
         g.private()
         g.originals()
         print(f"{scenario}: пройдено", flush=True)
@@ -635,7 +764,7 @@ if __name__ == "__main__":
         inside(Path(sys.argv[2]), sys.argv[3])
     else:
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-        parser.add_argument("scenario", nargs="?", default="gate", choices=["gate", "failures", "outside"])
+        parser.add_argument("scenario", nargs="?", default="gate", choices=["gate", "failures", "outside", "overhaul"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
         sys.exit(host(parser.parse_args()))

@@ -320,7 +320,8 @@ fn content_root(path: &str) -> Option<&str> {
         .then_some(dir)
 }
 
-pub(crate) fn role(path: &str) -> FileRole {
+/// Роль файла только по имени: подсказка для разметки, а не проверка.
+pub fn role(path: &str) -> FileRole {
     let name = file_name(path).to_ascii_lowercase();
     match extension(path).as_str() {
         "dll" if PROXY_DLLS.contains(&name.as_str()) => FileRole::Proxy,

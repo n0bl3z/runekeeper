@@ -205,6 +205,12 @@ impl RecipeRegistry {
         result
     }
 
+    /// Рецепты этого источника: по ним мастер узнаёт точный релиз до ввода его данных.
+    pub fn by_hash(&self, hash: Sha256) -> impl Iterator<Item = (Origin, &Recipe)> {
+        let same = self.0.iter().filter(move |(_, r)| r.release.hash == hash);
+        same.map(|(origin, recipe)| (*origin, recipe))
+    }
+
     pub fn lookup(&self, release: &Release) -> Lookup {
         let matching = self.0.iter().filter(|(_, r)| r.release.same_mod(release));
         if let Some((origin, r)) = matching

@@ -90,8 +90,10 @@
       go('mods', done.modId);
       return;
     }
-    const added = await app.act(
-      () => backend.setProfileMod(profile.id, done.modId, done.versionId),
+    const added = await app.addMod(
+      profile.id,
+      done.modId,
+      done.versionId,
       t.import.added(title, profile.name),
     );
     if (!added) app.notify(t.import.notAdded(title), 'error');

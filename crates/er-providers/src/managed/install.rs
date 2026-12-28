@@ -11,6 +11,7 @@ use std::{
     fs::{self, File, TryLockError},
     io::Write,
     path::Path,
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -103,8 +104,9 @@ pub(crate) async fn recover(ws: &Workspace, db: &Storage) -> Result<usize> {
 
 impl InstallPlan {
     /// basis — явное подтверждение назначения пользователем, не оценка классификатора.
+    /// Остальные копии `Inspection` к этому моменту нужно отпустить.
     pub async fn install(
-        mut self,
+        self,
         db: &Storage,
         mod_name: &str,
         profile_name: &str,
@@ -198,8 +200,9 @@ impl InstallPlan {
         } else {
             self.inspection.stage.dir.join("payload")
         };
-        let staged = self.inspection.stage;
-        self.inspection.stage = tokio::task::spawn_blocking(move || {
+        let staged = Arc::try_unwrap(self.inspection.stage)
+            .map_err(|_| invalid("Источник ещё открыт в мастере"))?;
+        let mut stage = tokio::task::spawn_blocking(move || {
             staged.verify(&payload)?;
             if !reused {
                 import::sync_tree(&payload, &staged.files)?;
@@ -208,7 +211,6 @@ impl InstallPlan {
         })
         .await
         .map_err(io_error)??;
-        let stage = &mut self.inspection.stage;
         record.begin(&stage.dir)?;
         stage.pending = true;
         let result = async {

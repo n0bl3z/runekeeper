@@ -70,9 +70,28 @@ export interface Dependency {
   relation: 'required' | 'optional' | 'incompatible';
 }
 
+/** Назначение мода. Его задаёт человек или мастер, состав файлов ничего не доказывает. */
+export type ContentKind =
+  | 'ordinary'
+  | 'graphics'
+  | 'utility'
+  | 'overhaul'
+  | 'overhaul_addon'
+  | 'compatibility_patch'
+  | 'unknown';
+
+/** Для какой основы и каких её версий сделано дополнение. */
+export interface AddonTarget {
+  modId: Id;
+  versionIds: Id[];
+}
+
 export interface ModVersion {
   id: Id;
   label: string;
+  /** Установлена мастером большого мода. */
+  managed: boolean;
+  addonTarget: AddonTarget | null;
 }
 
 export interface Mod {
@@ -82,6 +101,7 @@ export interface Mod {
   description: string;
   author: string | null;
   source: ModSource;
+  kind: ContentKind;
   /** Самая новая из versions. */
   version: string;
   /** От новых к старым. */
@@ -114,6 +134,12 @@ export interface Snapshot {
 
 export type Template = 'empty' | 'vanilla' | 'performance' | 'coop' | 'overhaul';
 
+export interface Base {
+  modId: Id;
+  versionId: Id;
+  launchStrategy: 'me3_managed' | 'me2_managed_legacy' | 'import_only';
+}
+
 export interface Profile {
   id: Id;
   name: string;
@@ -123,6 +149,8 @@ export interface Profile {
   runtimeId: Id;
   engineVersion: string | null;
   separateSave: boolean;
+  /** Основа сборки. В mods и порядок загрузки она не входит. */
+  overhaul: Base | null;
   /** Порядок массива — порядок загрузки. */
   mods: ProfileMod[];
   updatedAt: string;
@@ -139,7 +167,7 @@ export type ProfilePatch = Partial<
 
 export type Severity = 'ok' | 'info' | 'warning' | 'blocker';
 export type CheckId =
-  'game' | 'engine' | 'runtime' | 'dependencies' | 'conflicts' | 'saves' | 'folder';
+  'overhaul' | 'game' | 'engine' | 'runtime' | 'dependencies' | 'conflicts' | 'saves' | 'folder';
 
 export interface Issue {
   id: Id;
@@ -150,6 +178,8 @@ export interface Issue {
   /** Файл или имя зависимости, о которых идёт речь. */
   subject: string;
   fileCount?: number;
+  /** Первые файлы или подробности. */
+  files?: string[];
   message?: string;
   fix?: string;
   actions?: Action[];
@@ -159,6 +189,7 @@ export interface Issue {
 export type Action =
   | 'retry'
   | 'edit_profile'
+  | 'create_separate_profile'
   | 'refresh_installations'
   | 'install_engine'
   | 'reinstall_mod'
@@ -233,6 +264,147 @@ export interface ModFiles {
   paths: string[];
   total: number;
   sizeBytes: number;
+}
+
+/** Мастер большого мода. Источник и план остаются в ядре, окно знает номер источника. */
+export type ComponentRole =
+  'package' | 'native' | 'config' | 'proxy' | 'optional_addon' | 'tool_metadata' | 'unknown';
+export type DiscoveryMethod = 'me3' | 'me2' | 'recipe' | 'heuristic';
+export type SettingValue = boolean | number | string;
+
+export interface SourceInventory {
+  id: Id;
+  suggestedName: string;
+  hash: string;
+  sizeBytes: number;
+  freeBytes: number;
+  fileCount: number;
+  /** Программы и скрипты: они не устанавливаются. */
+  excluded: string[];
+  variants: {
+    path: string;
+    method: DiscoveryMethod;
+    components: number;
+    blockers: string[];
+    usable: boolean;
+  }[];
+  recipes: {
+    id: Id;
+    name: string | null;
+    version: string;
+    recipeVersion: number;
+    origin: 'builtin' | 'user';
+  }[];
+  installed: { modId: Id; version: string }[];
+}
+
+export interface SourceEntry {
+  path: string;
+  sizeBytes: number;
+  files: number;
+  /** null — файл отдельно не размечается. */
+  role: ComponentRole | null;
+  excluded: boolean;
+}
+
+export interface SourceFolder {
+  folders: SourceEntry[];
+  files: SourceEntry[];
+  total: number;
+}
+
+export interface ReviewChoice {
+  recipe: Id | null;
+  modId: Id | null;
+  version: string;
+  variant: string | null;
+}
+
+export interface BuildComponent {
+  path: string;
+  role: ComponentRole;
+  required: boolean;
+  evidence: string;
+  /** Состав задан автором или рецептом. */
+  locked: boolean;
+}
+
+export interface Needs {
+  gameVersions: string[];
+  gamePatches: string[];
+  dlc: string[];
+  me3Versions: string[];
+  runtimes: Runtime['kind'][];
+  unsupportedStep: string | null;
+  savePolicy: 'unknown' | 'documented_native' | 'me3_isolated';
+  sourceUrl: string | null;
+}
+
+/** Что автор сообщает о сейве. Это не доказательство отдельного сохранения. */
+export interface SaveHint {
+  file_name: string | null;
+  extensions: string[];
+  evidence: string;
+}
+
+export interface SourceReview {
+  classification: 'overhaul' | 'probable_overhaul' | 'non_overhaul' | 'unknown';
+  confidence: number;
+  evidence: string[];
+  method: DiscoveryMethod;
+  source: string;
+  lookup: 'exact' | 'outdated' | 'missing';
+  differences: string[];
+  components: BuildComponent[];
+  needs: Needs;
+  saveHint: SaveHint | null;
+}
+
+/** Файл → ключ → значение. */
+export type Overrides = Record<string, Record<string, SettingValue>>;
+
+export interface BuildRequest {
+  components: Pick<BuildComponent, 'path' | 'role' | 'required'>[];
+  needs: Needs;
+  overrides: Overrides;
+  installationId: Id;
+  runtimeId: Id;
+}
+
+export interface BuildSetting {
+  file: string;
+  key: string;
+  author: SettingValue;
+  effective: SettingValue;
+  layer: 'author' | 'user' | 'mandatory';
+  allowed: SettingValue[] | null;
+}
+
+/** Манифест сборки: до установки и в готовом профиле. */
+export interface BuildManifest {
+  version: string;
+  hash: string;
+  recipeVersion: number;
+  launch: Base['launchStrategy'];
+  support: string[];
+  issues: Issue[];
+  components: BuildComponent[];
+  collisions: { path: string; previous: string; winner: string; identical: boolean }[];
+  collisionCount: number;
+  excluded: string[];
+  excludedCount: number;
+  settings: BuildSetting[];
+  needs: Needs;
+  saveHint: SaveHint | null;
+}
+
+export interface BuildCreated {
+  profileId: Id;
+  modId: Id;
+  versionId: Id;
+  reused: boolean;
+  recipeSaved: boolean;
+  notices: Issue[];
 }
 
 export interface SaveBackup {
@@ -430,6 +602,31 @@ export interface Backend {
   planRetention(): Promise<Retention>;
   /** Удаляет показанные копии, закреплённые пропускает. Возвращает число удалённых. */
   removeBackups(ids: Id[]): Promise<number>;
+  /** Номер выбранного ZIP или папки. null — пользователь передумал. */
+  pickOverhaul(folder: boolean): Promise<Id | null>;
+  inspectOverhaul(id: Id, onprogress: (p: TaskProgress) => void): Promise<SourceInventory>;
+  listOverhaulFolder(id: Id, folder: string): Promise<SourceFolder>;
+  reviewOverhaul(id: Id, choice: ReviewChoice): Promise<SourceReview>;
+  planOverhaul(id: Id, request: BuildRequest): Promise<BuildManifest>;
+  confirmOverhaul(
+    id: Id,
+    request: { modName: string; profileName: string; saveRecipe: boolean },
+  ): Promise<BuildCreated>;
+  discardOverhaul(id: Id): Promise<void>;
+  /** Новый профиль на уже установленной основе. */
+  createOverhaulProfile(input: {
+    name: string;
+    installationId: Id;
+    runtimeId: Id;
+    modId: Id;
+    versionId: Id;
+  }): Promise<Id>;
+  /** null — основу назначили вручную, манифеста у неё нет. */
+  getOverhaul(profileId: Id): Promise<BuildManifest | null>;
+  /** Файлы, которые пересеклись бы у основы профиля и другой основы. */
+  compareBases(profileId: Id, versionId: Id): Promise<Issue[]>;
+  classifyMod(modId: Id, kind: ContentKind): Promise<void>;
+  setAddonTarget(versionId: Id, target: AddonTarget | null): Promise<void>;
   listDownloads(): Promise<Download[]>;
   /** Данные изменились не по команде окна, например закончился поиск игры. */
   onChanged(listener: () => void): void;

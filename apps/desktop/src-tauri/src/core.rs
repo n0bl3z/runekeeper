@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::{
     engine::Release,
+    overhaul::{self, Source},
     play::Watched,
     settings::Settings,
     views::{self, *},
@@ -48,6 +49,8 @@ pub struct Core {
     scanning: tokio::sync::Mutex<()>,
     scan: Mutex<Option<Arc<Scan>>>,
     archives: Mutex<HashMap<Uuid, Arc<Pending>>>,
+    /// Источники, открытые в мастере большого мода.
+    pub(crate) sources_open: Mutex<HashMap<Uuid, Arc<Source>>>,
     pub recovered: usize,
     pub notices: Vec<Error>,
 }
@@ -108,7 +111,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn not_found(what: &'static str, id: Uuid) -> Error {
+pub(crate) fn not_found(what: &'static str, id: Uuid) -> Error {
     Error::new("NOT_FOUND", what, id, "Обновите список и повторите")
 }
 
@@ -185,6 +188,10 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
 fn section(code: &str) -> &'static str {
     match code {
         "GAME_DIR_MODIFIED" => "folder",
+        "OVERHAUL_SAVE_ISOLATION_UNVERIFIED" => "saves",
+        "OVERHAUL_BASE_CONFLICT" => "conflicts",
+        c if c.starts_with("OVERHAUL_ADDON_") => "dependencies",
+        c if overhaul::describes_base(c) => "overhaul",
         c if c.starts_with("GAME_") => "game",
         c if c.starts_with("ENGINE_") => "engine",
         c if c.starts_with("SAVE") || c.starts_with("ACCOUNT_") || c.starts_with("APPDATA_") => {
@@ -236,6 +243,7 @@ impl Core {
             scanning: Default::default(),
             scan: Default::default(),
             archives: Default::default(),
+            sources_open: Default::default(),
             recovered,
             notices,
         })
@@ -418,7 +426,13 @@ impl Core {
     }
 
     pub async fn clone_profile(&self, id: Uuid, name: &str) -> Result<Uuid> {
-        Ok(self.db.clone_profile(id, name.trim()).await?.id)
+        let copy = self.db.clone_profile(id, name.trim()).await?;
+        // Приватные настройки сборки лежат в папке профиля, ядро их не копирует.
+        if let Err(e) = self.copy_private(id, &copy).await {
+            self.db.delete_profile(copy.id).await?;
+            return Err(e);
+        }
+        Ok(copy.id)
     }
 
     pub async fn update_profile(&self, id: Uuid, patch: ProfilePatch) -> Result<()> {
@@ -508,6 +522,8 @@ impl Core {
                 versions.push(VersionView {
                     dependencies: self.db.dependencies(version.id).await?,
                     source_file: version.manifest["source_file"].as_str().map(Into::into),
+                    managed: version.manifest["managed_release"].is_object(),
+                    addon_target: self.db.addon_target(version.id).await?.map(Into::into),
                     id: version.id,
                     label: version.version_label,
                     installed_at: version.installed_at,
@@ -521,6 +537,7 @@ impl Core {
                     name: item.name,
                     author: item.author,
                     source: item.provider.as_str(),
+                    kind: item.classification.content_kind.as_str(),
                     versions,
                 });
             }
@@ -580,12 +597,21 @@ impl Core {
             }
         }
 
+        let base = self.base_issues(&profile).await?;
+        // Манифест знает подробности: его причина заменяет общую с тем же кодом.
+        found.retain(|i| !base.iter().any(|b| b.error.code == i.error.code));
+        found.extend(base);
+
         let engines = self.db.engine_versions().await?;
         let engine = engines
             .iter()
             .find(|e| Some(e.id) == profile.engine_version_id);
         let view = runtime(&chosen, InstallationStatus::Configured);
         let version = view.version.unwrap_or_default();
+        let base = match profile.overhaul {
+            Some(base) => Some(("overhaul", self.base_label(base).await?)),
+            None => None,
+        };
         let checks = [
             ("game", game.version),
             ("engine", engine.map(|e| e.version.clone())),
@@ -598,7 +624,7 @@ impl Core {
             ("saves", None),
             ("folder", None),
         ];
-        let checks = checks.into_iter().map(|(id, value)| {
+        let checks = base.into_iter().chain(checks).map(|(id, value)| {
             let own: Vec<_> = found
                 .extract_if(.., |i| section(i.error.code) == id)
                 .collect();
@@ -663,7 +689,7 @@ impl Core {
         report: impl FnMut(Progress) + Send + 'static,
     ) -> Result<ArchiveView> {
         let pending = self.pending(id)?;
-        let progress = cancellable(&pending, report);
+        let progress = cancellable(&pending.cancel, report);
         let found = preview(&self.db, &pending.path, Limits::default(), progress).await?;
         let mut folders = BTreeSet::new();
         for entry in &found.entries {
@@ -815,7 +841,7 @@ impl Core {
                 source_url: None,
             },
         };
-        let progress = cancellable(&pending, report);
+        let progress = cancellable(&pending.cancel, report);
         let request = ImportRequest {
             archive: pending.path.clone(),
             archive_hash: preview.archive_hash,
@@ -845,7 +871,7 @@ impl Core {
 
     /// Прерывает проверку или импорт. Уборку сделает сам импорт.
     pub fn cancel_task(&self, id: Uuid) -> Result<()> {
-        if self.cancel_engine(id) {
+        if self.cancel_engine(id) || self.cancel_overhaul(id) {
             return Ok(());
         }
         self.pending(id)?.cancel.store(true, Ordering::Relaxed);
@@ -860,11 +886,11 @@ impl Core {
     }
 }
 
-fn cancellable(
-    pending: &Pending,
+pub(crate) fn cancellable(
+    cancel: &Arc<AtomicBool>,
     mut report: impl FnMut(Progress) + Send + 'static,
 ) -> impl FnMut(Progress) -> ControlFlow<()> + Send + 'static {
-    let cancel = pending.cancel.clone();
+    let cancel = cancel.clone();
     cancel.store(false, Ordering::Relaxed);
     move |progress| {
         report(progress);

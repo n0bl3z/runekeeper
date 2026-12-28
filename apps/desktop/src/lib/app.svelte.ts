@@ -42,6 +42,12 @@ class AppState {
   /** Окна, которые открываются с разных экранов. */
   engineOpen = $state(false);
   logOf = $state<Id | null>(null);
+  /** Источник, открытый в мастере большого мода. */
+  importing = $state<Id | null>(null);
+  /** Основа, для которой создают профиль. */
+  building = $state<Mod | null>(null);
+  /** Отказ добавить основу в этот профиль. */
+  baseConflict = $state<{ profileId: Id; modId: Id } | null>(null);
   /** Растёт после каждого изменения: по нему экраны перечитывают свои данные. */
   revision = $state(0);
   #toastId = 0;
@@ -66,6 +72,45 @@ class AppState {
   };
   mod = (id: Id) => this.mods.find((m) => m.id === id);
   can = (feature: Feature) => this.info?.capabilities[feature] ?? false;
+  nameTaken = (name: string) =>
+    this.profiles.some((p) => p.name.toLocaleLowerCase() === name.trim().toLocaleLowerCase());
+  /** Свободное название: «Мод», «Мод 2», «Мод 3». */
+  freeName = (name: string) => {
+    let next = name;
+    for (let i = 2; this.nameTaken(next); i++) next = `${name} ${i}`;
+    return next;
+  };
+  /** Первая сборка на основе или ещё один профиль из установленного. */
+  buildLabel = (modId: Id) =>
+    this.profiles.some((p) => p.overhaul?.modId === modId)
+      ? t.overhaul.buildAgain
+      : t.overhaul.build;
+
+  /** Открывает мастер большого мода после системного диалога. */
+  async pickOverhaul(folder: boolean) {
+    try {
+      this.importing = await backend.pickOverhaul(folder);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  /** Добавляет мод в профиль. Вторая основа открывает окно с выбором, а не заменяет первую. */
+  async addMod(profileId: Id, modId: Id, versionId: Id, done: string) {
+    let conflict = false;
+    const added = await this.act(
+      () =>
+        backend.setProfileMod(profileId, modId, versionId).catch((e: unknown) => {
+          conflict = toBackendError(e).code === 'OVERHAUL_BASE_CONFLICT';
+          if (!conflict) throw e;
+        }),
+      undefined,
+    );
+    if (conflict) this.baseConflict = { profileId, modId };
+    else if (added) this.notify(done);
+    return !!added && !conflict;
+  }
+
   /** Сообщение об изменении: в браузере напоминает, что данные ненастоящие. */
   changed = () => (this.info?.demo ? t.common.demoChanged : t.common.changed);
 

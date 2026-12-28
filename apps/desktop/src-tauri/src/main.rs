@@ -4,6 +4,7 @@
 mod commands;
 mod core;
 mod engine;
+mod overhaul;
 mod play;
 mod settings;
 #[cfg(test)]

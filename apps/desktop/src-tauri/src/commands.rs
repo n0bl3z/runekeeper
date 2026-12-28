@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use er_core::{Error, Result};
+use er_core::{ContentKind, Error, Result};
 use er_launch::LaunchRequest;
 use er_platform::Sources;
 use er_providers::{LayoutChoice, Progress, Stage};
@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{Core, InstallRequest, NewProfile, ProfilePatch},
+    overhaul::*,
     play::Emit,
     views::*,
 };
@@ -109,6 +110,18 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         restore_backup,
         plan_retention,
         remove_backups,
+        pick_overhaul,
+        inspect_overhaul,
+        list_overhaul_folder,
+        review_overhaul,
+        plan_overhaul,
+        confirm_overhaul,
+        discard_overhaul,
+        create_overhaul_profile,
+        get_overhaul,
+        compare_bases,
+        classify_mod,
+        set_addon_target,
     ]
 }
 
@@ -443,6 +456,107 @@ async fn plan_retention(app: State<'_, App>) -> Result<RetentionView> {
 #[tauri::command]
 async fn remove_backups(app: State<'_, App>, ids: Vec<Uuid>) -> Result<usize> {
     app.core().await?.remove_backups(&ids).await
+}
+
+/// Большой мод: ZIP или распакованная папка. Путь остаётся в ядре.
+#[tauri::command]
+async fn pick_overhaul<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+    folder: bool,
+) -> Result<Option<Uuid>> {
+    let core = app.core().await?;
+    let path = ask(&window, |dialog, done| {
+        if folder {
+            dialog.pick_folder(done);
+        } else {
+            dialog.add_filter("ZIP", &["zip", "ZIP"]).pick_file(done);
+        }
+    })
+    .await?;
+    Ok(path.map(|path| core.add_overhaul(path)))
+}
+
+#[tauri::command]
+async fn inspect_overhaul<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    id: Uuid,
+) -> Result<InventoryView> {
+    let core = app.core().await?;
+    core.inspect_overhaul(id, stages(reporter(handle, id)))
+        .await
+}
+
+#[tauri::command]
+async fn list_overhaul_folder(app: State<'_, App>, id: Uuid, folder: String) -> Result<FolderView> {
+    app.core().await?.overhaul_folder(id, &folder).await
+}
+
+#[tauri::command]
+async fn review_overhaul(
+    app: State<'_, App>,
+    id: Uuid,
+    choice: ReviewChoice,
+) -> Result<ReviewView> {
+    app.core().await?.review_overhaul(id, choice).await
+}
+
+#[tauri::command]
+async fn plan_overhaul(
+    app: State<'_, App>,
+    id: Uuid,
+    request: PlanRequest,
+) -> Result<ManifestView> {
+    app.core().await?.plan_overhaul(id, request).await
+}
+
+#[tauri::command]
+async fn confirm_overhaul(
+    app: State<'_, App>,
+    id: Uuid,
+    request: ConfirmRequest,
+) -> Result<CreatedView> {
+    app.core().await?.confirm_overhaul(id, request).await
+}
+
+#[tauri::command]
+async fn discard_overhaul(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.discard_overhaul(id).await
+}
+
+#[tauri::command]
+async fn create_overhaul_profile(app: State<'_, App>, input: FromInstalled) -> Result<Uuid> {
+    app.core().await?.create_overhaul_profile(input).await
+}
+
+#[tauri::command]
+async fn get_overhaul(app: State<'_, App>, profile_id: Uuid) -> Result<Option<ManifestView>> {
+    app.core().await?.overhaul(profile_id).await
+}
+
+#[tauri::command]
+async fn compare_bases(
+    app: State<'_, App>,
+    profile_id: Uuid,
+    version_id: Uuid,
+) -> Result<Vec<IssueView>> {
+    let core = app.core().await?;
+    core.compare_bases(profile_id, version_id).await
+}
+
+#[tauri::command]
+async fn classify_mod(app: State<'_, App>, mod_id: Uuid, kind: ContentKind) -> Result<()> {
+    app.core().await?.classify_mod(mod_id, kind).await
+}
+
+#[tauri::command]
+async fn set_addon_target(
+    app: State<'_, App>,
+    version_id: Uuid,
+    target: Option<TargetInput>,
+) -> Result<()> {
+    app.core().await?.set_addon_target(version_id, target).await
 }
 
 /// Состояния сессии для окна. О необходимости восстановления сообщает отдельное событие.

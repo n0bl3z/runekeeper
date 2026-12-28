@@ -22,6 +22,7 @@
     FolderOpen,
     GitBranch,
     HardDrive,
+    Layers,
     Puzzle,
     Search,
     Upload,
@@ -36,6 +37,12 @@
   let installing = $state<Mod | null>(null);
   let archive = $state<Id | null>(null);
   let picking = $state(false);
+
+  async function pickOverhaul(folder: boolean) {
+    picking = true;
+    await app.pickOverhaul(folder);
+    picking = false;
+  }
 
   async function pick() {
     picking = true;
@@ -111,6 +118,29 @@
           </Button>
           <Button icon={Folder} feature="folderImport">{t.browse.pickFolder}</Button>
         </Empty>
+      </section>
+      <section class="card big row wrap">
+        <Layers size={34} strokeWidth={1.5} class="gold" aria-hidden="true" />
+        <div class="grow">
+          <h2>{t.overhaul.cardTitle}</h2>
+          <p class="muted">{t.overhaul.cardBody}</p>
+        </div>
+        <Button
+          icon={FolderOpen}
+          feature="install"
+          disabled={picking}
+          onclick={() => pickOverhaul(false)}
+        >
+          {t.overhaul.pickZip}
+        </Button>
+        <Button
+          icon={Folder}
+          feature="install"
+          disabled={picking}
+          onclick={() => pickOverhaul(true)}
+        >
+          {t.overhaul.pickFolder}
+        </Button>
       </section>
     {:else if !app.info?.demo && !app.can(source)}
       <section class="card">
@@ -213,6 +243,13 @@
 {#if installing}<InstallDialog mod={installing} onclose={() => (installing = null)} />{/if}
 
 <style>
+  .big {
+    gap: var(--s4);
+    padding: 20px 24px;
+  }
+  .big .grow {
+    flex-basis: 320px;
+  }
   .sources {
     gap: var(--s4);
   }

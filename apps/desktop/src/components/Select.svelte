@@ -8,6 +8,7 @@
     options,
     icon: Icon,
     inline = false,
+    bare = false,
     onchange,
   }: {
     label: string;
@@ -15,12 +16,14 @@
     options: { value: V; label: string }[];
     icon?: Component;
     inline?: boolean;
+    /** Подпись только для экранного диктора: в таблице её заменяет заголовок. */
+    bare?: boolean;
     onchange?: (value: V) => void;
   } = $props();
 </script>
 
 <label class={{ inline }}>
-  <span class="small muted">{label}</span>
+  <span class={bare ? 'sr-only' : 'small muted'}>{label}</span>
   <span class="box">
     {#if Icon}<Icon />{/if}
     <select

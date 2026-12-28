@@ -157,7 +157,12 @@
             <span class="thumb"><Cover cover={mod.cover} thumb /></span>
             <span class="grow">
               <a class="clamp" href={href('mods', mod.id)} title={mod.name}>{mod.name}</a>
-              {#if detailed}<span class="small muted">{t.sources[mod.source]}</span>{/if}
+              {#if detailed}
+                <span class="small muted">
+                  {t.sources[mod.source]}{#if mod.kind !== 'ordinary' && mod.kind !== 'unknown'},
+                    {t.kinds[mod.kind]}{/if}
+                </span>
+              {/if}
             </span>
             {#if conflicts.has(mod.id)}
               <a

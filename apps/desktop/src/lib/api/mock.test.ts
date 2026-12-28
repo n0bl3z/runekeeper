@@ -9,7 +9,7 @@ const input: NewProfile = {
   runtimeId: 'rt-proton',
   separateSave: true,
 };
-const issues = async (backend = createMockBackend('default', 0), id = 'overhaul') =>
+const issues = async (backend = createMockBackend('default', 0), id = 'heavy') =>
   (await backend.analyzeProfile(id)).flatMap((c) => c.issues);
 
 test('проверки считают конфликты по включённым модам', async () => {
@@ -19,7 +19,7 @@ test('проверки считают конфликты по включённы
     'MERGE_REQUIRED',
     'FILE_OVERWRITE',
   ]);
-  await backend.setModEnabled('overhaul', 'reforged', false);
+  await backend.setModEnabled('heavy', 'balance', false);
   expect((await issues(backend)).map((i) => i.code)).toEqual(['FILE_OVERWRITE']);
 });
 
@@ -61,7 +61,7 @@ test('ответы — копии: их правка не меняет данн�
 });
 
 test('предпросмотр не предлагает писать прокси-DLL в папку игры', async () => {
-  const plan = await createMockBackend('default', 0).previewCatalogMod('optiscaler', 'vanilla');
+  const plan = await createMockBackend('default', 0).previewCatalogMod('upscaler', 'vanilla');
   expect(plan.items.find((i) => i.role === 'proxy')).toMatchObject({ target: null });
 });
 
@@ -87,4 +87,21 @@ test('архив без выбранной папки не показывает 
   await expect(cancelled).rejects.toMatchObject({ code: 'CANCELLED' });
   const { modId } = await backend.installMod(id, request, () => {});
   expect((await backend.listMods()).find((m) => m.id === modId)?.name).toBe('Значки');
+});
+
+test('вторая основа не попадает в профиль, старая остаётся', async () => {
+  const backend = createMockBackend('default', 0);
+  await expect(
+    backend.setProfileMod('dusk', 'hollow-crown', 'hollow-crown@r7'),
+  ).rejects.toMatchObject({ code: 'OVERHAUL_BASE_CONFLICT' });
+  const { profiles } = await backend.listProfiles();
+  expect(profiles.find((p) => p.id === 'dusk')?.overhaul?.modId).toBe('duskfall');
+  expect(await backend.compareBases('dusk', 'hollow-crown@r7')).toMatchObject([
+    { code: 'MERGE_REQUIRED' },
+  ]);
+  const codes = (await issues(backend, 'dusk')).map((i) => i.code);
+  expect(codes).toContain('OVERHAUL_SAVE_ISOLATION_UNVERIFIED');
+  // Своё дополнение подходит, обычный мод рядом с основой не проверен.
+  expect(codes).toContain('OVERHAUL_ADDON_UNKNOWN');
+  expect(codes).not.toContain('OVERHAUL_ADDON_INCOMPATIBLE');
 });

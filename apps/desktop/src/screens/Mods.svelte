@@ -1,9 +1,12 @@
 <script lang="ts">
+  import Badge from '../components/Badge.svelte';
+  import BaseRow from '../components/BaseRow.svelte';
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
   import Empty from '../components/Empty.svelte';
   import Loader from '../components/Loader.svelte';
   import Locked from '../components/Locked.svelte';
+  import Menu from '../components/Menu.svelte';
   import ModTable from '../components/ModTable.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import Select from '../components/Select.svelte';
@@ -12,7 +15,7 @@
   import type { Id, Profile } from '../lib/api/types';
   import { app } from '../lib/app.svelte';
   import { t } from '../lib/i18n';
-  import { Layers, Plus, Search } from '../lib/icons';
+  import { Folder, FolderOpen, Layers, Plus, Search } from '../lib/icons';
   import { href } from '../lib/router.svelte';
 
   type Filter = keyof typeof t.mods.filters;
@@ -24,10 +27,18 @@
   const installed = $derived(app.mods.filter((m) => m.installed));
   const matches = (name: string) =>
     name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
+  /** Большие моды показаны все: каждый из них может стать основой новой сборки. */
+  const overhauls = $derived(filter === 'overhaul');
   const outside = $derived(
-    filter === 'all'
-      ? installed.filter((m) => matches(m.name) && !profile?.mods.some((p) => p.modId === m.id))
-      : [],
+    installed.filter(
+      (m) =>
+        matches(m.name) &&
+        (overhauls
+          ? m.kind === 'overhaul'
+          : filter === 'all' &&
+            m.id !== profile?.overhaul?.modId &&
+            !profile?.mods.some((p) => p.modId === m.id)),
+    ),
   );
 
   const load = async () => {
@@ -55,6 +66,15 @@
 
 <div class="stack">
   <PageHeader title={t.nav.mods} subtitle={t.mods.subtitle}>
+    <Menu
+      text={t.overhaul.open}
+      label={t.overhaul.open}
+      icon={Layers}
+      items={[
+        { label: t.overhaul.pickZip, icon: FolderOpen, run: () => void app.pickOverhaul(false) },
+        { label: t.overhaul.pickFolder, icon: Folder, run: () => void app.pickOverhaul(true) },
+      ]}
+    />
     <Button variant="primary" icon={Plus} href={href('browse')}>{t.mods.add}</Button>
   </PageHeader>
 
@@ -88,14 +108,21 @@
       />
     </div>
 
-    {#if profile}
+    {#if profile && !overhauls}
       {#key profile.id}
         <Loader {load}>
           {#snippet children(conflicts)}
             {const visible = $derived(filtered(profile, conflicts))}
             <section class="card">
+              {#if profile.overhaul && filter === 'all'}
+                <div class="base"><BaseRow base={profile.overhaul} /></div>
+              {/if}
               {#if !profile.mods.length}
-                <Empty icon={Layers} title={t.mods.emptyProfile} body={t.mods.emptyProfileBody} />
+                <Empty
+                  icon={Layers}
+                  title={profile.overhaul ? t.overhaul.noAddons : t.mods.emptyProfile}
+                  body={profile.overhaul ? t.overhaul.noAddonsBody : t.mods.emptyProfileBody}
+                />
               {:else if visible && !visible.size}
                 <Empty icon={Search} title={t.mods.emptyFilter} body={t.mods.emptyFilterBody}>
                   <Button
@@ -122,7 +149,7 @@
     {/if}
 
     {#if outside.length}
-      <h2>{t.mods.notInProfile}</h2>
+      <h2>{overhauls ? t.overhaul.library : t.mods.notInProfile}</h2>
       <ul class="outside">
         {#each outside as mod (mod.id)}
           <li class="card row">
@@ -131,21 +158,29 @@
               <a class="clamp" href={href('mods', mod.id)}>{mod.name}</a>
               <span class="small muted">{t.sources[mod.source]}, {mod.version}</span>
             </span>
-            <Button
-              small
-              icon={Plus}
-              disabled={!profile || !!app.sessionOf(profile.id)}
-              onclick={() =>
-                app.act(
-                  () => backend.setProfileMod(profileId, mod.id, mod.versions[0].id),
-                  app.changed(),
-                )}
-            >
-              {t.mods.addToProfile}
-            </Button>
+            {#if mod.kind !== 'ordinary' && mod.kind !== 'unknown'}
+              <Badge>{t.kinds[mod.kind]}</Badge>
+            {/if}
+            <span class={['row acts', { full: mod.kind === 'overhaul' }]}>
+              {#if mod.kind === 'overhaul'}
+                <Button small onclick={() => (app.building = mod)}>{app.buildLabel(mod.id)}</Button>
+              {/if}
+              <Button
+                small
+                icon={Plus}
+                disabled={!profile || !!app.sessionOf(profile.id)}
+                onclick={() => app.addMod(profileId, mod.id, mod.versions[0].id, app.changed())}
+              >
+                {t.mods.addToProfile}
+              </Button>
+            </span>
           </li>
         {/each}
       </ul>
+    {:else if overhauls}
+      <div class="card">
+        <Empty icon={Layers} title={t.overhaul.libraryEmpty} body={t.overhaul.libraryEmptyBody} />
+      </div>
     {/if}
   {/if}
 </div>
@@ -171,12 +206,17 @@
     height: 40px;
     padding-left: 42px;
   }
+  .base {
+    padding: var(--s3);
+  }
   .outside {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(460px, 1fr));
     gap: var(--s3);
   }
   .outside li {
+    flex-wrap: wrap;
+    align-content: start;
     padding: 10px 14px 10px 10px;
   }
   .outside a {
@@ -185,6 +225,12 @@
   }
   .outside a:hover {
     color: var(--gold-bright);
+  }
+  .acts {
+    flex-wrap: wrap;
+  }
+  .acts.full {
+    flex-basis: 100%;
   }
   .thumb {
     width: 48px;

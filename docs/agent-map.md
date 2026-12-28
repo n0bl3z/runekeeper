@@ -23,6 +23,8 @@
 | `docs/adr/0001-me3.md`, `docs/testing/` | проверка релиза A02, протокол A03 и матрица совместимости |
 | `apps/desktop/src-tauri/src/core.rs` | операции приложения поверх crates, без Tauri: игра, профили, моды, диагностика |
 | `apps/desktop/src-tauri/src/play.rs` | то же для ME3, запуска, сессий, лога и копий сохранений |
+| `apps/desktop/src-tauri/src/overhaul.rs` | мастер большого мода, сборка из установленного, назначение, цель дополнения, сравнение основ, причины из манифеста |
+| `apps/desktop/src-tauri/src/tests/overhaul.rs` | то же на вымышленных релизах; их же берёт gate |
 | `apps/desktop/src-tauri/src/engine.rs` | адрес, хеш, загрузка и распаковка закреплённой ME3 |
 | `apps/desktop/src-tauri/src/commands.rs` | команды, события, системный диалог, открытие ядра |
 | `apps/desktop/src-tauri/src/views.rs`, `settings.rs` | ответы команд; `config/settings.json` |
@@ -40,7 +42,7 @@
 | `apps/desktop/src/lib/i18n/ru.ts` | все строки интерфейса |
 | `apps/desktop/src/styles/tokens.css` | цвета, кегли, отступы |
 | `apps/desktop/e2e/ui.mjs` | проверка собранного UI в Chromium и снимки |
-| `apps/desktop/e2e/gate.py` | gate MVP и сбои: release-сборка под Xvfb в песочнице |
+| `apps/desktop/e2e/gate.py` | gate MVP, сбои и большие моды (`overhaul`): release-сборка под Xvfb в песочнице |
 | `docs/DESIGN.md`, `docs/ui-screenshots/` | правила дизайна и снимки экранов |
 | `.github/workflows/ci.yml` | UI и Rust на Linux и Windows; ещё не запускался |
 | `docs/ui-reference/` | макеты; не менять |
@@ -152,33 +154,42 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 
 ## O01
 
-Будущие команды Tauri для мастера и профилей после B06. В этом срезе есть только Rust API. Имена полей ниже даны для DTO интерфейса, для `Classification` и `AddonTarget` потребуется преобразование snake_case в camelCase.
+Подключено к приложению. Команды Tauri — в `commands.rs`, работа — в `src-tauri/src/overhaul.rs`, экраны — `BaseRow`, `BaseConflictDialog`, `BuildDialog`, `ModPurpose`. Ниже — контракт ядра и то, чем команда от него отличается.
 
 | Команда | Ядро и данные для UI |
 |---|---|
-| `list_mods`, `classify_mod(modId, contentKind, basis)` | `Storage::mods` возвращает `Mod.classification`. Для ручного выбора вызвать `Storage::classify_mod` с `Provenance { source: Evidence::User, basis }`. Автор и рецепт задаются доверенным источником в ядре. Предупредить, что подтверждённую основу нельзя понизить до обычного мода. |
-| `create_overhaul_profile(name, installationId, runtimeId, modId, versionId, engineVersionId)` | Взять точную версию из `db.mod_versions(mod_id)`, вызвать `Profile::new_overhaul`, закрепить движок и вызвать `db.save_profile`. Без проверенной стратегии выбирать `ImportOnly`. Вернуть новый ID. Импорт B03 сам класс не определяет. |
+| `list_mods`, `classify_mod(modId, kind)` | `Storage::mods` возвращает `Mod.classification`. Для ручного выбора вызвать `Storage::classify_mod` с `Provenance { source: Evidence::User, basis }`. Автор и рецепт задаются доверенным источником в ядре. Подтверждённую основу нельзя понизить до обычного мода, окно предупреждает об этом. Мод из обычных профилей основой не станет: `MOD_IN_PROFILES` со списком. |
+| `create_overhaul_profile(input)`: `name`, `installationId`, `runtimeId`, `modId`, `versionId` | Взять точную версию из `db.mod_versions(mod_id)`, вызвать `Profile::new_overhaul`, закрепить движок и вызвать `db.save_profile`. Без проверенной стратегии выбирать `ImportOnly`. Вернуть новый ID. Импорт B03 сам класс не определяет. Состав и приватные настройки берутся у профиля с той же версией. Если он удалён, `OVERHAUL_SOURCE_REQUIRED`: нужен повторный импорт источника. |
 | `list_profiles`, `clone_profile`, `set_load_order`, `set_mod_enabled` | `db.profile_views()` добавляет `profileKind` и `overhaul: null \| { modId, versionId, launchStrategy }`. Для отдельной строки «Основа сборки» взять название и версию из библиотеки по обоим ID. В `mods` и порядок входят только редактируемые строки. `clone_profile` оставляет ту же основу. |
-| `get_addon_target(versionId)`, `set_addon_target(versionId, target)` | `db.addon_target` и `db.set_addon_target`. Поля цели — `modId`, `versionIds`, `conditions`, `provenance`. Пустой список версий или непроверенное условие не подтверждают совместимость. |
+| `list_mods` → `versions[].addonTarget`, `set_addon_target(versionId, target)` | `db.addon_target` и `db.set_addon_target`. Окно передаёт `modId` и `versionIds`, основание ставит ядро. Пустой список версий или непроверенное условие не подтверждают совместимость. |
 | `analyze_profile`, `preflight`, `start_session` | Предпросмотр через `db.analyze_profile`, затем повторная проверка при сохранении и запуске. Отображать все замечания. Для Overhaul `separateSave: false` означает отсутствие подтверждения, доступ к Vanilla закрыт. Не предлагать первое копирование сейва. |
 
 - Виды профиля — `vanilla`, `modded_vanilla`, `overhaul`. Стратегии — `me3_managed`, `me2_managed_legacy`, `import_only`. Назначения модов перечислены в `er-core/src/model.rs` (`ContentKind`).
-- При `OVERHAUL_BASE_CONFLICT` у ошибки есть `action: "create_separate_profile"`, у `Check` также есть `actions`. Сохранить выбранную версию для кнопки «Создать отдельный профиль». Старый профиль не менять.
+- При `OVERHAUL_BASE_CONFLICT` у ошибки есть `action: "create_separate_profile"`, у `Check` также есть `actions`. Любое добавление мода идёт через `app.addMod`: этот код открывает `BaseConflictDialog`, старый профиль не меняется. `compare_bases(profileId, versionId)` показывает общие файлы двух основ.
 - `OVERHAUL_ADDON_INCOMPATIBLE` блокирует запуск. `OVERHAUL_ADDON_UNKNOWN` — предупреждение. Для непроверенного дополнения вне сборки запуск закрывает `OVERHAUL_ADDON_TEST_REQUIRED`. Отсутствие замечаний не доказывает совместимость.
 - `OVERHAUL_SAVE_ISOLATION_UNVERIFIED` блокирует любой Overhaul в O01, `OVERHAUL_MANAGED_LAUNCH_UNSUPPORTED` дополнительно объясняет отказ для Legacy и Import Only. Включать Play только при наличии плана.
 - Код и тесты — `crates/er-core/src/overhaul.rs`, `crates/er-storage/{src,tests}/overhaul.rs`, `crates/er-storage/migrations/0005_overhaul.sql`, `crates/er-launch/src/input.rs`, `crates/er-launch/tests/{profile_input,session}.rs`.
 
 ## O02
 
-Контракт для будущих команд Tauri. В этом срезе реализованы Rust API `er_providers::managed` и DTO `er_core::managed`. На границе IPC преобразовать snake_case в camelCase. Держать `Inspection`, `Review` и `InstallPlan` на стороне Rust по одноразовым ID. Не принимать из WebView произвольный путь, итоговый манифест, статус проверки или разрешение запуска.
+Подключено к приложению: `src-tauri/src/overhaul.rs`, мастер — `OverhaulDialog.svelte`, дерево — `SourceTree.svelte`, манифест и слои настроек — `ManifestView.svelte` и `SettingsLayers.svelte`. `Inspection` и `InstallPlan` живут в Rust по номеру источника. Путь, итоговый манифест, статус проверки и разрешение запуска из WebView не принимаются.
 
-| Предлагаемая команда | Вызов и результат |
+| Команда | Что делает |
 |---|---|
-| `inspect_overhaul(sourceId)` | По выбору файла ZIP или каталога вызвать `inspect(ws, path, limits, progress)` в `spawn_blocking`. Из `inventory()` показать дерево, SHA-256, объём, свободное место до распаковки, исключённые исполняемые файлы, кандидатов и причины отказа. `ControlFlow::Break` отменяет операцию. |
-| `review_overhaul(id, release, variant)` | Подставить хеш снимка в `Release`, для local использовать постоянный UUID мода. Загрузить `RecipeRegistry::open(ws)`. Передать в `Inspection::review` проверенные признаки источника и путь выбранного варианта из дерева. Если профилей несколько, запросить выбор до вызова. Показать `assessment`, `selected`, `lookup`, `differences` и `draft`. Даже при высокой уверенности нужен выбор пользователя. |
-| `plan_overhaul(id, recipe, overrides, installationId, runtimeId, engineVersionId)` | Выбрать компоненты в `Review::draft()`, включая корни относительно источника (`.` для корня всего пакета), пути относительно источника, зависимости, условия и политику сейва. Загрузить `Environment::load` из БД. Для `Review::plan` выделить блокирующий поток. Настройки имеют форму `{ "dir/config.ini": { "section.key": 3 } }`. Показать `InstallPlan::manifest()`, порядок, прогноз перекрытий, исключения, происхождение значений, все блокировки. После ошибки потреблённого дескриптора заново открыть источник. |
-| `confirm_overhaul(id, modName, profileName, basis)` | Только при подтверждении класса вызвать `InstallPlan::install(db, mod_name, profile_name, basis)`. Вернутся профиль, версия, признак повторного использования и манифест. Отмена до установки освобождает дескриптор и staging. При старте вызывать общий `er_providers::recover`. |
-| `preview_recipe(fileId)`, `save_recipe(id)` | Внешний JSON до 4 МиБ пропустить через `RecipeRegistry::preview`. После подтверждения сохранить проверенный DTO или `Installed.manifest.recipe` через `RecipeRegistry::save`, затем заново открыть реестр. Новая редакция требует нового `recipe_version`. |
+| `pick_overhaul(folder)` | Системный диалог ZIP или папки, ответ — номер источника. |
+| `inspect_overhaul(id)` | `managed::inspect` в `spawn_blocking`, ход в `task/progress`, отмена через `cancel_task`. Отдаёт хеш, размеры, исключённые программы, варианты автора, рецепты с этим хешем (`RecipeRegistry::by_hash`) и уже установленные версии. |
+| `list_overhaul_folder(id, folder)` | Одна папка дерева: подпапки с размерами и файлы с подходящей ролью. |
+| `review_overhaul(id, choice)` | `choice`: `recipe`, `modId`, `version`, `variant`. Релиз собирает ядро. Для нового мода берётся UUID источника, для версии существующего — его провайдер и ID, для рецепта — его точный релиз. |
+| `plan_overhaul(id, request)` | Разметка, требования, настройки, установка и среда → манифест. Точный рецепт из окна не меняется: принимаются только `overrides`. Вызывать можно сколько угодно раз. |
+| `confirm_overhaul(id, request)` | `InstallPlan::install`, затем запись рецепта. Сбой записи рецепта сборку не отменяет и приходит в `notices`. |
+| `discard_overhaul(id)` | Закрывает мастер и удаляет временный снимок. |
+| `get_overhaul(profileId)` | Манифест готовой сборки. `null` — основу назначили вручную. |
+
+- **Копия `Inspection`** делит один снимок, поэтому ошибка или правка настроек не распаковывает источник заново. Перед `install` остальные копии нужно отпустить, иначе отказ.
+- **После неудачной установки** источник осматривается ещё раз: `OVERHAUL_NOT_INSPECTED`.
+- **Причины из `blockers`** превращает в замечания `explain()`. Версия игры, среда и ME3 сверяются с текущими настройками профиля, а не с теми, что были при создании.
+- **Диагностика:** раздел `overhaul` есть только у профиля с основой. Изоляция сейва показана в «Сохранениях», дополнения — в «Зависимостях», две основы — в «Конфликтах».
+- **Чужой рецепт из файла** импортировать пока нельзя: `RecipeRegistry::preview` к приложению не подключён.
 
 `OVERHAUL_VARIANT_REQUIRED` требует выбора профиля. `OVERHAUL_CONFIG_CONFLICT` и `OVERHAUL_SETTING_CONFLICT` блокируют установку с этим выбором. `ARCHIVE_CHANGED` требует повторного осмотра. Для изменённого релиза `Lookup::Outdated` запрещает автоматическое применение. Даже при `configured` план установки может иметь `import_only`. Для Play по-прежнему требуется разрешающий результат `er_launch::prepare_launch`. На O02 у глобальной основы его нет.
 
