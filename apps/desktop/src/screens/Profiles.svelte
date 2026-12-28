@@ -71,8 +71,7 @@
           {
             label: t.profiles.makeActive,
             icon: Power,
-            run: () =>
-              void app.act(() => backend.setActiveProfile(profile.id), t.common.demoChanged),
+            run: () => void app.act(() => backend.setActiveProfile(profile.id), app.changed()),
           },
         ]),
     { label: t.profiles.clone, icon: Files, run: () => void clone(profile) },
@@ -172,14 +171,18 @@
                 {#each selected.history as snapshot (snapshot.id)}
                   <li class="row">
                     <span class="grow">
-                      <strong>{t.profiles.reasons[snapshot.reason]}</strong>
+                      <strong>
+                        {snapshot.reason
+                          ? t.profiles.reasons[snapshot.reason]
+                          : t.profiles.snapshot}
+                      </strong>
                       <span class="small muted">
                         {formatDateTime(snapshot.createdAt)}, {t.common.nMods(snapshot.modCount)}
                       </span>
                     </span>
                     <Button small icon={History} feature="rollback">{t.profiles.rollback}</Button>
                   </li>
-                {/each}
+                {:else}<li class="muted">{t.profiles.noHistory}</li>{/each}
               </ol>
             {/if}
           {/key}
@@ -197,10 +200,7 @@
             checked={selected.separateSave}
             label={t.profiles.separateSave}
             onchange={(separateSave) =>
-              app.act(
-                () => backend.updateProfile(selected.id, { separateSave }),
-                t.common.demoChanged,
-              )}
+              app.act(() => backend.updateProfile(selected.id, { separateSave }), app.changed())}
           />
         </div>
       </section>

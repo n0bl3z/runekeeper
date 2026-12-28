@@ -39,7 +39,8 @@
       const mod = app.mod(id);
       const entry = profile.mods.find((m) => m.modId === id);
       if (!mod || !entry || (visible && !visible.has(id))) return [];
-      return [{ mod, enabled: entry.enabled, position: i + 1 }];
+      const version = mod.versions.find((v) => v.id === entry.versionId)?.label ?? mod.version;
+      return [{ mod, version, enabled: entry.enabled, position: i + 1 }];
     }),
   );
 
@@ -116,7 +117,7 @@
     </tr>
   </thead>
   <tbody bind:this={body}>
-    {#each rows as { mod, enabled, position } (mod.id)}
+    {#each rows as { mod, version, enabled, position } (mod.id)}
       {const shift = $derived(
         dragging && target === position - 1 ? target - order.indexOf(dragging) : 0,
       )}
@@ -169,7 +170,7 @@
             {/if}
           </div>
         </td>
-        <td class="ver muted"><span class="clamp" title={mod.version}>{mod.version}</span></td>
+        <td class="ver muted"><span class="clamp" title={version}>{version}</span></td>
         {#if detailed}
           <td class="deps muted">{mod.dependencies.length}</td>
           <td class="compat">

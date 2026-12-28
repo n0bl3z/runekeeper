@@ -68,7 +68,7 @@
   <PageHeader title={t.nav.downloads} subtitle={t.downloads.subtitle}>
     <Button feature="downloads">{t.downloads.clear}</Button>
   </PageHeader>
-  <Notice tone="locked">{t.downloads.notice}</Notice>
+  <Notice tone="locked">{app.info?.demo ? t.downloads.notice : t.downloads.noticeLocked}</Notice>
   <Loader load={() => backend.listDownloads()}>
     {#snippet children(items)}
       {#if items.length}

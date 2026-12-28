@@ -42,6 +42,16 @@ const screens = [
   ['mod-long-name', '#/mods/community-fixes'],
   ['dialog-install', '#/browse', click('Установить…')],
   ['dialog-launch', '#/home', click('Играть')],
+  [
+    'dialog-import',
+    '#/browse',
+    async (page) => {
+      await click('Локальные', 'tab')(page);
+      await click('Выбрать архив')(page);
+      await page.getByLabel('Папка с файлами игры').selectOption('Обычный');
+      await page.getByText('Пересечения с профилем').waitFor();
+    },
+  ],
   ['dialog-create-profile', '#/profiles', click('Создать профиль')],
   [
     'dialog-delete',

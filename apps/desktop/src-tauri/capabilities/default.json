@@ -1,13 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Только кнопки и перетаскивание своей шапки окна. Новое разрешение добавляется вместе с командой, которой оно нужно.",
+  "description": "Кнопки и перетаскивание своей шапки окна, подписка на события ядра. Файловый диалог открывает Rust, разрешения ему не нужны. Новое разрешение добавляется вместе с командой, которой оно нужно.",
   "windows": ["main"],
   "permissions": [
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-internal-toggle-maximize",
     "core:window:allow-close",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

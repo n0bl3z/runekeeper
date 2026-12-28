@@ -39,6 +39,7 @@
   const profile = $derived(app.active);
   const installation = $derived(app.installations.find((i) => i.id === profile?.installationId));
   const runtime = $derived(app.runtimes.find((r) => r.id === profile?.runtimeId));
+  const engine = $derived(profile?.engineVersion ?? t.common.notSelected);
   const enabled = $derived(
     profile?.mods.filter((m) => m.enabled).flatMap((m) => app.mod(m.modId) ?? []) ?? [],
   );
@@ -53,7 +54,9 @@
       checks,
       blocked: issues.some((i) => i.severity === 'blocker'),
       warnings: issues.filter((i) => i.severity === 'warning').length,
-      conflicts: checks.find((c) => c.id === 'conflicts')?.issues.length ?? 0,
+      conflicts:
+        checks.find((c) => c.id === 'conflicts')?.issues.filter((i) => i.severity !== 'info')
+          .length ?? 0,
       backups: backups.filter((b) => b.profileId === id).length,
     };
   };
@@ -79,7 +82,8 @@
             <div class="copy">
               <h2 class="clamp" title={profile.name}>{profile.name}</h2>
               <p>
-                Elden Ring {installation?.gameVersion} · ME3 {profile.engineVersion} · {runtime?.name}
+                Elden Ring {installation?.gameVersion ?? ''} · ME3 {engine} · {runtime?.name ??
+                  t.common.unknown}
               </p>
               <div class="row wrap">
                 {#if state.blocked}
@@ -108,10 +112,7 @@
               value={profile.installationId}
               options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
               onchange={(installationId) =>
-                app.act(
-                  () => backend.updateProfile(profile.id, { installationId }),
-                  t.common.demoChanged,
-                )}
+                app.act(() => backend.updateProfile(profile.id, { installationId }), app.changed())}
             />
             <div class="fact">
               <span class="small muted">{t.home.status}</span>
@@ -130,11 +131,11 @@
               icon={Layers}
               value={profile.id}
               options={app.profiles.map((p) => ({ value: p.id, label: p.name }))}
-              onchange={(id) => app.act(() => backend.setActiveProfile(id), t.common.demoChanged)}
+              onchange={(id) => app.act(() => backend.setActiveProfile(id), app.changed())}
             />
             <div class="fact">
               <span class="small muted">{t.home.engine}</span>
-              <span class="row"><Gamepad size={19} />ME3 {profile.engineVersion}</span>
+              <span class="row"><Gamepad size={19} />ME3 {engine}</span>
             </div>
           </section>
 

@@ -31,7 +31,8 @@
 
   const load = async () => {
     const checks = profileId ? await backend.analyzeProfile(profileId) : [];
-    return new Set(checks.find((c) => c.id === 'conflicts')?.issues.flatMap((i) => i.modIds));
+    const conflicts = checks.find((c) => c.id === 'conflicts')?.issues ?? [];
+    return new Set(conflicts.filter((i) => i.severity !== 'info').flatMap((i) => i.modIds));
   };
 
   function filtered(p: Profile, conflicts: Set<Id>) {
@@ -127,7 +128,18 @@
               <a class="clamp" href={href('mods', mod.id)}>{mod.name}</a>
               <span class="small muted">{t.sources[mod.source]}, {mod.version}</span>
             </span>
-            <Button small icon={Plus} feature="install">{t.mods.addToProfile}</Button>
+            <Button
+              small
+              icon={Plus}
+              disabled={!profile}
+              onclick={() =>
+                app.act(
+                  () => backend.setProfileMod(profileId, mod.id, mod.versions[0].id),
+                  app.changed(),
+                )}
+            >
+              {t.mods.addToProfile}
+            </Button>
           </li>
         {/each}
       </ul>
