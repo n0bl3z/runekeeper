@@ -77,6 +77,30 @@ const screens = [
       await page.getByLabel('Что вернуть').waitFor();
     },
   ],
+  [
+    'dialog-remove-snapshot-current',
+    '#/profiles',
+    async (page) => {
+      await click('История', 'tab')(page);
+      await page
+        .getByRole('button', { name: /Удалить текущий снимок/ })
+        .first()
+        .click();
+      await page.getByText('Нельзя удалить снимок текущей сборки').waitFor();
+    },
+  ],
+  [
+    'dialog-remove-snapshot',
+    '#/profiles',
+    async (page) => {
+      await click('История', 'tab')(page);
+      await page
+        .getByRole('button', { name: /^Удалить снимок / })
+        .first()
+        .click();
+      await page.getByText('Большой ребаланс').waitFor();
+    },
+  ],
   ['dialog-remove-used', '#/mods/balance', click('Удалить версию 2.0.3…')],
   ['dialog-remove-version', '#/mods/map-marks', click('Удалить версию 1.0…')],
   [

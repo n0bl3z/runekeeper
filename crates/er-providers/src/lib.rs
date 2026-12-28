@@ -7,7 +7,7 @@ pub mod managed;
 
 pub use archive::{ArchiveEntry, ArchiveFormat, Limits, Progress, Stage};
 pub use import::{
-    Cleanup, ImportPreview, ImportRequest, Outcome, Target, clean_staging, import, preview,
-    recover, remove_version, verify_version,
+    Cleanup, ImportPreview, ImportRequest, Outcome, Target, clean_staging, import,
+    plan_snapshot_removal, preview, recover, remove_snapshot, remove_version, verify_version,
 };
 pub use layout::{Layout, LayoutChoice, Notice, PlannedFile, role as file_role};

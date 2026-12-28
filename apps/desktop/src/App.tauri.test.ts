@@ -75,7 +75,16 @@ beforeEach(async () => {
     get_app_info: () => ({
       version: '0.1.0',
       platform: 'Linux',
-      features: ['install', 'filePicker', 'launch', 'saves', 'engine', 'logs', 'folderImport'],
+      features: [
+        'install',
+        'filePicker',
+        'launch',
+        'saves',
+        'engine',
+        'logs',
+        'folderImport',
+        'snapshotRemoval',
+      ],
       recovered: 0,
       notices: [],
       finished: [],
@@ -1142,4 +1151,71 @@ test('во время проверочного запуска оценка, со
   location.hash = '#/mods/m1';
   await see(t.deps.lockedByCheck);
   expect(button(t.deps.add).disabled).toBe(true);
+});
+
+test('история профиля: текущий снимок закрыт, удаление старого показывает освободившиеся версии и размер', async () => {
+  const history = [
+    { id: 's-cur', createdAt: '2026-12-28T10:00:00Z', modCount: 1, current: true },
+    { id: 's-old', createdAt: '2026-12-27T10:00:00Z', modCount: 1, current: false },
+  ];
+  commands.list_profiles = () => ({
+    profiles: [{ ...profile, history }],
+    activeId: 'p1',
+  });
+  commands.plan_snapshot_removal = ({ snapshotId }) =>
+    snapshotId === 's-cur'
+      ? {
+          id: 'sp-cur',
+          removable: false,
+          blocker: issue('SNAPSHOT_IS_CURRENT', 'blocker'),
+          freedVersions: [],
+          freedBytes: 0,
+        }
+      : {
+          id: 'sp-old',
+          removable: true,
+          blocker: null,
+          freedVersions: [
+            { modId: 'm1', versionId: 'v0', name: 'Первый мод', label: '0.9', sizeBytes: 4096 },
+          ],
+          freedBytes: 4096,
+        };
+  commands.remove_snapshot = () => {
+    history.splice(1, 1);
+    return {
+      freedVersions: [
+        { modId: 'm1', versionId: 'v0', name: 'Первый мод', label: '0.9', sizeBytes: 4096 },
+      ],
+      freedBytes: 4096,
+      stuck: null,
+    };
+  };
+
+  location.hash = '#/profiles/p1';
+  open();
+  await see('Первый мод');
+  button(t.profiles.tabs.history).click();
+  await see(t.profiles.currentSnapshot);
+
+  const buttons = () => [...document.querySelectorAll<HTMLButtonElement>('.history button.danger')];
+  const confirmBtn = () =>
+    [...document.querySelectorAll<HTMLButtonElement>('dialog footer button')].at(-1)!;
+
+  // 1. Попытка удалить текущий снимок: объяснение и заблокированная кнопка.
+  buttons()[0].click();
+  await see(t.doctor.issues.SNAPSHOT_IS_CURRENT.title());
+  expect(confirmBtn().disabled).toBe(true);
+  button(t.common.cancel).click();
+  expect(calls.some(([c]) => c === 'remove_snapshot')).toBe(false);
+
+  // 2. Удаление старого снимка: до подтверждения видны версия, размер и сохранность файлов и сессий.
+  buttons()[1].click();
+  await see(t.profiles.removeSnapshotBody);
+  await see('0.9');
+  expect(text()).toContain(t.profiles.removeSnapshotKeepFiles);
+  expect(calls.some(([c]) => c === 'remove_snapshot')).toBe(false);
+  confirmBtn().click();
+  await see(t.profiles.snapshotFreedHint);
+  expect(calls).toContainEqual(['remove_snapshot', { planId: 'sp-old' }]);
+  expect(document.querySelector('.freed a')?.getAttribute('href')).toBe('#/mods/m1');
 });

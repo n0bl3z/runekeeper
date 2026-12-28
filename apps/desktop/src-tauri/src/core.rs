@@ -20,7 +20,7 @@ use er_providers::{
     ImportPreview, ImportRequest, LayoutChoice, Limits, Outcome, Progress, Target, clean_staging,
     import, preview,
 };
-use er_storage::{Integrity, Locations, RemovalPlan, Storage, Workspace};
+use er_storage::{Integrity, Locations, RemovalPlan, SnapshotRemovalPlan, Storage, Workspace};
 use serde::Deserialize;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -55,6 +55,7 @@ pub struct Core {
     pub(crate) sources_open: Mutex<HashMap<Uuid, Arc<Source>>>,
     pub(crate) change_plan: Shown<VersionPlan>,
     pub(crate) removal_plan: Shown<(RemovalPlan, Integrity)>,
+    pub(crate) snapshot_removal_plan: Shown<SnapshotRemovalPlan>,
     pub(crate) report: Shown<String>,
     /// Показанный рецепт из чужого файла.
     pub(crate) recipe: Shown<Recipe>,
@@ -287,6 +288,7 @@ impl Core {
             sources_open: Default::default(),
             change_plan: Default::default(),
             removal_plan: Default::default(),
+            snapshot_removal_plan: Default::default(),
             report: Default::default(),
             recipe: Default::default(),
             last_report: Default::default(),

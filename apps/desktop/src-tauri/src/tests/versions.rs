@@ -373,3 +373,137 @@ async fn base_is_updated_from_a_build_and_repaired_from_its_source() {
     let plan = core.plan_change(first.profile_id, set(), quiet).await;
     assert_eq!(code(plan), "OVERHAUL_BUILD_REQUIRED");
 }
+
+#[tokio::test]
+async fn snapshot_removal_keeps_sessions_and_account_frees_versions_and_cleans_old_runtime_slots() {
+    use er_core::managed::Scalar;
+    use er_storage::{SessionRecord, SessionStatus};
+
+    let two = two().await;
+    let core = &two.core;
+    // Обновляем мод 1.0 -> 2.0: создаётся снимок со старой версией 1.0.
+    switch(core, two.profile, two.item, two.new).await;
+    let old_snap = core.db.snapshots(two.profile).await.unwrap()[0].id;
+    let cur_snap = core.db.create_snapshot(two.profile).await.unwrap().id;
+
+    // Привязываем завершённую сессию с выбранным аккаунтом к старому снимку.
+    let game_id = core.db.profile(two.profile).await.unwrap().installation_id;
+    let mut rec = SessionRecord {
+        id: Uuid::new_v4(),
+        profile_id: two.profile,
+        installation_id: game_id,
+        snapshot_id: Some(old_snap),
+        account_ref: Some("acct-deadbeefcafe1234".into()),
+        status: SessionStatus::Preflight,
+        started_at: 100,
+        launched_at: Some(101),
+        ended_at: Some(150),
+        error_code: None,
+        exit_code: Some(0),
+        launcher: None,
+        game: None,
+        backup_before: None,
+        backup_after: None,
+    };
+    core.db.add_session(&rec).await.unwrap();
+    rec.status = SessionStatus::Completed;
+    core.db.update_session(&rec).await.unwrap();
+    assert_eq!(
+        core.last_account(two.profile).await.unwrap().as_deref(),
+        Some("acct-deadbeefcafe1234")
+    );
+
+    // Текущий снимок помечен в истории и закрыт от удаления.
+    let views = core.profiles().await.unwrap().profiles;
+    let own = views.iter().find(|p| p.id == two.profile).unwrap();
+    assert!(
+        own.history
+            .iter()
+            .find(|s| s.id == cur_snap)
+            .unwrap()
+            .current
+    );
+    assert!(
+        !own.history
+            .iter()
+            .find(|s| s.id == old_snap)
+            .unwrap()
+            .current
+    );
+    let blocked = core
+        .plan_snapshot_removal(two.profile, cur_snap)
+        .await
+        .unwrap();
+    assert!(!blocked.removable);
+    assert_eq!(blocked.blocker.unwrap().code, "SNAPSHOT_IS_CURRENT");
+    assert_eq!(
+        code(core.remove_snapshot(blocked.id).await),
+        "SNAPSHOT_IS_CURRENT"
+    );
+
+    // Старый снимок освобождает версию 1.0 (3 байта в трёх файлах), но файлы на диске не стирает.
+    let plan = core
+        .plan_snapshot_removal(two.profile, old_snap)
+        .await
+        .unwrap();
+    assert!(plan.removable && plan.blocker.is_none());
+    assert_eq!(plan.freed_bytes, 3);
+    assert_eq!(plan.freed_versions[0].version_id, two.old);
+    assert_eq!(plan.freed_versions[0].label, "1.0");
+
+    let removed = core.remove_snapshot(plan.id).await.unwrap();
+    assert!(removed.stuck.is_none());
+    assert_eq!(removed.freed_bytes, 3);
+    assert_eq!(removed.freed_versions[0].version_id, two.old);
+    assert_eq!(code(core.remove_snapshot(plan.id).await), "PLAN_EXPIRED");
+    // Файлы версии 1.0 остались на месте, но теперь она доступна для обычного удаления.
+    assert!(two.folder(two.old).join("package/parts/x").is_file());
+    assert!(core.plan_removal(two.old, quiet).await.unwrap().removable);
+    // История сессий и выбранный аккаунт сохранились.
+    assert_eq!(core.db.sessions(two.profile).await.unwrap().len(), 1);
+    assert_eq!(
+        core.last_account(two.profile).await.unwrap().as_deref(),
+        Some("acct-deadbeefcafe1234")
+    );
+
+    // Для управляемой основы вместе со старым снимком убирается и неиспользуемый слот runtime-*.
+    let built = super::overhaul::duskfall(core, &two.fixture, "Сборка Заката").await;
+
+    let first_dir = er_providers::managed::config_dir(
+        &core.workspace,
+        &core.db.profile(built.profile_id).await.unwrap(),
+    )
+    .unwrap();
+    assert!(first_dir.is_dir());
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "Duskfall/content/settings.ini".into(),
+        std::collections::BTreeMap::from([("game.scale".into(), Scalar::Float(2.0))]),
+    );
+    let changed = core
+        .configure_overhaul(built.profile_id, overrides)
+        .await
+        .unwrap();
+    assert!(changed.changed);
+    let second_dir = er_providers::managed::config_dir(
+        &core.workspace,
+        &core.db.profile(built.profile_id).await.unwrap(),
+    )
+    .unwrap();
+    assert_ne!(first_dir, second_dir);
+    assert!(first_dir.is_dir() && second_dir.is_dir());
+
+    let old_base_snap = core.db.snapshots(built.profile_id).await.unwrap()[0].id;
+    let base_plan = core
+        .plan_snapshot_removal(built.profile_id, old_base_snap)
+        .await
+        .unwrap();
+    assert!(base_plan.removable);
+    // Та же версия основы ещё активна в профиле, поэтому свободных версий нет, а старый слот убирается.
+    assert!(base_plan.freed_versions.is_empty());
+    core.remove_snapshot(base_plan.id).await.unwrap();
+    assert!(!first_dir.exists());
+    assert!(second_dir.is_dir());
+    let checks = core.analyze_profile(built.profile_id, quiet).await.unwrap();
+    assert!(!codes(&checks, "overhaul").contains(&"OVERHAUL_CONFIG_DRIFT"));
+}

@@ -37,6 +37,7 @@ import {
   type RecipePreview,
   type DependencyInput,
   type DependencyStep,
+  type FreedVersion,
 } from './types';
 
 /** Состояния, которые можно открыть адресом ?demo=… или из Настроек. */
@@ -71,6 +72,7 @@ const available: Feature[] = [
   'engine',
   'logs',
   'rollback',
+  'snapshotRemoval',
   'report',
   'folderImport',
   'safeMode',
@@ -432,11 +434,18 @@ const sample: Archive = {
 };
 const sampleFiles = ['menu/02_120_worldmap.gfx', 'menu/hi/01_common.tpf.dcx'];
 
-const snap = (id: string, hours: number, reason: Snapshot['reason'], modCount: number) => ({
+const snap = (
+  id: string,
+  hours: number,
+  reason: Snapshot['reason'],
+  modCount: number,
+  current = false,
+): Snapshot => ({
   id,
   createdAt: ago(hours),
   reason,
   modCount,
+  current,
 });
 
 const entry = (modId: Id, enabled: boolean) => ({
@@ -994,6 +1003,13 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
   let nextChange: { id: Id; profileId: Id; mods: Profile['mods'] } | null = null;
   let runs = scenario === 'safe-mode' ? demoChecks() : [];
   let nextRemoval: { id: Id; versionId: Id } | null = null;
+  let nextSnapshotRemoval: {
+    id: Id;
+    profileId: Id;
+    snapshotId: Id;
+    freedVersions: FreedVersion[];
+    freedBytes: number;
+  } | null = null;
   const damaged = new Set(blank ? [] : [versionId('balance', '2.0.3')]);
   let leftovers = blank ? [] : demoLeftovers();
   /** Состав сборки в снимках. У снимков из примера его задаёт savedMods. */
@@ -1025,15 +1041,30 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       createdAt: profile.updatedAt,
       reason,
       modCount: profile.mods.length,
+      current: true,
     });
   };
   const savedMods = (profile: Profile, snapshotId: Id): Profile['mods'] => {
     if (saved[snapshotId]) return saved[snapshotId];
+    const found = profile.history.find((s) => s.id === snapshotId);
+    if (found?.reason === 'created' && found.modCount === 0 && profile.mods.length > 0) return [];
     // Снимок s2 сделан до обновления одного мода, остальные совпадают с нынешней сборкой.
     const mods = structuredClone(profile.mods);
     if (snapshotId === 's2')
       for (const m of mods) if (m.modId === 'balance') m.versionId = versionId('balance', '2.0.3');
     return mods;
+  };
+  const isCurrentSnap = (profile: Profile, snapshot: Snapshot): boolean => {
+    const old = savedMods(profile, snapshot.id);
+    return (
+      old.length === profile.mods.length &&
+      old.every(
+        (m, i) =>
+          m.modId === profile.mods[i]?.modId &&
+          m.versionId === profile.mods[i]?.versionId &&
+          m.enabled === profile.mods[i]?.enabled,
+      )
+    );
   };
   const versionOf = (id: Id) => mods.flatMap((m) => m.versions).find((v) => v.id === id);
   const plan = (mod: DemoMod, profileId: Id | null): InstallPlan => {
@@ -1186,7 +1217,14 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         status: runtimes.find((r) => r.id === runtimeId)?.status ?? 'missing',
         issues: [],
       })),
-    listProfiles: () => reply(() => ({ profiles, activeId })),
+    listProfiles: () =>
+      reply(() => ({
+        profiles: profiles.map((p) => ({
+          ...p,
+          history: p.history.map((s) => ({ ...s, current: isCurrentSnap(p, s) })),
+        })),
+        activeId,
+      })),
     createProfile: (input) =>
       reply(() => {
         const profile: Profile = {
@@ -1493,6 +1531,95 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           return versions.length ? { ...m, versions, version: versions[0].label } : [];
         });
         return null;
+      }),
+    planSnapshotRemoval: (profileId, snapshotId) =>
+      reply(() => {
+        const profile = find(profileId);
+        const snapshot = profile.history.find((s) => s.id === snapshotId);
+        if (!snapshot) throw new BackendError('NOT_FOUND', `snapshot ${snapshotId}`);
+        const busy = sessions.find(
+          (s) => s.profileId === profileId || s.installationId === profile.installationId,
+        );
+        if (busy) {
+          const recovery = busy.status === 'recovery_required';
+          return {
+            id: `snap-blocked-${nextId++}`,
+            removable: false,
+            blocker: {
+              id: recovery ? 'RECOVERY_REQUIRED:0' : 'PROFILE_IN_SESSION:0',
+              code: recovery ? 'RECOVERY_REQUIRED' : 'PROFILE_IN_SESSION',
+              severity: 'blocker' as const,
+              modIds: [],
+              subject: '',
+              message: recovery
+                ? 'Сначала завершите восстановление после сбоя'
+                : 'Профиль занят незавершённой сессией',
+              fix: recovery
+                ? 'Перейдите на экран восстановления и завершите прошлую сессию'
+                : 'Закройте игру и дождитесь завершения сессии',
+            },
+            freedVersions: [],
+            freedBytes: 0,
+          };
+        }
+        if (isCurrentSnap(profile, snapshot)) {
+          return {
+            id: `snap-current-${nextId++}`,
+            removable: false,
+            blocker: {
+              id: 'SNAPSHOT_IS_CURRENT:0',
+              code: 'SNAPSHOT_IS_CURRENT',
+              severity: 'blocker' as const,
+              modIds: [],
+              subject: '',
+              message: 'Нельзя удалить снимок текущей сборки',
+              fix: 'Этот снимок совпадает с нынешним состоянием профиля',
+            },
+            freedVersions: [],
+            freedBytes: 0,
+          };
+        }
+        const entries = snapshot.reason === 'created' ? [] : savedMods(profile, snapshotId);
+        const freedVersions: FreedVersion[] = [];
+        for (const item of entries) {
+          const uses = (list: Profile['mods']) => list.some((m) => m.versionId === item.versionId);
+          const inProfile = profiles.some(
+            (p) => uses(p.mods) || p.overhaul?.versionId === item.versionId,
+          );
+          const inOtherSnap = profiles.some((p) =>
+            p.history.some(
+              (s) => s.id !== snapshotId && s.reason !== 'created' && uses(savedMods(p, s.id)),
+            ),
+          );
+          if (!inProfile && !inOtherSnap) {
+            const mod = mods.find((m) => m.id === item.modId);
+            const ver = versionOf(item.versionId);
+            if (mod && ver) {
+              freedVersions.push({
+                modId: mod.id,
+                versionId: ver.id,
+                name: mod.name,
+                label: ver.label,
+                sizeBytes: mod.sizeBytes ?? Math.round(3.4 * MB),
+              });
+            }
+          }
+        }
+        const freedBytes = freedVersions.reduce((sum, v) => sum + v.sizeBytes, 0);
+        const id = `snap-removal-${nextId++}`;
+        nextSnapshotRemoval = { id, profileId, snapshotId, freedVersions, freedBytes };
+        return { id, removable: true, blocker: null, freedVersions, freedBytes };
+      }),
+    removeSnapshot: (planId) =>
+      reply(() => {
+        if (nextSnapshotRemoval?.id !== planId)
+          throw new BackendError('PLAN_EXPIRED', planId, 'План устарел', 'Откройте его ещё раз');
+        const { profileId, snapshotId, freedVersions, freedBytes } = nextSnapshotRemoval;
+        nextSnapshotRemoval = null;
+        const profile = find(profileId);
+        profile.history = profile.history.filter((s) => s.id !== snapshotId);
+        delete saved[snapshotId];
+        return { freedVersions, freedBytes, stuck: null };
       }),
     listLeftovers: () => reply(() => leftovers),
     removeLeftover: (id) =>

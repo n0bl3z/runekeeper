@@ -109,3 +109,27 @@ test('вторая основа не попадает в профиль, ста�
   expect(codes).toContain('OVERHAUL_ADDON_UNKNOWN');
   expect(codes).not.toContain('OVERHAUL_ADDON_INCOMPATIBLE');
 });
+
+test('удаление старого снимка запрещено для текущей сборки и освобождает старую версию мода без стирания файлов', async () => {
+  const backend = createMockBackend('default', 0);
+  const current = await backend.planSnapshotRemoval('friends', 's3');
+  expect(current.removable).toBe(false);
+  expect(current.blocker?.code).toBe('SNAPSHOT_IS_CURRENT');
+
+  const oldVer = 'balance@2.0.3';
+  expect((await backend.planVersionRemoval(oldVer)).removable).toBe(false);
+
+  const plan = await backend.planSnapshotRemoval('friends', 's2');
+  expect(plan.removable).toBe(true);
+  expect(plan.freedVersions).toMatchObject([
+    { modId: 'balance', versionId: oldVer, label: '2.0.3' },
+  ]);
+  expect(plan.freedBytes).toBeGreaterThan(0);
+
+  const done = await backend.removeSnapshot(plan.id);
+  expect(done.freedVersions).toHaveLength(1);
+  expect((await backend.planVersionRemoval(oldVer)).removable).toBe(true);
+  // Сами файлы версии остаются в библиотеке до отдельного удаления.
+  const balance = (await backend.listMods()).find((m) => m.id === 'balance')!;
+  expect(balance.versions.map((v) => v.id)).toContain(oldVer);
+});
