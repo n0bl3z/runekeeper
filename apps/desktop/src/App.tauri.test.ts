@@ -309,6 +309,46 @@ const session = (status: string, extra = {}) => ({
 const box = (label: string) =>
   document.querySelector<HTMLInputElement>(`dialog [aria-label="${label}"]`);
 
+test('proxy: предпросмотр отдельно от согласия, запуск с хешем проверенного плана', async () => {
+  commands.analyze_profile = () => [{ id: 'game', severity: 'ok', value: null, issues: [] }];
+  commands.preflight = ({ request }) => {
+    const preview = (request as Record<string, unknown>).proxy === '';
+    const proxy = {
+      root: '/Game',
+      confirmation: 'digest',
+      files: [{ name: 'dxgi.dll', source: '/mods/dxgi.dll', sha256: '123', keepExisting: false }],
+    };
+    return {
+      checks: preview ? [] : [{ ...issue('PROXY_NOT_LOADED'), severity: 'warning' }],
+      plan: {
+        mode: 'modded',
+        program: '/me3',
+        argv: [],
+        saveName: 'rk.sl2',
+        proxy: preview ? proxy : null,
+      },
+    };
+  };
+  commands.start_session = () => session('starting');
+  open();
+  await see(t.home.ready);
+  button(t.home.play).click();
+  await vi.waitFor(() => expect(box(t.launch.proxy)).not.toBeNull());
+  expect(text()).not.toContain('dxgi.dll');
+  box(t.launch.proxy)!.click();
+  await see('dxgi.dll');
+  expect(button(t.launch.run).disabled).toBe(true);
+  box(t.launch.accept)!.click();
+  await vi.waitFor(() => expect(button(t.launch.run).disabled).toBe(false));
+  button(t.launch.run).click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      'start_session',
+      { request: expect.objectContaining({ profileId: 'p1', proxy: 'digest' }) },
+    ]),
+  );
+});
+
 test('запуск: аккаунт, согласие, отказ ядра, затем сессия закрывает профиль до выхода', async () => {
   commands.analyze_profile = () => [{ id: 'game', severity: 'ok', value: null, issues: [] }];
   commands.preflight = ({ request }) => {

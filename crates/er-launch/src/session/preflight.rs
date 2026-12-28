@@ -56,6 +56,9 @@ pub struct LaunchRequest {
     /// Согласие на первое копирование `ER0000.sl2` в отдельный сейв профиля.
     #[serde(default)]
     pub confirm_first_copy: bool,
+    /// None — выключено. Пустая строка только для предпросмотра, запуск требует хеш плана.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 /// Что пользователь может сделать с замечанием.
@@ -139,6 +142,7 @@ impl From<Issue> for Check {
 #[serde(rename_all = "camelCase")]
 pub struct SessionPlan {
     pub mode: ProfileMode,
+    pub proxy: Option<super::proxy::ProxyPlan>,
     pub program: PathBuf,
     pub argv: Vec<String>,
     pub env_overrides: std::collections::BTreeMap<String, String>,
@@ -265,6 +269,23 @@ impl Launcher {
                         None
                     }
                 };
+                if request.proxy.is_some()
+                    && let Some(plan) = &mut plan
+                {
+                    if profile.mode != ProfileMode::Modded
+                        || profile.overhaul.is_some()
+                        || main.is_some()
+                    {
+                        issues.push(super::proxy::invalid("profile"));
+                    } else {
+                        match super::proxy::prepare(&self.db, &self.workspace, &profile, game, plan)
+                            .await
+                        {
+                            Ok(()) => issues.0.retain(|i| i.error.code != "PROXY_NOT_LOADED"),
+                            Err(e) => issues.push(e),
+                        }
+                    }
+                }
                 let account = if profile.overhaul.is_none() {
                     self.check_save(request, &profile, main.as_ref(), game, runtime, &mut issues)?
                 } else {
@@ -690,6 +711,7 @@ fn vanilla_plan(
         backs_up_save: false,
         copies_vanilla_save: false,
         copies_profile_save: None,
+        proxy: None,
     })
 }
 
@@ -756,6 +778,7 @@ async fn modded_plan(
         backs_up_save: false,
         copies_vanilla_save: false,
         copies_profile_save: None,
+        proxy: None,
     }))
 }
 

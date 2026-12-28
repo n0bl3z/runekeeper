@@ -60,7 +60,6 @@ pub struct Core {
     pub(crate) recipe: Shown<Recipe>,
     /// Профиль последней проверки и её отчёт.
     pub(crate) last_report: Mutex<Option<(Uuid, String)>>,
-    pub recovered: usize,
     pub notices: Vec<Error>,
 }
 
@@ -248,28 +247,16 @@ fn section(code: &str) -> &'static str {
 }
 
 impl Core {
-    /// Готовит папки, открывает БД с миграциями и убирает прерванный импорт.
+    /// Готовит папки, открывает БД с миграциями.
     pub async fn open(locations: Locations, sources: Sources) -> Result<Self> {
         let workspace = blocking(move || Workspace::open(locations)).await??;
         let (settings, notice) = Settings::load(&workspace.locations().config)?;
-        let mut notices: Vec<Error> = notice.into_iter().collect();
+        let notices: Vec<Error> = notice.into_iter().collect();
         let path = workspace.db_path();
         let db = Storage::open(&path).await.map_err(|e| Error {
             detail: format!("{}: {}", path.display(), e.detail),
             ..e
         })?;
-        let recovered = match clean_staging(&workspace, &db).await {
-            Ok(done) => {
-                notices.extend(done.stuck.into_iter().map(|(_, error)| stuck(error)));
-                done.finished
-            }
-            // Импорт идёт во второй копии приложения, он не прерван.
-            Err(e) if e.code == "IMPORT_BUSY" => 0,
-            Err(e) => {
-                notices.push(e);
-                0
-            }
-        };
         Ok(Self {
             launcher: Launcher::new(workspace.clone(), db.clone()),
             watched: Default::default(),
@@ -290,9 +277,26 @@ impl Core {
             report: Default::default(),
             recipe: Default::default(),
             last_report: Default::default(),
-            recovered,
             notices,
         })
+    }
+
+    /// Уборка прерванного импорта идёт после восстановления папки игры.
+    pub async fn recover_import(&self) -> (usize, Vec<Error>) {
+        let mut notices = Vec::new();
+        let recovered = match clean_staging(&self.workspace, &self.db).await {
+            Ok(done) => {
+                notices.extend(done.stuck.into_iter().map(|(_, error)| stuck(error)));
+                done.finished
+            }
+            // Импорт идёт во второй копии приложения, он не прерван.
+            Err(e) if e.code == "IMPORT_BUSY" => 0,
+            Err(e) => {
+                notices.push(e);
+                0
+            }
+        };
+        (recovered, notices)
     }
 
     pub async fn close(&self) {

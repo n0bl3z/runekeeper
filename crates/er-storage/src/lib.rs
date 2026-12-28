@@ -11,6 +11,7 @@ pub use versions::{GameRevision, RemovalPlan};
 mod overhaul;
 mod path_blob;
 mod profiles;
+mod proxy;
 mod safe_mode;
 mod save_backups;
 mod sessions;

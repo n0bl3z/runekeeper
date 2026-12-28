@@ -7,6 +7,7 @@ mod log;
 pub use diagnostics::{DiagnosticReport, DiagnosticService};
 mod preflight;
 mod process;
+mod proxy;
 mod safe_mode;
 mod versions;
 pub use versions::{AppliedChange, FileDiff, VersionChange, VersionEntry, VersionPlan};
@@ -227,6 +228,16 @@ impl Launcher {
             game,
             account,
         } = target;
+        if let Some(proxy) = &plan.proxy
+            && request.proxy.as_deref() != Some(proxy.confirmation.to_string().as_str())
+        {
+            return Err(Error::new(
+                "PROXY_CONFIRMATION",
+                "Нужно подтвердить точный план размещения",
+                profile.id,
+                "Сверьте файлы и подтвердите временное размещение ещё раз",
+            ));
+        }
         record.snapshot_id = Some(self.snapshot(&profile).await?);
         record.account_ref = account.as_ref().map(|a| a.account_ref.as_str().to_owned());
         record.status = Status::PlanReady;
@@ -278,9 +289,17 @@ impl Launcher {
             ));
         }
 
+        if let Some(proxy) = &plan.proxy {
+            proxy::deploy(&self.db, record.id, &game, proxy).await?;
+            self.require_stopped(&game)?;
+        }
         record.status = Status::Starting;
         record.launched_at = Some(now());
         self.save(record, observe).await?;
+        if plan.proxy.is_some() {
+            proxy::verify(&self.db, record.id, &game).await?;
+            self.require_stopped(&game)?;
+        }
         let child = spawn(&plan, &log::raw_path(&self.workspace, record))?;
         Ok((game, child))
     }
@@ -300,7 +319,11 @@ impl Launcher {
                 results.push(Recovered::Finished(record));
                 continue;
             }
-            results.push(self.recover_one(record, lock, observe).await?);
+            let id = record.id;
+            results.push(match self.recover_one(record, lock, observe).await {
+                Ok(result) => result,
+                Err(e) => Recovered::Unresolved(self.db.session(id).await?, e),
+            });
         }
         Ok(results)
     }
@@ -314,6 +337,13 @@ impl Launcher {
         let record = self.db.session(id).await?;
         if record.status.is_finished() {
             return Ok(record);
+        }
+        if record.game.is_none()
+            && record.launched_at.is_some()
+            && record.launch_age() <= self.timing.start_timeout
+            && self.db.proxy_journal(id).await?.is_some()
+        {
+            return Err(start_timeout_error(id));
         }
         let game = self.installation(record.installation_id).await?;
         let seen = scan_game(&self.processes, &game).await?;
@@ -364,7 +394,8 @@ impl Launcher {
         if matches!(
             record.status,
             Status::Preflight | Status::PlanReady | Status::Preparing
-        ) {
+        ) || record.launched_at.is_none() && self.db.proxy_journal(record.id).await?.is_some()
+        {
             self.finish(&mut record, Status::Failed, Some("INTERRUPTED"), observe)
                 .await?;
             return Ok(Recovered::Finished(record));
@@ -491,6 +522,34 @@ impl Launcher {
         Ok(())
     }
 
+    fn require_stopped(&self, game: &GameInstallation) -> Result<()> {
+        if self.process_checker().check_game_process(game)? != GameProcessState::NotRunning {
+            return Err(Error::new(
+                "GAME_STATE_UNKNOWN",
+                "Нельзя подтвердить закрытие игры",
+                game.id,
+                "Закройте игру и повторите восстановление",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn restore_proxy(&self, record: &SessionRecord) -> Result<()> {
+        if self.db.proxy_journal(record.id).await?.is_none() {
+            return Ok(());
+        }
+        let game = self.installation(record.installation_id).await?;
+        self.require_stopped(&game)?;
+        if [&record.game, &record.launcher]
+            .into_iter()
+            .flatten()
+            .any(is_alive)
+        {
+            return Err(start_timeout_error(record.id));
+        }
+        proxy::restore(&self.db, record.id, &game).await
+    }
+
     async fn finish(
         &self,
         record: &mut SessionRecord,
@@ -498,6 +557,14 @@ impl Launcher {
         code: Option<&str>,
         observe: Observer<'_>,
     ) -> Result<()> {
+        if status.is_finished()
+            && let Err(e) = self.restore_proxy(record).await
+        {
+            record.status = Status::RecoveryRequired;
+            record.error_code = Some(e.code.to_owned());
+            self.save(record, observe).await?;
+            return Err(e);
+        }
         record.status = status;
         record.error_code = code.map(str::to_owned);
         record.ended_at = status.is_finished().then(now);
@@ -598,7 +665,15 @@ impl Session {
         self.record.status = Status::Cleaning;
         self.record.error_code = None;
         self.launcher.save(&self.record, observe).await?;
-        match self.backup_after().await {
+        let restored = self.launcher.restore_proxy(&self.record).await;
+        let backup = self.backup_after().await;
+        if let Err(e) = restored {
+            self.record.backup_after = backup.ok().flatten();
+            return self
+                .end(Status::RecoveryRequired, Some(e.code), observe)
+                .await;
+        }
+        match backup {
             Ok(id) => self.record.backup_after = id,
             Err(e) => {
                 return self

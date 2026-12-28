@@ -611,6 +611,7 @@ export interface LaunchRequest {
   profileId: Id;
   accountRef: string | null;
   confirmFirstCopy: boolean;
+  proxy?: string;
 }
 
 export interface LaunchPlan {
@@ -618,6 +619,11 @@ export interface LaunchPlan {
   program: string;
   argv: string[];
   envOverrides?: Record<string, string>;
+  proxy?: {
+    root: string;
+    confirmation: string;
+    files: { source: string; name: string; sha256: string; keepExisting: boolean }[];
+  } | null;
   saveName: string;
   backsUpSave: boolean;
   copiesVanillaSave: boolean;
@@ -650,6 +656,7 @@ export interface Session {
   errorCode: string | null;
   /** Сессия не завершена, и за ней никто не следит. */
   needsRecovery: boolean;
+  proxyFiles?: string[];
 }
 
 export type Verdict = 'works' | 'broken' | 'unclear';

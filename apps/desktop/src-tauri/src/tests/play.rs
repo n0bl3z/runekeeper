@@ -133,6 +133,7 @@ impl Env {
             profile_id,
             account_ref: Some(self.account.clone()),
             confirm_first_copy: true,
+            proxy: None,
         }
     }
 
@@ -459,6 +460,7 @@ async fn installation_outside_steam_is_for_mods_only() {
         profile_id: id,
         account_ref: None,
         confirm_first_copy: false,
+        proxy: None,
     };
     assert!(
         core.preflight(&request, quiet)

@@ -53,6 +53,7 @@ fn session(record: &SessionRecord, watched: bool) -> SessionView {
         started_at: record.started_at,
         error_code: record.error_code.clone(),
         needs_recovery: !record.status.is_finished() && !watched,
+        proxy_files: vec![],
     }
 }
 
@@ -221,6 +222,7 @@ impl Core {
             profile_id: id,
             account_ref: self.last_account(id).await?,
             confirm_first_copy: false,
+            proxy: None,
         };
         let service = DiagnosticService::new(&self.launcher);
         let found = service.diagnose(&scan.discovery, &request).await?;
@@ -312,9 +314,13 @@ impl Core {
     /// Незавершённые сессии.
     pub async fn sessions(&self) -> Result<Vec<SessionView>> {
         let found = self.db.unfinished_sessions().await?;
-        let watched = lock(&self.watched);
-        let view = |s: &SessionRecord| session(s, watched.contains(&s.id));
-        Ok(found.iter().map(view).collect())
+        let mut views = Vec::new();
+        for record in found {
+            let mut view = session(&record, lock(&self.watched).contains(&record.id));
+            view.proxy_files = self.launcher.pending_proxy(record.id).await?;
+            views.push(view);
+        }
+        Ok(views)
     }
 
     /// Разбирает сессии, оставшиеся от прошлой работы приложения, и возвращает завершённые.
@@ -338,6 +344,7 @@ impl Core {
                     ));
                 }
                 // Состояние уже записано в сессию и видно в списке.
+                Recovered::Unresolved(_, e) if e.code.starts_with("PROXY_") => busy.push(e),
                 Recovered::Busy(_) | Recovered::Unresolved(..) => {}
             }
         }

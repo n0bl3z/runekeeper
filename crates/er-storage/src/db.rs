@@ -48,6 +48,7 @@ impl Storage {
             .filename(path)
             .create_if_missing(true)
             .foreign_keys(true)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
             .journal_mode(SqliteJournalMode::Wal);
         // Миграции идут в отдельном пуле: соединение, открытое до ALTER TABLE, держит старую схему,
         // и sqlx паникует на `SELECT *` с новым столбцом.

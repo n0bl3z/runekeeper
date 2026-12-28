@@ -39,6 +39,7 @@
   let found = $state.raw<Accounts | null>(null);
   let accountRef = $state<string | null>(null);
   let copyAllowed = $state(false);
+  let proxy = $state(false);
   let accepted = $state(false);
   /** Что именно копируется в проверке, знает только ядро. */
   let copied = $state('');
@@ -54,6 +55,7 @@
     profileId: profile.id,
     accountRef,
     confirmFirstCopy: copyAllowed,
+    ...(proxy ? { proxy: '' } : {}),
   });
 
   /** Эти причины закрывают поля окна, а не исправления на других экранах. */
@@ -78,7 +80,8 @@
     if (current !== request) return result.checks;
     copied = result.checks.find((i) => i.code === 'FIRST_COPY_CONFIRMATION')?.message ?? copied;
     plan = result.plan;
-    warned = result.checks.some((i) => i.severity === 'warning');
+    if (proxy) accepted = false;
+    warned = proxy || result.checks.some((i) => i.severity === 'warning');
     return result.checks;
   }
 
@@ -86,7 +89,9 @@
     starting = true;
     error = null;
     try {
-      await backend.startSession(request);
+      await backend.startSession(
+        plan?.proxy ? { ...request, proxy: plan.proxy.confirmation } : request,
+      );
       app.failure = null;
       onclose();
       if (!check) go('home');
@@ -127,6 +132,9 @@
           {const text = $derived(issueText(issue))}
           <Notice tone={issue.severity}>
             <strong>{text.title(issue.subject)}</strong>
+            {#if ['GAME_DIR_MODIFIED', 'GAME_UNKNOWN_DLL', 'PROXY_CHANGED', 'PROXY_ENV_CONFLICT', 'PROXY_RECIPE'].includes(issue.code)}
+              <code>{issue.subject}</code>
+            {/if}
             {#if issue.severity !== 'info'}<p>{text.fix}</p>{/if}
             {#if issue.severity === 'blocker'}
               <div class="row wrap fixes">
@@ -145,6 +153,26 @@
             <Toggle checked={copyAllowed} label={consent} onchange={(on) => (copyAllowed = on)} />
             <span aria-hidden="true">{consent}</span>
           </div>
+        {/if}
+        {#if !check && !profile.overhaul && (proxy || checks.some((i) => i.code === 'PROXY_NOT_LOADED'))}
+          <div class="row">
+            <Toggle checked={proxy} label={t.launch.proxy} onchange={(on) => (proxy = on)} />
+            <span aria-hidden="true">{t.launch.proxy}</span>
+          </div>
+        {/if}
+        {#if plan?.proxy}
+          <Notice tone="warning">
+            <strong>{t.launch.proxyList}</strong>
+            <p>{t.launch.proxyRisk}</p>
+            {#each plan.proxy.files as file (file.name)}
+              <p>{file.name} · {file.keepExisting ? t.launch.proxyKeep : t.launch.proxyRemove}</p>
+              <details class="small">
+                <summary>SHA-256 · {file.name}</summary>
+                <code>{file.source} → {plan.proxy.root}/{file.name}</code>
+                <code>{file.sha256}</code>
+              </details>
+            {/each}
+          </Notice>
         {/if}
         {#if plan}
           <p class="muted">{t.launch.intro}</p>

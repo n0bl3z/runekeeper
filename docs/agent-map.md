@@ -120,6 +120,12 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 - `Discovery::assess(game, runtime)` возвращает состояние пары и причины. Замечания везде имеют тип `er_core::Error`, различать по `code`.
 - `prefix_path` — папка с `drive_c` (для Proton `compatdata/<id>/pfx`), `runner_path` — скрипт `proton` или файл `wine`, `game_root` — папка с `eldenring.exe`.
 
+## C04 — временная установка proxy
+
+- Вход — `LaunchDialog.svelte` и `session/preflight.rs`. Поле `proxy` отсутствует по умолчанию, пустая строка запрашивает план, возвращённый хеш подтверждает его при запуске.
+- В `crates/er-launch/src/session/proxy.rs` описаны согласие и окружение. В `proxy/linux.rs` находятся проверка рецепта, публикация и восстановление. Журнал — `crates/er-storage/src/proxy.rs` и миграция 0009. Перед завершением любой сессии `Launcher::finish` проверяет журнал.
+- Прерывания — `proxy/linux/crash.rs`, проверки сессий — `tests/session/proxy.rs`, окно — `scenario_proxy` в gate.py. [Передача и сценарий](testing/C04.md).
+
 ## C02 — Wine
 
 - `configure_wine` в commands.rs получает оба пути через системные диалоги, проверяет пару через `er_platform::check_wine` и возвращает ID среды. Выбор в мастере или на главной привязывает её к профилю. Список путей доступен в настройках.
@@ -138,7 +144,7 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 ```rust
 let launcher = Launcher::new(workspace.clone(), db.clone());     // один на приложение
 let discovery = er_platform::refresh(&db, sources).await?;       // свежий перед проверкой и запуском
-let request = LaunchRequest { profile_id, account_ref, confirm_first_copy };
+let request = LaunchRequest { profile_id, account_ref, confirm_first_copy, proxy: None };
 let result = launcher.preflight(&discovery, &request).await?;    // checks и plan
 let session = launcher.start(&discovery, &request, &mut |s| emit(s)).await?;
 tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });

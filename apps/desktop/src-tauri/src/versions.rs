@@ -441,6 +441,7 @@ impl Core {
             profile_id,
             account_ref: self.last_account(profile_id).await?,
             confirm_first_copy: false,
+            proxy: None,
         };
         // Состав сверяется перед записью и ещё раз проверкой запуска.
         let versions = plan.proposed.iter().map(|e| e.version_id).collect();

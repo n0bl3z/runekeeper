@@ -45,6 +45,9 @@
           <p>{reason(session)}</p>
         </div>
       </div>
+      {#if session.proxyFiles?.length}
+        <p>{t.launch.proxyList} · {session.proxyFiles.join(', ')}</p>
+      {/if}
       <p class="muted">{t.recovery.body}</p>
       <div class="row wrap">
         <Button variant="primary" icon={RefreshCw} disabled={working} onclick={recover}>
@@ -53,7 +56,11 @@
         <Button icon={FileText} feature="logs" onclick={() => (app.logOf = session.profileId)}>
           {t.doctor.log}
         </Button>
-        <Button variant="danger" disabled={working} onclick={() => (dismissing = session)}>
+        <Button
+          variant="danger"
+          disabled={working || !!session.proxyFiles?.length}
+          onclick={() => (dismissing = session)}
+        >
           {t.recovery.dismiss}
         </Button>
       </div>

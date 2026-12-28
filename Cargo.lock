@@ -904,6 +904,7 @@ dependencies = [
  "er-core",
  "er-platform",
  "er-storage",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -4,6 +4,8 @@
 
 #[path = "../../er-platform/tests/common/mod.rs"]
 mod platform;
+#[path = "session/proxy.rs"]
+mod proxy;
 #[path = "session/safe_mode.rs"]
 mod safe_mode;
 
@@ -202,6 +204,7 @@ impl Env {
             profile_id: profile.id,
             account_ref: Some(self.account.clone()),
             confirm_first_copy: true,
+            proxy: None,
         }
     }
 
@@ -1723,6 +1726,7 @@ async fn symlinked_or_unreadable_save_dir_blocks_launch_without_account() {
         profile_id: env.profile.id,
         account_ref: None,
         confirm_first_copy: false,
+        proxy: None,
     };
     assert_eq!(env.blockers(&req).await, ["SAVE_SYMLINK_UNSUPPORTED"]);
     assert_eq!(
@@ -1745,6 +1749,7 @@ async fn symlinked_or_unreadable_save_dir_blocks_launch_without_account() {
         profile_id: env.profile.id,
         account_ref: None,
         confirm_first_copy: false,
+        proxy: None,
     };
     assert_eq!(env.blockers(&req).await, ["SAVE_SYMLINK_UNSUPPORTED"]);
 
@@ -1756,6 +1761,7 @@ async fn symlinked_or_unreadable_save_dir_blocks_launch_without_account() {
         profile_id: env.profile.id,
         account_ref: None,
         confirm_first_copy: false,
+        proxy: None,
     };
     let blockers = env.blockers(&req).await;
     fs::set_permissions(&er_dir, fs::Permissions::from_mode(0o700)).unwrap();

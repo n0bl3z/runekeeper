@@ -3,7 +3,7 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions|import|safemode] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions|import|safemode|proxy] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
@@ -617,6 +617,64 @@ def scenario_failures(g):
     win.click("Повторить восстановление")
     win.see("Активный профиль", 40)
     g.ok("копию после игры сделать нельзя: экран восстановления, повтор завершает сессию")
+
+
+def scenario_proxy(g):
+    import zipfile
+
+    win = g.win
+    g.first_profile()
+    game = Path((g.ctl / "exe").read_text()).parent
+    before = tree(game)
+    files = {"dxgi.dll": b"fake graphics plugin", "screen.ini": b"quality=2"}
+    recipe = {
+        "requiresGameRoot": True,
+        "files": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()},
+        "environment": {"WINEDLLOVERRIDES": "dxgi=n,b", "DXVK_LOG_LEVEL": "warn"},
+    }
+    archive = g.root / "graphics.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for name, contents in files.items():
+            z.writestr(name, contents)
+        z.writestr("runekeeper-proxy.json", json.dumps(recipe))
+    fake = g.ctl / "fake"
+    write(fake, fake.read_text().replace(
+        "printf ", 'echo "$WINEDLLOVERRIDES $DXVK_LOG_LEVEL" > "$ctl/env"\nprintf ', 1), 0o755)
+    g.install_engine()
+    win.click("Обзор модов")
+    win.click("Выбрать архив")
+    win.pick(archive)
+    win.choose("Папка с DLL")
+    win.see("Пересечения с профилем")
+    win.click("Установить", last=True)
+    win.see("1 мод")
+    win.click("Диагностика")
+    win.click("Проверить папку игры")
+    win.click("Главная")
+    win.click("Играть")
+    win.choose("Аккаунт с сохранениями")
+    win.check("Создать для профиля отдельную копию")
+    win.see("Команда запуска")
+    win.check("Временно разместить proxy-DLL")
+    win.see("Временные файлы в папке игры")
+    win.see("screen.ini")
+    win.see("dxgi.dll")
+    assert tree(game) == before
+    win.check("Я прочитал предупреждения")
+    win.click("Запустить игру")
+    g.running()
+    win.see("Временные файлы в папке игры")
+    assert (g.ctl / "env").read_text().strip() == "dxgi=n,b warn"
+    win.crash()
+    win.start()
+    g.running()
+    win.see("Временные файлы в папке игры")
+    for name, contents in files.items():
+        assert (game / name).read_bytes() == contents
+    g.stop()
+    g.finished()
+    assert tree(game) == before
+    g.ok("proxy: согласие, рецепт, окружение, перезапуск при живой игре, восстановление по хешам")
 
 
 def scenario_outside(g):
@@ -1327,7 +1385,7 @@ def inside(root, scenario):
         g.isolation()
         {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside,
          "overhaul": scenario_overhaul, "versions": scenario_versions,
-         "import": scenario_import, "safemode": scenario_safemode}[scenario](g)
+         "import": scenario_import, "safemode": scenario_safemode, "proxy": scenario_proxy}[scenario](g)
         g.private()
         g.originals()
         print(f"{scenario}: пройдено", flush=True)
@@ -1348,7 +1406,7 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
         parser.add_argument("scenario", nargs="?", default="gate", 
-                            choices=["gate", "failures", "outside", "overhaul", "versions", "import", "safemode"])
+                            choices=["gate", "failures", "outside", "overhaul", "versions", "import", "safemode", "proxy"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
         sys.exit(host(parser.parse_args()))

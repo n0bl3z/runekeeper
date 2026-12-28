@@ -168,6 +168,8 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
             vec![]
         }
     };
+    let (recovered, warnings) = core.recover_import().await;
+    notices.extend(errors(&warnings));
     match core.recover_safe_mode().await {
         Ok(left) => notices.extend(left),
         Err(e) => notices.extend(errors(&[e])),
@@ -188,7 +190,7 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
             "folderImport",
             "safeMode",
         ],
-        recovered: core.recovered,
+        recovered,
         notices,
         finished,
     };

@@ -69,6 +69,8 @@ async fn migrates_from_scratch_and_reopens_with_data() {
             "profile_mods",
             "profile_snapshots",
             "profiles",
+            "proxy_backups",
+            "proxy_journal",
             "runtimes",
             "safe_mode_runs",
             "save_backups",

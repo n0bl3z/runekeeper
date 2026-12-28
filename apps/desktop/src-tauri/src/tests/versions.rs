@@ -240,7 +240,7 @@ async fn stuck_folder_is_explained_and_other_mods_are_installed() {
     install(core, &other, "Б").await;
 
     let restarted = open(&two.fixture).await.unwrap();
-    assert_eq!(restarted.notices[0].code, "CLEANUP_STUCK");
+    assert_eq!(restarted.recover_import().await.1[0].code, "CLEANUP_STUCK");
     rights(&Path::new(&item.path).join("removed/package/parts"), 0o755);
     assert!(core.leftovers().await.unwrap().is_empty());
     assert!(!Path::new(&item.path).exists());
