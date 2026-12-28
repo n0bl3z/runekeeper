@@ -4,7 +4,9 @@ use std::fs;
 use er_core::*;
 use er_launch::{Preparation, prepare_launch};
 use er_storage::{Locations, Storage, Workspace};
-use serde_json::{Value, json};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -151,6 +153,8 @@ impl Setup {
     }
 }
 
+// Пути плана POSIX: под Windows запуск закрыт ядром, это проверяет тест ниже.
+#[cfg(unix)]
 #[tokio::test]
 async fn snapshot_becomes_an_ordered_plan() {
     use FileRole::*;
@@ -411,4 +415,16 @@ async fn deleting_a_profile_keeps_its_folder_and_mods() {
     assert_eq!(fs::read_to_string(save).unwrap(), "сейв");
     assert!(mod_dir.join("package/parts/a.dcx").exists());
     assert_eq!(s.db.mods().await.unwrap().len(), 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_paths_never_become_a_launch_plan() {
+    let mut s = Setup::new().await;
+    s.install(&[("package/parts/a.dcx", FileRole::Package)])
+        .await;
+    let result = s.prepare(&s.profile).await;
+    assert!(result.issues.is_empty());
+    let error = result.input.unwrap().plan().unwrap_err();
+    assert_eq!(error.code, "INVALID_PATH");
 }
