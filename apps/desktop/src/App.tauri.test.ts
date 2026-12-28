@@ -125,6 +125,7 @@ beforeEach(async () => {
       { id: 'conflicts', severity: 'blocker', value: null, issues: [conflict] },
     ],
     discard_archive: () => null,
+    get_session_log: () => null,
     list_sessions: () => [],
     list_safe_modes: () => [],
     disable_impact: () => [],
@@ -317,6 +318,38 @@ const session = (status: string, extra = {}) => ({
 });
 const box = (label: string) =>
   document.querySelector<HTMLInputElement>(`dialog [aria-label="${label}"]`);
+
+test('старый журнал с кодом 0 показывает исключение и отделяет текущие загрузчики от вывода игры', async () => {
+  commands.analyze_profile = () => [
+    {
+      id: 'folder',
+      severity: 'warning',
+      issues: [{ ...issue('GAME_DIR_MODIFIED'), subject: 'winmm.dll', severity: 'warning' }],
+    },
+  ];
+  commands.get_session_log = () => ({
+    session: session('completed'),
+    lines: [],
+    total: 0,
+    exit: {
+      early: true,
+      exception: '0xC0000409',
+      launcherExit: 0,
+      loaders: null,
+      recent: ['Host successfully attached'],
+    },
+  });
+  open();
+  await see(t.exit.early);
+  expect(text()).toContain('0xC0000409');
+  expect(text()).toContain(t.exit.launcher(0));
+  expect(text()).toContain('Host successfully attached');
+  expect(text()).toContain(t.exit.now('winmm.dll'));
+  button(t.doctor.log).click();
+  await see(t.log.noLines);
+  expect(document.querySelector('dialog')?.textContent).toContain('0xC0000409');
+  expect(document.querySelector('dialog')?.textContent).toContain(t.exit.now('winmm.dll'));
+});
 
 test('proxy: предпросмотр отдельно от согласия, запуск с хешем проверенного плана', async () => {
   commands.analyze_profile = () => [{ id: 'game', severity: 'ok', value: null, issues: [] }];

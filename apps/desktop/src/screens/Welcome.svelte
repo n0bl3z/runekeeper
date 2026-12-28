@@ -153,6 +153,7 @@
             r,
             [
               r.kind === 'steam_proton' ? t.welcome.native : r.version,
+              r.plainWine && t.welcome.wineWarning,
               r.kind === 'wine_custom' && r.runner,
               r.prefix && t.welcome.prefix(r.prefix),
             ]

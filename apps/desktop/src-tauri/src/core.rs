@@ -216,6 +216,7 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
         kind: item.kind.as_str(),
         name,
         version: item.runner_version.clone(),
+        plain_wine: item.kind == RuntimeKind::WineCustom && item.steam_dir.is_none(),
         runner: item.runner_path.as_ref().map(|p| p.display().to_string()),
         proton: None,
         unavailable: HashMap::new(),

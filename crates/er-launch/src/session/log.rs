@@ -14,6 +14,63 @@ const KEEP: usize = 20;
 /// Конец вывода ME3, который попадает в журнал.
 const MAX_OUTPUT: u64 = 1024 * 1024;
 
+/// Обычный текст для JSONL и для чтения журналов прежних версий.
+/// В частности, Wine и ME3 выводят заголовок окна (OSC) и цвета (CSI).
+pub fn plain_log(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let sequence = match c {
+            '\x1b' => chars.next(),
+            '\u{9b}' => Some('['),
+            '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => Some(']'),
+            '\t' => {
+                out.push(' ');
+                continue;
+            }
+            _ if c.is_control() => continue,
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        match sequence {
+            Some('[') => {
+                chars.by_ref().find(|c| ('@'..='~').contains(c));
+            }
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                while let Some(next) = chars.next() {
+                    if matches!(next, '\x07' | '\u{9c}')
+                        || (next == '\x1b' && chars.next_if_eq(&'\\').is_some())
+                    {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Сообщение Wine, а не любая строка с "Unhandled" (например, fixme:wineusb).
+pub fn wine_exception(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let (before, after) = lower.split_once("unhandled exception ")?;
+    if !before.contains(":err:seh:") && !before.trim_start().starts_with("wine:") {
+        return None;
+    }
+    let raw = after
+        .strip_prefix("code ")
+        .unwrap_or(after)
+        .split_whitespace()
+        .next()?
+        .trim_end_matches([',', '.']);
+    let code = raw.strip_prefix("0x").unwrap_or(raw);
+    (code.len() == 8 && code.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("0x{}", code.to_ascii_uppercase()))
+}
+
 /// Заменяет известные личные части текста метками.
 #[derive(Clone, Default)]
 pub(super) struct Redactor(Vec<(String, String)>);
@@ -120,27 +177,59 @@ pub(super) fn state(workspace: &Workspace, session: &SessionRecord) {
     append(&log_path(workspace, session), &[line]);
 }
 
+/// Список из проверенного плана до запуска. Собственные временные DLL сюда не входят.
+pub(super) fn loaders(workspace: &Workspace, session: &SessionRecord, plan: &super::SessionPlan) {
+    let names: Vec<_> = plan
+        .foreign_dlls
+        .iter()
+        .flat_map(|dlls| &dlls.files)
+        .map(|(name, _)| name)
+        .collect();
+    append(
+        &log_path(workspace, session),
+        &[json!({"event":"loaders", "names":names})],
+    );
+}
+
+/// От первого появления игры до подтверждённого исчезновения, без ожидания ME3 и очистки.
+pub(super) fn game_exit(
+    workspace: &Workspace,
+    session: &SessionRecord,
+    elapsed: std::time::Duration,
+) {
+    append(
+        &log_path(workspace, session),
+        &[json!({"event":"game_exit", "seconds":elapsed.as_secs()})],
+    );
+}
+
 /// Переносит обезличенный вывод ME3 в журнал и удаляет исходный файл.
-pub(super) fn harvest(workspace: &Workspace, session: &SessionRecord, redactor: &Redactor) {
+pub(super) fn harvest(workspace: &Workspace, session: &SessionRecord, redactor: &Redactor) -> bool {
     let raw = raw_path(workspace, session);
     let Ok(mut file) = File::open(&raw) else {
-        return;
+        return false;
     };
     let size = file.metadata().map_or(0, |m| m.len());
     let mut bytes = Vec::new();
     let _ = file.seek(SeekFrom::Start(size.saturating_sub(MAX_OUTPUT)));
     if file.take(MAX_OUTPUT).read_to_end(&mut bytes).is_err() {
-        return;
+        return false;
     }
+    let mut exception = false;
     let lines: Vec<Value> = String::from_utf8_lossy(&bytes)
         .lines()
-        .map(|line| json!({"event": "me3", "line": redactor.clean(line)}))
+        .map(plain_log)
+        .map(|line| {
+            exception |= wine_exception(&line).is_some();
+            json!({"event": "me3", "line": redactor.clean(&line)})
+        })
         .collect();
     append(&log_path(workspace, session), &lines);
     let _ = fs::remove_file(&raw);
     if let Some(dir) = raw.parent() {
         let _ = fs::remove_dir(dir);
     }
+    exception
 }
 
 /// Удаляет старые журналы сессий, кроме последних `KEEP`.
@@ -164,6 +253,28 @@ pub(super) fn rotate(workspace: &Workspace) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_sequences_and_wine_noise() {
+        let clean = plain_log(
+            "\x1b]0;title\x07\x1b[31m00ac:err:seh:NtRaiseException\x1b[0m Unhandled exception code c0000409 flags 1\x1b]8;;link\x1b\\",
+        );
+        assert_eq!(
+            clean,
+            "00ac:err:seh:NtRaiseException Unhandled exception code c0000409 flags 1"
+        );
+        assert_eq!(wine_exception(&clean).as_deref(), Some("0xC0000409"));
+        assert_eq!(
+            wine_exception("00b4:fixme:wineusb:query_id Unhandled ID query type 0x5."),
+            None
+        );
+        assert_eq!(wine_exception("Unhandled exception code c0000409"), None);
+        assert_eq!(
+            wine_exception("wine: Unhandled exception 0xc0000005 at address 0").as_deref(),
+            Some("0xC0000005")
+        );
+        assert_eq!(plain_log("работает\u{9b}0m\x1b]ignored"), "работает");
+    }
 
     #[test]
     fn personal_parts_are_replaced() {
