@@ -184,7 +184,7 @@ async fn proxy_rollback_after_failure_before_spawn() {
 }
 
 /// Своя DLL с папкой, как её собирает лаунчер.
-async fn own(env: &Env, title: &str, target: &str, content: &str) -> OwnProxy {
+pub(super) async fn own(env: &Env, title: &str, target: &str, content: &str) -> OwnProxy {
     let from = env.fx.root.join(title);
     platform::write(from.join("a.dll"), content);
     platform::write(from.join("fx/sub/a.fx"), content);
