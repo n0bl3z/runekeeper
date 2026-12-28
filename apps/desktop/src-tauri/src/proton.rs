@@ -105,7 +105,100 @@ pub fn describe(view: &mut RuntimeView, d: &Discovery, r: &Runtime) {
     }
 }
 
+/// Среда из списка, который окно показывает для установки (`runtimeChoices` в lib/runtimes.ts).
+#[derive(Debug, Serialize)]
+pub struct Choice {
+    pub id: Uuid,
+    pub name: String,
+    pub version: Option<String>,
+    pub kind: &'static str,
+    pub status: &'static str,
+    /// Пара Proton и префикса, которую сначала готовят в окне. В профиль её поставить нельзя.
+    pub needs_preparation: bool,
+    /// Отдельный Wine: DXVK и VKD3D-Proton не подтверждены.
+    pub plain_wine: bool,
+    /// Только у пар, которые ещё не готовы.
+    pub prefix: Option<String>,
+    pub has_saves: bool,
+    pub preferred: bool,
+}
+
+/// Среду можно поставить в профиль с этой установкой.
+fn is_ready(r: &RuntimeView, game: Uuid) -> bool {
+    !r.unavailable.contains_key(&game) && !matches!(r.status, "missing" | "unsupported")
+}
+
+/// Готовые среды, затем пары Proton без подготовки, затем отдельный Wine.
+pub fn choices(runtimes: &[RuntimeView], game: Uuid, manual: bool) -> Vec<Choice> {
+    let steam = RuntimeKind::SteamProton.as_str();
+    let choice = |r: &RuntimeView, needs_preparation: bool| {
+        let proton = r.proton.as_ref().filter(|_| needs_preparation);
+        Choice {
+            id: r.id,
+            name: r.name.clone(),
+            version: r.version.clone(),
+            kind: r.kind,
+            status: r.status,
+            needs_preparation,
+            plain_wine: r.plain_wine,
+            prefix: proton.map(|p| p.label.clone()),
+            has_saves: proton.is_some_and(|p| p.has_saves),
+            preferred: proton.is_some_and(|p| p.preferred),
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut list: Vec<_> = runtimes
+        .iter()
+        .filter(|r| is_ready(r, game))
+        // Версию Proton для игры Steam выбирает сам Steam: одна строка на префикс.
+        .filter(|r| r.kind != steam || r.prefix.as_ref().is_none_or(|p| seen.insert(p)))
+        .map(|r| choice(r, false))
+        .collect();
+    if manual {
+        let raw = |r: &&RuntimeView| {
+            let fits = r.proton.as_ref().is_some_and(|p| p.problem.is_none());
+            r.kind == steam && r.prefix.is_some() && fits
+        };
+        list.extend(runtimes.iter().filter(raw).map(|r| choice(r, true)));
+    }
+    list.sort_by_key(|c| {
+        let rank = if c.plain_wine {
+            2
+        } else {
+            u8::from(c.needs_preparation)
+        };
+        (rank, !c.has_saves, !c.preferred)
+    });
+    list
+}
+
 impl Core {
+    /// То, что в окне не даёт выбрать список: среда не готова или не подходит установке.
+    pub async fn require_ready(&self, game: Uuid, runtime: Uuid) -> Result<()> {
+        let game = self.find_game(game).await?;
+        self.find_runtime(runtime).await?;
+        let list = self.runtimes().await?;
+        if list.iter().any(|r| r.id == runtime && is_ready(r, game.id)) {
+            return Ok(());
+        }
+        let list = choices(&list, game.id, game.source_kind == SourceKind::Manual);
+        Err(if list.iter().any(|c| c.id == runtime) {
+            Error::new(
+                "RUNTIME_NOT_PREPARED",
+                "Эта пара Proton и префикса ещё не подготовлена",
+                runtime,
+                "Попросите человека подготовить её в окне Runekeeper при выборе среды профиля, затем вызовите overview",
+            )
+        } else {
+            Error::new(
+                "RUNTIME_NOT_SUITABLE",
+                "Среда не подходит этой установке игры",
+                runtime,
+                "Возьмите среду из списка runtimes этой установки в overview",
+            )
+        })
+    }
+
     pub async fn proton_space(&self, id: Uuid) -> Result<Space> {
         let runtime = for_windows(self.find_runtime(id).await?)?;
         let data = self.workspace.locations().data.clone();

@@ -73,6 +73,7 @@ echo "папка $PWD, аккаунт 76561198000012345"
 mode="$(cat "$ctl/mode")"
 case "$mode" in
   fail) echo "ошибка" >&2; exit 3 ;;
+  exception) printf '\033]0;title\007\033[31m01ac:err:seh:NtRaiseException Unhandled exception code c0000409 flags 1\033[0m\n' >&2 ;;
   silent) exit 0 ;;
   hang) for ((i = 0; i < 1500; i++)); do [ -e "$ctl/stop" ] && exit 0; sleep 0.02; done; exit 0 ;;
 esac
@@ -494,6 +495,28 @@ async fn wine_checks_windows_hash_and_never_uses_steam_save_or_runs_runner_durin
     assert!(check.plan.is_none());
     assert!(!prefix.join("started").exists());
     assert!(!env.own_save().exists());
+}
+
+#[tokio::test]
+async fn wine_exception_wins_over_launcher_zero_without_skipping_backup() {
+    let env = Env::new().await;
+    env.set("mode", "exception");
+    env.set("save", env.own_save().to_str().unwrap());
+    let session = env.start(&env.profile).await.unwrap();
+    let (end, _) = env.play(session).await;
+    assert_eq!(end.status, Status::Failed);
+    assert_eq!(end.error_code.as_deref(), Some("WINE_UNHANDLED_EXCEPTION"));
+    assert_eq!(end.exit_code, Some(0));
+    assert!(end.backup_after.is_some());
+    let log = fs::read_to_string(
+        env.workspace
+            .locations()
+            .data
+            .join(format!("logs/session-{}.jsonl", end.id)),
+    )
+    .unwrap();
+    assert!(log.contains("c0000409") && !log.contains("title"));
+    assert!(log.contains("game_exit"));
 }
 
 #[tokio::test]

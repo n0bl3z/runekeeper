@@ -57,6 +57,7 @@ pub struct RuntimeView {
     pub name: String,
     pub version: Option<String>,
     pub runner: Option<String>,
+    pub plain_wine: bool,
     pub prefix: Option<String>,
     pub proton: Option<crate::proton::OptionView>,
     pub unavailable: std::collections::HashMap<Uuid, String>,
@@ -304,8 +305,21 @@ pub struct LogLine {
     pub text: Option<String>,
 }
 
+/// Наблюдения за игрой, отдельно от кода возврата ME3 или оболочки.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExitView {
+    pub early: bool,
+    pub exception: Option<String>,
+    pub launcher_exit: Option<i32>,
+    /// None у старого журнала без списка на момент запуска.
+    pub loaders: Option<Vec<String>>,
+    pub recent: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct LogView {
+    pub exit: Option<ExitView>,
     pub session: SessionView,
     /// Последние строки, всего их `total`.
     pub lines: Vec<LogLine>,

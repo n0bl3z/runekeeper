@@ -15,7 +15,7 @@ pub use session::{
     Action, AppliedChange, Check, DiagnosticReport, DiagnosticService, FileDiff, FolderState,
     GameGuard, LaunchRequest, Launcher, LeftFile, LeftState, Observer, Preflight, ProcessSource,
     ProxyReport, Recovered, Session, SessionPlan, SystemProcesses, Timing, VersionChange,
-    VersionEntry, VersionPlan,
+    VersionEntry, VersionPlan, plain_log, wine_exception,
 };
 
 pub const ME3_VERSION: &str = "0.14.0";

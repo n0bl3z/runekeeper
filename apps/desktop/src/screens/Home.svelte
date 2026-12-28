@@ -1,9 +1,9 @@
 <script lang="ts">
-  import ProtonSetup from '../components/ProtonSetup.svelte';
-  import WineSetup from '../components/WineSetup.svelte';
+  import RuntimeSelect from '../components/RuntimeSelect.svelte';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
+  import ExitNotice from '../components/ExitNotice.svelte';
   import Empty from '../components/Empty.svelte';
   import LaunchDialog from '../components/LaunchDialog.svelte';
   import Loader from '../components/Loader.svelte';
@@ -57,13 +57,16 @@
   const unsupported = ['LAUNCH_NOT_SUPPORTED', 'STEAM_GAME_REQUIRED', 'RUNTIME_UNSUPPORTED'];
 
   const load = async (id: Id, onprogress: OnProgress) => {
-    const [checks, backups] = await Promise.all([
+    const [checks, backups, log] = await Promise.all([
       backend.analyzeProfile(id, onprogress),
       backend.listBackups(),
+      backend.getSessionLog(id, true).catch(() => null),
     ]);
     const issues = checks.flatMap((c) => c.issues);
     return {
       checks,
+      exit: log?.exit,
+      loaders: issues.find((i) => i.code === 'GAME_DIR_MODIFIED')?.subject,
       blocked: issues.some((i) => i.severity === 'blocker'),
       unsupported: issues.some((i) => unsupported.includes(i.code)),
       warnings: issues.filter((i) => i.severity === 'warning').length,
@@ -128,11 +131,16 @@
 
           {#if installation?.source === 'manual' && !session && (runtime?.kind !== 'wine_custom' || runtime.status !== 'experimental') && app.can('wine') && app.info?.platform === 'Linux'}
             <div class="card wine stack">
-              <ProtonSetup profileId={profile.id} />
-              <WineSetup profileId={profile.id} />
+              <RuntimeSelect
+                installationId={profile.installationId}
+                value={profile.runtimeId}
+                profileId={profile.id}
+              />
             </div>
           {/if}
-          {#if failure}
+          {#if !session && state.exit}
+            <ExitNotice exit={state.exit} currentLoaders={state.loaders} profileId={profile.id} />
+          {:else if failure}
             <Notice tone="blocker">
               <div class="row spread">
                 <p>

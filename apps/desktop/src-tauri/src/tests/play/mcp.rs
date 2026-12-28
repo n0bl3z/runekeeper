@@ -119,7 +119,7 @@ async fn protocol_from_start_to_launch() {
     assert_eq!(seen["profiles"].as_array().unwrap().len(), 2);
     assert_eq!(seen["access"]["level"], "read");
     let new = json!({ "name": "Новый", "installation_id": seen["installations"][0]["id"],
-        "runtime_id": seen["runtimes"][0]["id"] });
+        "runtime_id": seen["installations"][0]["runtimes"][0]["id"] });
     assert_eq!(
         agent.code("create_profile", new.clone()).await,
         "AGENT_LEVEL_LOW"
@@ -458,7 +458,7 @@ async fn window_and_agent_work_at_the_same_time() {
         for i in 0..15 {
             let args = json!({ "name": format!("Агент {i}"),
                 "installation_id": seen["installations"][0]["id"],
-                "runtime_id": seen["runtimes"][0]["id"] });
+                "runtime_id": seen["installations"][0]["runtimes"][0]["id"] });
             let made = agent.ok("create_profile", args).await;
             let args = json!({ "profile_id": made["profile_id"], "make_active": true });
             agent.ok("update_profile", args).await;
@@ -502,4 +502,71 @@ async fn safe_mode_step_is_rated_by_a_human() {
     let plan = agent.plan(finish).await;
     agent.execute(&plan).await;
     assert!(agent.window.safe_modes().await.unwrap().is_empty());
+}
+
+/// Список сред агента повторяет окно: для игры вне Steam пары Proton ждут подготовки в окне.
+#[tokio::test]
+async fn runtimes_match_the_window() {
+    let env = Env::new().await;
+    let folder = env.fx.root.join("manual/Game");
+    common::game_files(&folder);
+    let agent = Agent::new(&env, level(AgentLevel::Change)).await;
+    let manual = agent.window.add_installation(folder).await.unwrap().id;
+    let fix = json!({ "fix": { "kind": "refresh_installations" } });
+    agent.ok("apply_fix", fix).await;
+    let list = async |source: &str| {
+        let seen = agent.ok("overview", json!({})).await;
+        let games = seen["installations"].as_array().unwrap().clone();
+        let game = games.into_iter().find(|g| g["source"] == source).unwrap();
+        (
+            game["id"].clone(),
+            game["runtimes"].as_array().unwrap().clone(),
+        )
+    };
+    let (steam, native) = list("steam").await;
+    assert_eq!(native.len(), 1);
+    assert_eq!(native[0]["needs_preparation"], false);
+    let (id, offered) = list("manual").await;
+    assert_eq!(id, json!(manual));
+    // Неисполняемый Proton и префикс без реестра не предлагает и окно.
+    assert!(offered.is_empty(), "{offered:?}");
+    let apps = env.fx.steam().join("steamapps");
+    script(apps.join("common/Proton 9.0/proton"), "#!/bin/sh\nexit 1");
+    let pfx = apps.join("compatdata/1245620/pfx");
+    common::write(
+        pfx.join("system.reg"),
+        "WINE REGISTRY Version 2\n#arch=win64\n",
+    );
+    common::write(pfx.join("user.reg"), "WINE REGISTRY Version 2\n");
+    fs::create_dir(pfx.join("dosdevices")).unwrap();
+    std::os::unix::fs::symlink(pfx.join("drive_c"), pfx.join("dosdevices/c:")).unwrap();
+    std::os::unix::fs::symlink("/", pfx.join("dosdevices/z:")).unwrap();
+    let (_, offered) = list("manual").await;
+    let raw = offered
+        .iter()
+        .find(|r| r["needs_preparation"] == true)
+        .unwrap();
+    assert_eq!(raw["has_saves"], true, "{raw}");
+
+    let new = |game: &Value, runtime: &Value| json!({ "name": "Вне Steam", "installation_id": game, "runtime_id": runtime });
+    let refused = agent.code("create_profile", new(&id, &raw["id"])).await;
+    assert_eq!(refused, "RUNTIME_NOT_PREPARED");
+    let switch = json!({ "profile_id": env.modded, "installation_id": id });
+    assert_eq!(
+        agent.code("update_profile", switch).await,
+        "RUNTIME_NOT_PREPARED"
+    );
+
+    // Человек подготовил пару в окне: агент видит её без перезапуска.
+    let pair = agent.window.runtimes().await.unwrap();
+    let pair = pair.iter().find(|r| r.kind == "steam_proton").unwrap().id;
+    let ready = json!(agent.window.configure_proton(pair, true).await.unwrap());
+    let (_, offered) = list("manual").await;
+    assert_eq!(
+        (&offered[0]["id"], &offered[0]["needs_preparation"]),
+        (&ready, &json!(false))
+    );
+    let refused = agent.code("create_profile", new(&steam, &ready)).await;
+    assert_eq!(refused, "RUNTIME_NOT_SUITABLE");
+    agent.ok("create_profile", new(&id, &ready)).await;
 }

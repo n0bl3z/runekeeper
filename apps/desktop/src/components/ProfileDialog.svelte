@@ -10,6 +10,7 @@
 
   let { onclose }: { onclose: () => void } = $props();
   const formId = $props.id();
+  let runtimeReady = $state(true);
 
   async function create(input: NewProfile) {
     const result = await app.act(
@@ -23,11 +24,12 @@
 </script>
 
 <Dialog title={t.profiles.create} wide {onclose}>
-  <ProfileForm id={formId} onsubmit={create} />
+  <ProfileForm id={formId} onsubmit={create} bind:runtimeReady />
   {#snippet footer()}
     <Button onclick={onclose}>{t.common.cancel}</Button>
     <Button
       variant="primary"
+      disabled={!runtimeReady}
       onclick={() => (document.getElementById(formId) as HTMLFormElement).requestSubmit()}
     >
       {t.profiles.create}

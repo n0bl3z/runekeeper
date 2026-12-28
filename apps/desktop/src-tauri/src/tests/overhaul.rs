@@ -99,6 +99,7 @@ fn staging(fixture: &Fixture) -> usize {
 
 #[tokio::test]
 async fn two_overhauls_live_apart_and_unknown_one_is_reused_by_recipe() {
+    let _one = ONE_GAME.lock().await;
     let fixture = installed();
     let core = open(&fixture).await.unwrap();
     let first = duskfall(&core, &fixture, "Сумрак").await;
@@ -219,6 +220,7 @@ async fn two_overhauls_live_apart_and_unknown_one_is_reused_by_recipe() {
 
 #[tokio::test]
 async fn settings_keep_layers_and_mandatory_values() {
+    let _one = ONE_GAME.lock().await;
     let fixture = installed();
     let core = open(&fixture).await.unwrap();
     let id = core.add_overhaul(zip(&fixture, "duskfall.zip", DUSKFALL));
@@ -317,6 +319,7 @@ async fn settings_keep_layers_and_mandatory_values() {
 
 #[tokio::test]
 async fn purpose_is_chosen_by_hand_and_addon_names_its_base() {
+    let _one = ONE_GAME.lock().await;
     let fixture = installed();
     let core = open(&fixture).await.unwrap();
     let base = duskfall(&core, &fixture, "Сумрак").await;

@@ -211,6 +211,7 @@ async fn crowded_folder_becomes_several_mods_in_one_step() {
 
 #[tokio::test]
 async fn foreign_recipe_builds_and_ready_build_is_edited() {
+    let _one = ONE_GAME.lock().await;
     let fixture = installed();
     let core = open(&fixture).await.unwrap();
     let archive = write_7z(&fixture.root, "ashen.7z", ASHEN);

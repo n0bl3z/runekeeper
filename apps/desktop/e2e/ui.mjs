@@ -35,12 +35,27 @@ const click =
   (page) =>
     page.getByRole(role, { name }).first().click();
 
+/** Выбор пункта в собственном combobox (Select.svelte) по value, индексу или тексту. */
+async function choose(page, target, pick) {
+  const combo = typeof target === 'string' ? page.getByRole('combobox', { name: target }) : target;
+  await combo.click();
+  const listId = await combo.getAttribute('aria-controls');
+  const options = page.locator(`#${listId} [role="option"]`);
+  if (typeof pick === 'object' && 'index' in pick) {
+    await options.nth(pick.index).click();
+  } else if (typeof pick === 'string') {
+    const byValue = options.locator(`xpath=self::*[@data-value="${pick}"]`);
+    if (await byValue.count()) await byValue.first().click();
+    else await options.filter({ hasText: pick }).first().click();
+  }
+}
+
 /** Мастер большого мода до нужного шага: 1 — состав, 2 — требования, 3 — предпросмотр. */
 const wizard = (steps) => async (page) => {
   await click('Импортировать большой мод')(page);
   await click('Выбрать архив мода', 'menuitem')(page);
   await page.getByLabel('Точная версия релиза').fill('2.0');
-  await page.getByLabel('Вариант автора').selectOption({ index: 1 });
+  await choose(page, 'Вариант автора', { index: 1 });
   const next = click('Далее');
   if (steps > 0) {
     await next(page);
@@ -50,7 +65,7 @@ const wizard = (steps) => async (page) => {
   if (steps > 1) await next(page);
   if (steps > 2) {
     await next(page);
-    await page.getByLabel('Значение combat.damage_scale').selectOption({ index: 2 });
+    await choose(page, 'Значение combat.damage_scale', { index: 2 });
     await page.getByRole('button', { name: 'Вернуть значение автора' }).waitFor();
   }
 };
@@ -67,7 +82,6 @@ const welcome = (step) => async (page) => {
   await page.locator('.choice').first().click();
   for (let i = 0; i < step; i++) {
     await click('Далее')(page);
-    if (i === 0) await page.locator('.choice').first().click();
   }
 };
 
@@ -79,6 +93,24 @@ const screens = [
   ['mods', '#/mods'],
   ['profiles', '#/profiles'],
   ['profile-settings', '#/profiles/vanilla', click('Настройки', 'tab')],
+  [
+    'profile-settings-runtime',
+    '#/profiles/vanilla',
+    async (page) => {
+      await click('Настройки', 'tab')(page);
+      await choose(page, 'Установка игры', 'inst-manual');
+      await page.getByRole('combobox', { name: 'Среда запуска' }).click();
+    },
+  ],
+  [
+    'profile-settings-proton',
+    '#/profiles/vanilla',
+    async (page) => {
+      await click('Настройки', 'tab')(page);
+      await choose(page, 'Установка игры', 'inst-manual');
+      await page.getByRole('button', { name: 'Создать копию и выбрать' }).waitFor();
+    },
+  ],
   ['profile-history', '#/profiles', click('История', 'tab')],
   ['doctor', '#/doctor/heavy'],
   ['doctor-warnings', '#/doctor'],
@@ -183,7 +215,7 @@ const screens = [
     '#/home',
     async (page) => {
       await click('Играть')(page);
-      await page.getByLabel('Аккаунт с сохранениями').selectOption('a');
+      await choose(page, 'Аккаунт с сохранениями', 'a');
       await page.getByRole('checkbox', { name: /Создать для профиля/ }).click();
       await page.getByText('Команда запуска').waitFor();
     },
@@ -207,7 +239,7 @@ const screens = [
     async (page) => {
       await click('Локальные', 'tab')(page);
       await click('Выбрать архив')(page);
-      await page.getByLabel('Папка с файлами игры').selectOption('Обычный');
+      await choose(page, 'Папка с файлами игры', 'Обычный');
       await page.getByText('Пересечения с профилем').waitFor();
     },
   ],
@@ -254,7 +286,7 @@ const screens = [
       await page.getByRole('checkbox', { name: /Это большой мод/ }).scrollIntoViewIfNeeded();
     },
   ],
-  ['mods-overhaul', '#/mods', (page) => page.getByLabel('Показать').selectOption('overhaul')],
+  ['mods-overhaul', '#/mods', (page) => choose(page, 'Показать', 'overhaul')],
   ['mod-overhaul-addon', '#/mods/dusk-voices'],
   ['profile-overhaul', '#/profiles/dusk'],
   ['profile-overhaul-import-only', '#/profiles/crown'],
@@ -264,7 +296,7 @@ const screens = [
     '#/profiles/dusk',
     async (page) => {
       await click('Настройки', 'tab')(page);
-      await page.getByLabel('Значение ui.hints').selectOption({ index: 1 });
+      await choose(page, 'Значение ui.hints', { index: 1 });
       await page.getByRole('button', { name: 'Сохранить настройки' }).scrollIntoViewIfNeeded();
     },
   ],
@@ -303,7 +335,7 @@ const screens = [
     'dialog-base-conflict',
     '#/mods',
     async (page) => {
-      await page.locator('.bar select').nth(1).selectOption('dusk');
+      await choose(page, page.locator('.bar [role="combobox"]').nth(1), 'dusk');
       await page
         .locator('.outside li', { hasText: 'Полая корона' })
         .getByRole('button', { name: 'Добавить в профиль' })
@@ -462,15 +494,15 @@ async function wizardSteps(size) {
     const page = await open(size, '?demo=first-run');
     await welcome(step)(page);
     await page.waitForTimeout(400);
-    // Список сред у человека бывает длиннее окна.
-    if (step < 2)
+    // Список установок у человека бывает длиннее окна.
+    if (step === 0)
       await page.evaluate(() => {
         const last = [...document.querySelectorAll('.choice')].at(-1);
         for (let i = 0; i < 14; i++) last.after(last.cloneNode(true));
       });
     for (const bad of [...(await page.evaluate(wizardFills)), ...(await page.evaluate(layout))])
       problems.push(`${label}, шаг ${step + 1}: ${bad}`);
-    if (step < 2) {
+    if (step === 0) {
       const reached = await page.evaluate(() => {
         const list = document.querySelector('.content');
         list.scrollTop = list.scrollHeight;
@@ -601,6 +633,23 @@ async function keyboard() {
   assert.equal((await focused()).label, 'Создать копию');
   await page.keyboard.press('Escape');
   assert.equal((await focused()).label, 'Действия: Vanilla+');
+
+  // Список Select: Enter открывает, стрелки меняют активный пункт, Escape закрывает.
+  await page.goto(`${base}#/profiles/vanilla`);
+  await page.waitForTimeout(400);
+  await click('Настройки', 'tab')(page);
+  await choose(page, 'Установка игры', 'inst-manual');
+  const runtimeCombo = page.getByRole('combobox', { name: 'Среда запуска' });
+  await runtimeCombo.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await runtimeCombo.getAttribute('aria-expanded'), 'true');
+  await page.keyboard.press('End');
+  await page.keyboard.press('Enter');
+  assert.equal(await runtimeCombo.getAttribute('aria-expanded'), 'false');
+  assert.match(await runtimeCombo.textContent(), /Системный Wine/);
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Escape');
+  assert.equal(await runtimeCombo.getAttribute('aria-expanded'), 'false');
   await page.context().close();
 }
 

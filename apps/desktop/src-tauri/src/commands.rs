@@ -717,8 +717,18 @@ async fn reset_proxy_settings(app: State<'_, App>, profile_id: Uuid) -> Result<(
 }
 
 #[tauri::command]
-async fn get_session_log(app: State<'_, App>, profile_id: Uuid) -> Result<Option<LogView>> {
-    app.core().await?.session_log(profile_id).await
+async fn get_session_log(
+    app: State<'_, App>,
+    profile_id: Uuid,
+    summary_only: Option<bool>,
+) -> Result<Option<LogView>> {
+    let mut view = app.core().await?.session_log(profile_id).await?;
+    if summary_only == Some(true)
+        && let Some(log) = &mut view
+    {
+        log.lines.clear();
+    }
+    Ok(view)
 }
 
 #[tauri::command]

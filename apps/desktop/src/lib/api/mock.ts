@@ -139,20 +139,124 @@ const installations: Installation[] = [
   },
 ];
 
-const runtimes: Runtime[] = [
+const baseRuntimes: Runtime[] = [
   {
     id: 'rt-proton',
     kind: 'steam_proton',
-    name: 'Steam Proton',
-    version: '9.0',
+    name: 'Proton 11.0',
+    version: '11.0-3',
+    prefix: '/demo/SteamLibrary/steamapps/compatdata/1245620/pfx',
     status: 'supported',
+    proton: {
+      label: 'Elden Ring · Steam',
+      hasSaves: true,
+      preferred: true,
+      problem: null,
+    },
+    unavailable: {
+      'inst-manual': 'Для игры вне Steam выберите Proton с Windows ME3 или настройте Wine',
+    },
+  },
+  {
+    id: 'rt-proton-10-save',
+    kind: 'steam_proton',
+    name: 'Proton 10.0',
+    version: '10.0-2',
+    prefix: '/demo/SteamLibrary/steamapps/compatdata/1245620/pfx',
+    status: 'supported',
+    proton: {
+      label: 'Elden Ring · Steam',
+      hasSaves: true,
+      preferred: false,
+      problem: null,
+    },
+    unavailable: {
+      'inst-manual': 'Для игры вне Steam выберите Proton с Windows ME3 или настройте Wine',
+    },
+  },
+  {
+    id: 'rt-proton-9-save',
+    kind: 'steam_proton',
+    name: 'Proton 9.0',
+    version: '9.0-4',
+    prefix: '/demo/SteamLibrary/steamapps/compatdata/1245620/pfx',
+    status: 'supported',
+    proton: {
+      label: 'Elden Ring · Steam',
+      hasSaves: true,
+      preferred: false,
+      problem: null,
+    },
+    unavailable: {
+      'inst-manual': 'Для игры вне Steam выберите Proton с Windows ME3 или настройте Wine',
+    },
+  },
+  {
+    id: 'rt-proton-11-empty',
+    kind: 'steam_proton',
+    name: 'Proton 11.0',
+    version: '11.0-3',
+    prefix: '/demo/SteamLibrary/steamapps/compatdata/3000000001/pfx',
+    status: 'supported',
+    proton: {
+      label: 'Ярлык Elden Ring',
+      hasSaves: false,
+      preferred: false,
+      problem: null,
+    },
+    unavailable: {
+      'inst-steam': 'Steam использует собственный префикс игры',
+      'inst-manual': 'Для игры вне Steam выберите Proton с Windows ME3 или настройте Wine',
+    },
+  },
+  {
+    id: 'rt-proton-10-empty',
+    kind: 'steam_proton',
+    name: 'Proton 10.0',
+    version: '10.0-2',
+    prefix: '/demo/SteamLibrary/steamapps/compatdata/3000000001/pfx',
+    status: 'supported',
+    proton: {
+      label: 'Ярлык Elden Ring',
+      hasSaves: false,
+      preferred: false,
+      problem: null,
+    },
+    unavailable: {
+      'inst-steam': 'Steam использует собственный префикс игры',
+      'inst-manual': 'Для игры вне Steam выберите Proton с Windows ME3 или настройте Wine',
+    },
+  },
+  {
+    id: 'rt-proton-9-empty',
+    kind: 'steam_proton',
+    name: 'Proton 9.0',
+    version: '9.0-4',
+    prefix: '/demo/SteamLibrary/steamapps/compatdata/3000000001/pfx',
+    status: 'supported',
+    proton: {
+      label: 'Ярлык Elden Ring',
+      hasSaves: false,
+      preferred: false,
+      problem: null,
+    },
+    unavailable: {
+      'inst-steam': 'Steam использует собственный префикс игры',
+      'inst-manual': 'Для игры вне Steam выберите Proton с Windows ME3 или настройте Wine',
+    },
   },
   {
     id: 'rt-wine',
     kind: 'wine_custom',
-    name: 'Wine (свой префикс)',
-    version: '10.0',
+    name: 'Системный Wine',
+    version: '11.23',
+    runner: '/usr/bin/wine',
+    prefix: '/demo/.wine',
+    plainWine: true,
     status: 'experimental',
+    unavailable: {
+      'inst-steam': 'Для этой установки выберите Proton из Steam с нативным ME3',
+    },
   },
 ];
 
@@ -1097,6 +1201,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         ]
       : [];
   let known = scenario === 'first-run' ? [] : installations;
+  let runtimes = structuredClone(baseRuntimes);
   let nextId = 1;
   let draftPlan: BuildManifest | null = null;
   let picksFolder = false;
@@ -1333,8 +1438,28 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         known = installations;
         return installations[1];
       }),
-    protonSpace: () => reply(() => ({ bytes: 0, free: 0 })),
-    configureProton: (runtimeId) => reply(() => runtimeId),
+    protonSpace: () => reply(() => ({ bytes: 420 * MB, free: 48_000 * MB })),
+    configureProton: (runtimeId, copy) =>
+      reply(() => {
+        const src = runtimes.find((r) => r.id === runtimeId);
+        const id = `rt-proton-ready-${nextId++}`;
+        runtimes = [
+          ...runtimes,
+          {
+            id,
+            kind: 'wine_custom',
+            name: `${src?.name ?? 'Proton'} · Windows ME3 · ${copy ? 'копия' : 'исходный префикс'}`,
+            version: src?.version ?? '',
+            prefix: copy ? `/demo/runekeeper/proton-${nextId}/pfx` : src?.prefix,
+            plainWine: false,
+            status: 'experimental',
+            unavailable: {
+              'inst-steam': 'Для этой установки выберите Proton из Steam с нативным ME3',
+            },
+          },
+        ];
+        return id;
+      }),
     configureWine: () => reply(() => null),
     listRuntimes: () => reply(() => runtimes),
     validateRuntime: (_, runtimeId) =>

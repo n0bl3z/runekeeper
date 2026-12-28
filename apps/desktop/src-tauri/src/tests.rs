@@ -130,6 +130,7 @@ impl er_launch::ProcessSource for NoProcesses {
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_cannot_confirm_the_game_is_closed() {
+    let _one = ONE_GAME.lock().await;
     let fixture = installed();
     let core = Core::open(locations(&fixture), fixture.sources())
         .await
@@ -214,6 +215,7 @@ fn codes(checks: &[CheckView], section: &str) -> Vec<&'static str> {
 
 #[tokio::test]
 async fn first_run_to_conflict_survives_restart() {
+    let _one = ONE_GAME.lock().await;
     let fixture = installed();
     let core = open(&fixture).await.unwrap();
     assert!(core.installations().await.unwrap().is_empty());
@@ -395,6 +397,7 @@ async fn cancelled_import_leaves_nothing_and_can_be_repeated() {
 
 #[tokio::test]
 async fn missing_game_is_reported_and_recovers() {
+    let _one = ONE_GAME.lock().await;
     let fixture = installed();
     let core = open(&fixture).await.unwrap();
     let id = profile(&core, "П").await.unwrap();

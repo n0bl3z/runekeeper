@@ -58,6 +58,103 @@ fn session(record: &SessionRecord, watched: bool) -> SessionView {
     }
 }
 
+/// Короткий сеанс сам по себе не доказывает сбой. Показываем подсказку,
+/// но оставляем итог успешного выхода без исключения неизменным.
+const EARLY_EXIT_SECONDS: i64 = 15;
+
+fn parse_log(
+    bytes: &[u8],
+    session: SessionView,
+    account: &str,
+    launcher_exit: Option<i32>,
+) -> LogView {
+    let mut lines = Vec::new();
+    let mut exception = None;
+    let mut running = None;
+    let mut cleaning = None;
+    let mut seconds = None;
+    let mut loaders = None;
+    for row in String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        let text = |v: &Value| {
+            v.as_str()
+                .map(|s| er_launch::plain_log(s).replace(account, "<account>"))
+        };
+        match row["event"].as_str() {
+            Some("game_exit") => {
+                seconds = row["seconds"].as_i64();
+                continue;
+            }
+            Some("loaders") => {
+                loaders = row["names"]
+                    .as_array()
+                    .map(|names| names.iter().filter_map(text).collect());
+                continue;
+            }
+            Some("state" | "me3") => {}
+            _ => continue,
+        }
+        let line = LogLine {
+            time: row["time"].as_i64(),
+            status: text(&row["session"]["status"]),
+            code: text(&row["session"]["errorCode"]),
+            text: text(&row["line"]),
+        };
+        match line.status.as_deref() {
+            Some("running") if running.is_none() => running = line.time,
+            Some("cleaning") if cleaning.is_none() => cleaning = line.time,
+            _ => {}
+        }
+        if let Some(code) = line.text.as_deref().and_then(er_launch::wine_exception) {
+            exception = Some(code);
+        }
+        lines.push(line);
+    }
+    // Для прежних журналов берём верхнюю оценку, без времени запуска ME3.
+    let duration = seconds.or_else(|| cleaning?.checked_sub(running?));
+    let early = duration.is_some_and(|s| (0..EARLY_EXIT_SECONDS).contains(&s));
+    let exit = if session.status.is_finished() && (early || exception.is_some()) {
+        let mut recent: Vec<String> = lines
+            .iter()
+            .rev()
+            .filter_map(|l| l.text.as_deref())
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.contains(":fixme:")
+                    && !s.contains(":trace:")
+                    && !s.contains("attach_request=")
+                    && er_launch::wine_exception(s).is_none()
+            })
+            .take(3)
+            .map(|s| s.chars().take(240).collect())
+            .collect();
+        recent.reverse();
+        Some(ExitView {
+            early,
+            exception,
+            launcher_exit,
+            loaders,
+            recent,
+        })
+    } else {
+        None
+    };
+    lines.dedup_by(|next, last| {
+        next.text.is_none() && (&next.status, &next.code) == (&last.status, &last.code)
+    });
+    let total = lines.len();
+    lines.drain(..total.saturating_sub(MAX_LOG_LINES));
+    LogView {
+        session,
+        lines,
+        total,
+        exit,
+    }
+}
+
 fn account_not_found() -> Error {
     Error::new(
         "ACCOUNT_NOT_FOUND",
@@ -395,32 +492,13 @@ impl Core {
                 ));
             }
         };
-        let account = last.account_ref.as_deref().unwrap_or("acct-");
-        let mut lines: Vec<LogLine> = String::from_utf8_lossy(&text)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .map(|line| {
-                let text = |value: &Value| value.as_str().map(|s| s.replace(account, "<account>"));
-                LogLine {
-                    time: line["time"].as_i64(),
-                    status: text(&line["session"]["status"]),
-                    code: text(&line["session"]["errorCode"]),
-                    text: text(&line["line"]),
-                }
-            })
-            .collect();
-        // Состояние записывается и тогда, когда изменились только подробности сессии.
-        lines.dedup_by(|next, last| {
-            next.text.is_none() && (&next.status, &next.code) == (&last.status, &last.code)
-        });
-        let total = lines.len();
-        lines.drain(..total.saturating_sub(MAX_LOG_LINES));
         let watched = lock(&self.watched).contains(&last.id);
-        Ok(Some(LogView {
-            session: session(&last, watched),
-            lines,
-            total,
-        }))
+        blocking(move || {
+            let account = last.account_ref.as_deref().unwrap_or("acct-");
+            let view = session(&last, watched);
+            Some(parse_log(&text, view, account, last.exit_code))
+        })
+        .await
     }
 
     // Сохранения
@@ -563,5 +641,82 @@ impl Core {
             ));
         }
         self.change_settings(|s| s.backup_limit = limit)
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    fn read(body: &str) -> LogView {
+        let session = SessionView {
+            id: Uuid::new_v4(),
+            profile_id: Uuid::new_v4(),
+            installation_id: Uuid::new_v4(),
+            status: SessionStatus::Completed,
+            started_at: 0,
+            error_code: None,
+            needs_recovery: false,
+            proxy_files: vec![],
+            proxy: None,
+        };
+        parse_log(body.as_bytes(), session, "acct-1", Some(0))
+    }
+
+    #[test]
+    fn early_exit_is_a_notice_not_a_crash() {
+        let log = read(
+            r#"{"event":"loaders","names":["dxgi.dll"]}
+{"event":"game_exit","seconds":9}
+{"event":"me3","line":"Host successfully attached"}
+{"event":"me3","line":"01ac:fixme:noise"}"#,
+        );
+        assert_eq!(log.session.status, SessionStatus::Completed);
+        assert_eq!(log.session.error_code, None);
+        let exit = log.exit.unwrap();
+        assert!(exit.early && exit.exception.is_none());
+        assert_eq!(exit.recent, ["Host successfully attached"]);
+        assert_eq!(exit.loaders.unwrap(), ["dxgi.dll"]);
+    }
+
+    #[test]
+    fn ordinary_short_session_and_noise_have_no_failure() {
+        let log = read(
+            r#"{"event":"game_exit","seconds":20}
+{"event":"me3","line":"00b4:fixme:wineusb:query_id Unhandled ID query type 0x5."}"#,
+        );
+        assert!(log.exit.is_none());
+        assert_eq!(log.session.status, SessionStatus::Completed);
+    }
+
+    #[test]
+    fn legacy_zero_exit_still_explains_wine_exception() {
+        let log = read(
+            r#"{"event":"state","time":100,"session":{"status":"starting"}}
+{"event":"state","time":116,"session":{"status":"running"}}
+{"event":"state","time":124,"session":{"status":"cleaning"}}
+{"event":"me3","line":"\u001b]0;me3\u0007\u001b[32mHost successfully attached\u001b[0m"}
+{"event":"me3","line":"01ac:err:seh:NtRaiseException Unhandled exception code c0000409 flags 1"}
+{"event":"state","time":124,"session":{"status":"completed","exitCode":0}}"#,
+        );
+        let exit = log.exit.unwrap();
+        assert!(exit.early && exit.loaders.is_none());
+        assert_eq!(exit.exception.as_deref(), Some("0xC0000409"));
+        assert_eq!(exit.launcher_exit, Some(0));
+        assert_eq!(
+            log.lines[3].text.as_deref(),
+            Some("Host successfully attached")
+        );
+    }
+
+    #[test]
+    fn late_exception_is_not_called_an_early_exit() {
+        let log = read(
+            r#"{"event":"game_exit","seconds":3600}
+{"event":"me3","line":"wine: Unhandled exception code 0xc0000005 at address 0"}"#,
+        );
+        let exit = log.exit.unwrap();
+        assert!(!exit.early);
+        assert_eq!(exit.exception.as_deref(), Some("0xC0000005"));
     }
 }

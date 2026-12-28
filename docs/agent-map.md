@@ -134,8 +134,11 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 
 ## C02 — Wine
 
+- При выходе игры `session/log.rs` очищает управляющие последовательности и распознаёт исключения Wine. В `src-tauri/src/play.rs` функция `parse_log` разбирает в том числе старые журналы. `get_session_log` с `summaryOnly` отдаёт сводку без массива строк. `ExitNotice.svelte` показывает её на главной и в окне журнала.
+
 - `configure_wine` в commands.rs получает оба пути через системные диалоги, проверяет пару через `er_platform::check_wine` и возвращает ID среды. Выбор в мастере или на главной привязывает её к профилю. Список путей доступен в настройках.
-- `ProtonSetup.svelte`, `lib/runtimes.ts` и `src-tauri/src/proton.rs` выбирают и копируют префикс для ручной установки. В `wine_custom` наличие `steam_dir` выбирает скрипт Proton. См. [ADR 0006](adr/0006-proton.md).
+- `RuntimeSelect.svelte`, `lib/runtimes.ts` и `src-tauri/src/proton.rs` выбирают и копируют префикс для ручной установки. В `wine_custom` наличие `steam_dir` выбирает скрипт Proton. См. [ADR 0006](adr/0006-proton.md).
+- Список сред для установки собирают `runtimeChoices` в `lib/runtimes.ts` (окно) и `choices` в `src-tauri/src/proton.rs` (MCP, `overview`). **Правила отбора менять в обоих местах,** сверяет `runtimes_match_the_window`. `Core::require_ready` не даёт агенту поставить в профиль неподготовленную или неподходящую среду.
 - `LaunchInput::plan` формирует аргументы Windows ME3 и WINEPREFIX либо STEAM_COMPAT_* для Proton. `session/preflight.rs` сверяет три хеша, `session/mod.rs` передаёт окружение дочернему процессу. Поиск сейва использует выбранный prefix. [Проверки](testing/C02.md).
 
 ## Сохранения: `er-launch::saves`
@@ -172,7 +175,7 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 - **`plan` содержит локальные пути,** в отчёты его не вкладывать. `SessionRecord` и `logs/session-<id>.jsonl` путей и имени аккаунта не содержат.
 - **`Session` держит блокировку установки.** Если значение отбросить, игра продолжит работать, сессию подхватит `recover`. При закрытии окна ничего завершать не нужно.
 - **Ротацию копий** запуск не выполняет: предложить `plan_retention` после сессии должен UI.
-- **Итоги сессии** (`errorCode`): `LAUNCHER_FAILED`, `GAME_NOT_STARTED`, `GAME_CRASHED`, `INTERRUPTED`, `DISMISSED`, при `recovery_required` — `GAME_START_TIMEOUT`, `GAME_STATE_UNKNOWN`, `GAME_RUNNING_UNCONFIRMED`, `LAUNCH_UNCONFIRMED` или код ошибки копирования сейва.
+- **Итоги сессии** (`errorCode`): `LAUNCHER_FAILED`, `GAME_NOT_STARTED`, `GAME_CRASHED`, `WINE_UNHANDLED_EXCEPTION`, `INTERRUPTED`, `DISMISSED`, при `recovery_required` — `GAME_START_TIMEOUT`, `GAME_STATE_UNKNOWN`, `GAME_RUNNING_UNCONFIRMED`, `LAUNCH_UNCONFIRMED` или код ошибки копирования сейва.
 
 Команды — в `README.md`.
 

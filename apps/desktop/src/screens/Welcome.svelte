@@ -1,7 +1,6 @@
 <script lang="ts">
-  import ProtonSetup from '../components/ProtonSetup.svelte';
-  import { ready, protonGroups } from '../lib/runtimes';
-  import WineSetup from '../components/WineSetup.svelte';
+  import RuntimeSelect from '../components/RuntimeSelect.svelte';
+  import { ready } from '../lib/runtimes';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
@@ -145,30 +144,7 @@
           </Button>
         </div>
       {:else if step === 'runtime'}
-        {#if manual && !runtimeId}
-          <ProtonSetup onchoose={(id) => (runtimeId = id)} />
-        {/if}
-        {#each available as r (r.id)}
-          {@render choice(
-            'runtime',
-            r,
-            [
-              r.kind === 'steam_proton' ? t.welcome.native : r.version,
-              r.kind === 'wine_custom' && r.runner,
-              r.prefix && t.welcome.prefix(r.prefix),
-            ]
-              .filter(Boolean)
-              .join('. '),
-            runtimeId === r.id,
-            (id) => (runtimeId = id),
-          )}
-        {:else}{#if !manual}<Notice tone="warning">{t.settings.noRuntimes}</Notice>{/if}{/each}
-        {#if manual}
-          {#if runtimeId && protonGroups(app.runtimes).length}
-            <div><Button small onclick={() => (runtimeId = '')}>{t.welcome.proton}</Button></div>
-          {/if}
-          <WineSetup onchoose={(id) => (runtimeId = id)} />
-        {/if}
+        <RuntimeSelect {installationId} bind:value={runtimeId} />
         {#if blocked.length}
           <details>
             <summary>{t.welcome.blocked}</summary>

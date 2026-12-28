@@ -23,6 +23,7 @@
 
 {#if app.info?.platform === 'Linux' && app.can('wine')}
   <div class="stack">
+    <p class="small">{t.welcome.wineWarning}</p>
     <p class="small muted">{t.welcome.wineHint}</p>
     <div>
       <Button small disabled={busy} onclick={configure}>
