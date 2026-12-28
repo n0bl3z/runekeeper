@@ -28,7 +28,9 @@
   let installing = $state(false);
 
   let target = $state(NEW);
-  let profileId = $state(untrack(() => app.activeId ?? LIBRARY));
+  let profileId = $state(
+    untrack(() => (app.activeId && !app.sessionOf(app.activeId) ? app.activeId : LIBRARY)),
+  );
   let name = $state('');
   let version = $state(new Date().toLocaleDateString('sv'));
   let packageRoot = $state(NONE);
@@ -144,7 +146,10 @@
           label={t.import.profile}
           bind:value={profileId}
           options={[
-            ...app.profiles.map((p) => ({ value: p.id, label: p.name })),
+            // Профиль с запущенной игрой менять нельзя, но в библиотеку мод поставить можно.
+            ...app.profiles
+              .filter((p) => !app.sessionOf(p.id))
+              .map((p) => ({ value: p.id, label: p.name })),
             { value: LIBRARY, label: t.import.libraryOnly },
           ]}
         />

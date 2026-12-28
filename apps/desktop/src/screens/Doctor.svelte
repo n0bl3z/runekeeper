@@ -3,7 +3,9 @@
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
   import Empty from '../components/Empty.svelte';
+  import IssueActions from '../components/IssueActions.svelte';
   import Loader from '../components/Loader.svelte';
+  import Locked from '../components/Locked.svelte';
   import Menu from '../components/Menu.svelte';
   import Notice from '../components/Notice.svelte';
   import Select from '../components/Select.svelte';
@@ -216,14 +218,6 @@
                       <Button variant="primary" icon={Puzzle} href={href('browse')}>
                         {t.nav.browse}
                       </Button>
-                    {:else if check.id === 'game'}
-                      <Button variant="primary" icon={FolderOpen} href={href('settings')}>
-                        {t.doctor.settings}
-                      </Button>
-                    {:else if check.id === 'runtime' && issue.severity === 'blocker'}
-                      <Button variant="primary" icon={Monitor} href={href('profiles', profile.id)}>
-                        {t.doctor.profileSettings}
-                      </Button>
                     {:else if issue.code === 'FILE_OVERWRITE' || issue.code === 'MERGE_REQUIRED'}
                       <Button
                         variant={issue.code === 'MERGE_REQUIRED' ? 'secondary' : 'primary'}
@@ -232,27 +226,33 @@
                       >
                         {t.doctor.order}
                       </Button>
+                    {:else}
+                      <IssueActions {issue} profileId={profile.id} primary />
                     {/if}
                     {#if issue.modIds.length}
-                      <Menu
-                        text={t.doctor.disable}
-                        primary={issue.code === 'MERGE_REQUIRED'}
-                        icon={Power}
-                        label={t.doctor.disableWhich}
-                        items={issue.modIds.map((id) => {
-                          const name = app.mod(id)?.name ?? id;
-                          return {
-                            label: name,
-                            run: () =>
-                              void app.act(
-                                () => backend.setModEnabled(profile.id, id, false),
-                                t.doctor.disabled(name),
-                              ),
-                          };
-                        })}
-                      />
+                      <Locked profileId={profile.id} quiet>
+                        <Menu
+                          text={t.doctor.disable}
+                          primary={issue.code === 'MERGE_REQUIRED'}
+                          icon={Power}
+                          label={t.doctor.disableWhich}
+                          items={issue.modIds.map((id) => {
+                            const name = app.mod(id)?.name ?? id;
+                            return {
+                              label: name,
+                              run: () =>
+                                void app.act(
+                                  () => backend.setModEnabled(profile.id, id, false),
+                                  t.doctor.disabled(name),
+                                ),
+                            };
+                          })}
+                        />
+                      </Locked>
                     {/if}
-                    <Button icon={FileText} feature="logs">{t.doctor.log}</Button>
+                    <Button icon={FileText} feature="logs" onclick={() => (app.logOf = profile.id)}>
+                      {t.doctor.log}
+                    </Button>
                   </div>
                 </section>
               {:else}

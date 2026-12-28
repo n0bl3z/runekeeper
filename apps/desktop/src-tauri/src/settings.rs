@@ -1,6 +1,7 @@
 //! Настройки приложения в `config/settings.json`. Секретов здесь нет.
 use std::{
     fs, io,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
@@ -9,11 +10,20 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const SCHEMA_VERSION: u32 = 1;
+/// Сколько незакреплённых копий сохранений можно хранить на профиль.
+pub const BACKUP_LIMITS: RangeInclusive<usize> = 1..=50;
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     schema_version: u32,
     pub active_profile: Option<Uuid>,
+    /// Поля не было в первых файлах настроек.
+    #[serde(default = "default_limit")]
+    pub backup_limit: usize,
+}
+
+fn default_limit() -> usize {
+    er_launch::saves::DEFAULT_RETENTION_LIMIT
 }
 
 impl Default for Settings {
@@ -21,6 +31,7 @@ impl Default for Settings {
         Self {
             schema_version: SCHEMA_VERSION,
             active_profile: None,
+            backup_limit: default_limit(),
         }
     }
 }
@@ -48,8 +59,11 @@ impl Settings {
             Err(e) => return Err(failed(&path, &e)),
         };
         let detail = match serde_json::from_slice::<Self>(&text) {
-            Ok(found) if found.schema_version == SCHEMA_VERSION => return Ok((found, None)),
-            Ok(found) => format!("schema_version {}", found.schema_version),
+            Ok(found) if found.schema_version != SCHEMA_VERSION => {
+                format!("schema_version {}", found.schema_version)
+            }
+            Ok(found) if BACKUP_LIMITS.contains(&found.backup_limit) => return Ok((found, None)),
+            Ok(found) => format!("backup_limit {}", found.backup_limit),
             Err(e) => e.to_string(),
         };
         let aside = config.join("settings.invalid.json");

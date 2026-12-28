@@ -13,7 +13,7 @@ use er_core::{
     ActiveFile, ActiveMod, Error, FileRole, GameInstallation, InstallationStatus, Issue, Profile,
     ProfileMode, Result, Runtime, RuntimeKind, SavePolicy, Severity, Sha256, normalized_key,
 };
-use er_launch::prepare_launch;
+use er_launch::{Launcher, prepare_launch};
 use er_platform::{APP_ID, Discovery, Sources, add_manual, refresh, save_runtime};
 use er_providers::{
     ImportPreview, ImportRequest, LayoutChoice, Limits, Outcome, Progress, Target, import, preview,
@@ -21,18 +21,29 @@ use er_providers::{
 };
 use er_storage::{Locations, Storage, Workspace};
 use serde::Deserialize;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::{
+    engine::Release,
+    play::Watched,
     settings::Settings,
     views::{self, *},
 };
 
 pub struct Core {
-    workspace: Workspace,
-    db: Storage,
+    pub(crate) workspace: Workspace,
+    pub(crate) db: Storage,
+    pub(crate) launcher: Launcher,
+    pub(crate) watched: Watched,
+    pub(crate) release: Release,
+    /// Номер задачи установки ME3 и способ её отменить.
+    pub(crate) engine_task: Uuid,
+    pub(crate) engine_stop: Mutex<Option<Arc<Notify>>>,
+    /// Подмена папки ME3 и запуск игры не идут одновременно.
+    pub(crate) engine_swap: tokio::sync::Mutex<()>,
     sources: Sources,
-    settings: Mutex<Settings>,
+    pub(crate) settings: Mutex<Settings>,
     /// Поиски идут по одному: `refresh` нельзя запускать параллельно.
     scanning: tokio::sync::Mutex<()>,
     scan: Mutex<Option<Arc<Scan>>>,
@@ -41,8 +52,8 @@ pub struct Core {
     pub notices: Vec<Error>,
 }
 
-struct Scan {
-    discovery: Discovery,
+pub(crate) struct Scan {
+    pub(crate) discovery: Discovery,
     /// Среды, которые пользователь ещё не выбирал. В БД попадают вместе с профилем.
     candidates: Vec<(Runtime, InstallationStatus)>,
 }
@@ -93,7 +104,7 @@ pub struct InstallRequest {
     pub version: String,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -101,7 +112,9 @@ fn not_found(what: &'static str, id: Uuid) -> Error {
     Error::new("NOT_FOUND", what, id, "Обновите список и повторите")
 }
 
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
     tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|e| {
@@ -171,13 +184,18 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
 /// Раздел диагностики для кода ядра.
 fn section(code: &str) -> &'static str {
     match code {
+        "GAME_DIR_MODIFIED" => "folder",
         c if c.starts_with("GAME_") => "game",
         c if c.starts_with("ENGINE_") => "engine",
-        c if c.starts_with("SAVE") => "saves",
+        c if c.starts_with("SAVE") || c.starts_with("ACCOUNT_") || c.starts_with("APPDATA_") => {
+            "saves"
+        }
+        "FIRST_COPY_CONFIRMATION" | "EXTERNAL_SYNC_CONFLICT" | "DISK_FULL" => "saves",
         "MISSING_DEPENDENCY"
         | "INCOMPATIBLE_MODS"
         | "INCOMPATIBLE_VERSION"
-        | "MOD_FILES_MISSING" => "dependencies",
+        | "MOD_FILES_MISSING"
+        | "MOD_FILES_DAMAGED" => "dependencies",
         "FILE_OVERWRITE" | "MERGE_REQUIRED" | "DUPLICATE_FILES" | "DUPLICATE_NATIVE"
         | "PROXY_COLLISION" | "PROXY_NOT_LOADED" => "conflicts",
         _ => "runtime",
@@ -205,6 +223,12 @@ impl Core {
             }
         };
         Ok(Self {
+            launcher: Launcher::new(workspace.clone(), db.clone()),
+            watched: Default::default(),
+            release: Release::default(),
+            engine_task: Uuid::new_v4(),
+            engine_stop: Default::default(),
+            engine_swap: Default::default(),
             workspace,
             db,
             sources,
@@ -222,16 +246,16 @@ impl Core {
     }
 
     pub async fn settings(&self) -> Result<SettingsView> {
-        let engines = self.db.engine_versions().await?;
         Ok(SettingsView {
             library_path: self.workspace.locations().library.display().to_string(),
-            engine_version: engines.last().map(|e| e.version.clone()),
+            engine_version: self.installed_engine().await?.map(|e| e.version),
+            backup_limit: lock(&self.settings).backup_limit,
         })
     }
 
     // Игра и среды
 
-    async fn scan(&self, fresh: bool) -> Result<Arc<Scan>> {
+    pub(crate) async fn scan(&self, fresh: bool) -> Result<Arc<Scan>> {
         let _one = self.scanning.lock().await;
         let previous = lock(&self.scan).clone();
         if !fresh && let Some(scan) = previous {
@@ -319,7 +343,7 @@ impl Core {
         Ok(views)
     }
 
-    async fn find_runtime(&self, id: Uuid) -> Result<Runtime> {
+    pub(crate) async fn find_runtime(&self, id: Uuid) -> Result<Runtime> {
         if let Some(found) = self.db.runtimes().await?.into_iter().find(|r| r.id == id) {
             return Ok(found);
         }
@@ -346,7 +370,7 @@ impl Core {
         })
     }
 
-    async fn find_game(&self, id: Uuid) -> Result<GameInstallation> {
+    pub(crate) async fn find_game(&self, id: Uuid) -> Result<GameInstallation> {
         let games = self.db.installations().await?;
         games
             .into_iter()
@@ -383,6 +407,7 @@ impl Core {
             Template::Overhaul => "overhaul",
         };
         profile.settings = serde_json::json!({ "template": template });
+        profile.engine_version_id = self.installed_engine().await?.map(|e| e.id);
         let first = self.profiles().await?.active_id.is_none();
         self.db.save_profile(&profile).await?;
         if first {
@@ -435,13 +460,17 @@ impl Core {
 
     pub async fn set_active_profile(&self, id: Uuid) -> Result<()> {
         self.db.profile(id).await?;
+        self.change_settings(|s| s.active_profile = Some(id))
+    }
+
+    /// Настройки в памяти меняются только вместе с файлом.
+    pub(crate) fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
         let mut settings = lock(&self.settings);
-        let previous = settings.active_profile.replace(id);
-        let saved = settings.save(&self.workspace.locations().config);
-        if saved.is_err() {
-            settings.active_profile = previous;
-        }
-        saved
+        let mut next = settings.clone();
+        change(&mut next);
+        next.save(&self.workspace.locations().config)?;
+        *settings = next;
+        Ok(())
     }
 
     pub async fn set_mod_enabled(&self, id: Uuid, mod_id: Uuid, enabled: bool) -> Result<()> {
@@ -528,29 +557,26 @@ impl Core {
         }
         let chosen = self.find_runtime(profile.runtime_id).await?;
 
-        let mut found = prepare_launch(&self.db, &self.workspace, &profile)
-            .await?
-            .issues;
+        let mut found = self.launch_issues(&scan, id).await?;
         let installed = scan.discovery.installations.iter();
         let mut extra: Vec<Error> = installed
             .filter(|f| f.installation.id == game.id)
             .flat_map(|f| f.issues.clone())
             .collect();
         extra.extend(scan.discovery.assess(&game, &chosen).reasons);
-        if profile.mode != ProfileMode::Vanilla {
-            extra.push(Error {
-                severity: Severity::Info,
-                ..Error::new(
-                    "SAVES_NOT_CHECKED",
-                    "Сохранения пока не проверяются",
-                    &profile.name,
-                    "Проверка и резервные копии появятся вместе с запуском игры",
-                )
-            });
+        let mut extra: Vec<Issue> = extra.into_iter().map(Issue::from).collect();
+        if game.status == InstallationStatus::Missing && profile.mode != ProfileMode::Vanilla {
+            // Без игры запуск дальше не проверяется, а собирать моды по-прежнему можно.
+            extra.extend(
+                prepare_launch(&self.db, &self.workspace, &profile)
+                    .await?
+                    .issues,
+            );
         }
-        for error in extra {
-            if !found.iter().any(|i| i.error.code == error.code) {
-                found.push(error.into());
+        for issue in extra {
+            let same = |i: &Issue| i.error.code == issue.error.code && i.mod_ids == issue.mod_ids;
+            if !found.iter().any(same) {
+                found.push(issue);
             }
         }
 
@@ -570,6 +596,7 @@ impl Core {
             ("dependencies", None),
             ("conflicts", None),
             ("saves", None),
+            ("folder", None),
         ];
         let checks = checks.into_iter().map(|(id, value)| {
             let own: Vec<_> = found
@@ -818,6 +845,9 @@ impl Core {
 
     /// Прерывает проверку или импорт. Уборку сделает сам импорт.
     pub fn cancel_task(&self, id: Uuid) -> Result<()> {
+        if self.cancel_engine(id) {
+            return Ok(());
+        }
         self.pending(id)?.cancel.store(true, Ordering::Relaxed);
         Ok(())
     }

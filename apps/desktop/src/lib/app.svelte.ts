@@ -8,6 +8,7 @@ import {
   type Mod,
   type Profile,
   type Runtime,
+  type Session,
   type Settings,
 } from './api/types';
 import { t } from './i18n';
@@ -34,15 +35,35 @@ class AppState {
   activeId = $state<Id | null>(null);
   mods = $state<Mod[]>([]);
   toasts = $state<Toast[]>([]);
+  /** Незавершённые сессии. */
+  sessions = $state<Session[]>([]);
+  /** Последний неудачный запуск, пока его не сменит новый. */
+  failure = $state<Session | null>(null);
+  /** Окна, которые открываются с разных экранов. */
+  engineOpen = $state(false);
+  logOf = $state<Id | null>(null);
   /** Растёт после каждого изменения: по нему экраны перечитывают свои данные. */
   revision = $state(0);
   #toastId = 0;
   #refreshId = 0;
   #listening = false;
   #stale = false;
+  #sessionEvents = 0;
 
   active = $derived(this.profiles.find((p) => p.id === this.activeId) ?? null);
 
+  recovering = $derived(this.sessions.filter((s) => s.needsRecovery));
+
+  sessionOf = (profileId: Id) => this.sessions.find((s) => s.profileId === profileId);
+  nameOf = (profileId: Id) =>
+    this.profiles.find((p) => p.id === profileId)?.name ?? t.common.unknown;
+  /** Почему профиль сейчас нельзя менять. */
+  lockReason = (profileId: Id) => {
+    const session = this.sessionOf(profileId);
+    if (!session) return null;
+    const text = session.needsRecovery ? t.session.lockedRecovery : t.session.locked;
+    return text(this.nameOf(profileId));
+  };
   mod = (id: Id) => this.mods.find((m) => m.id === id);
   can = (feature: Feature) => this.info?.capabilities[feature] ?? false;
   /** Сообщение об изменении: в браузере напоминает, что данные ненастоящие. */
@@ -56,6 +77,7 @@ class AppState {
         if (this.status === 'ready') this.#reload();
         else this.#stale = true;
       });
+      backend.onSession((session) => this.#onSession(session));
     }
     try {
       this.info = await backend.getAppInfo();
@@ -67,10 +89,48 @@ class AppState {
         const { title, fix } = issueText(notice);
         this.notify(`${title(notice.subject)}. ${fix}`, 'error');
       }
+      this.showFinished(this.info.finished);
     } catch (e) {
       this.error = toBackendError(e);
       this.status = 'error';
     }
+  }
+
+  #onSession(session: Session) {
+    this.#sessionEvents++;
+    const rest = this.sessions.filter((s) => s.id !== session.id);
+    const finished = session.status === 'completed' || session.status === 'failed';
+    this.sessions = finished ? rest : [...rest, session];
+    // До готовности окна итог придёт в getAppInfo.
+    if (this.status !== 'ready') return;
+    if (finished) {
+      this.showFinished([session]);
+      void this.#offerRotation();
+    }
+    this.reload();
+  }
+
+  /** Итог сессии. Причину отказа до старта показывает окно запуска. */
+  showFinished(list: Session[]) {
+    for (const session of list) {
+      if (session.status === 'completed') {
+        this.failure = null;
+        this.notify(t.session.done);
+      } else if (session.errorCode && t.session.outcomes.includes(session.errorCode)) {
+        this.failure = session;
+        this.notify(`${t.session.status.failed}. ${t.session.codes[session.errorCode]}`, 'error');
+      }
+    }
+  }
+
+  async #offerRotation() {
+    // Подсказка необязательна: лишние копии видны и в разделе «Сохранения».
+    const extra = await backend.planRetention().catch(() => null);
+    if (extra?.ids.length) this.notify(t.session.extra(extra.ids.length));
+  }
+
+  reload() {
+    if (this.status === 'ready') this.#reload();
   }
 
   /** Обновление в фоне. Ошибку покажет экран, когда прочитает свои данные. */
@@ -81,12 +141,14 @@ class AppState {
 
   async #refresh() {
     const id = ++this.#refreshId;
-    const [settings, installations, runtimes, list, mods] = await Promise.all([
+    const events = this.#sessionEvents;
+    const [settings, installations, runtimes, list, mods, sessions] = await Promise.all([
       backend.getSettings(),
       backend.listInstallations(),
       backend.listRuntimes(),
       backend.listProfiles(),
       backend.listMods(),
+      backend.listSessions(),
     ]);
     // Более поздний запрос уже принёс или принесёт свежие данные.
     if (id !== this.#refreshId) return;
@@ -98,6 +160,8 @@ class AppState {
       activeId: list.activeId,
       mods,
     });
+    // Событие новее ответа, который собирали одновременно с ним.
+    if (events === this.#sessionEvents) this.sessions = sessions;
     this.revision++;
   }
 

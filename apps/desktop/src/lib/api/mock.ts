@@ -17,13 +17,22 @@ import {
   type Profile,
   type Runtime,
   type SaveBackup,
+  type Session,
   type Settings,
   type Snapshot,
   type TaskProgress,
 } from './types';
 
 /** Состояния, которые можно открыть адресом ?demo=… или из Настроек. */
-export const scenarios = ['default', 'empty', 'first-run', 'loading', 'error'] as const;
+export const scenarios = [
+  'default',
+  'empty',
+  'first-run',
+  'loading',
+  'error',
+  'session',
+  'recovery',
+] as const;
 export type Scenario = (typeof scenarios)[number];
 
 export function scenarioFromUrl(search: string): Scenario {
@@ -36,8 +45,8 @@ const MB = 1024 ** 2;
 const GAME = '1.16.1';
 const ENGINE = '0.9.0';
 
-/** Что демо умеет показать. Остальное закрыто, как и в приложении. */
-const available: Feature[] = ['install', 'filePicker'];
+/** Что демо умеет показать. Остальное закрыто, как и в приложении. Игру демо не запускает. */
+const available: Feature[] = ['install', 'filePicker', 'launch', 'saves', 'engine', 'logs'];
 
 const installations: Installation[] = [
   {
@@ -345,21 +354,24 @@ function demoProfiles(): Profile[] {
   ];
 }
 
-const backups: SaveBackup[] = [
-  ['b1', 'seamless', 2, 27.4, false, null],
-  ['b2', 'seamless', 26, 27.4, true, 'Перед Маленией'],
-  ['b3', 'seamless', 74, 27.3, false, null],
-  ['b4', 'vanilla', 61, 26.9, false, null],
-  ['b5', 'performance', 121, 26.9, false, null],
-].map(([id, profileId, hours, size, pinned, label]) => ({
-  id: id as string,
-  profileId: profileId as string,
-  createdAt: ago(hours as number),
-  sizeBytes: (size as number) * MB,
-  pinned: pinned as boolean,
-  label: label as string | null,
-  verified: id !== 'b5',
-}));
+const demoBackups = (): SaveBackup[] =>
+  [
+    ['b1', 'seamless', 2, 27.4, false, null],
+    ['b2', 'seamless', 26, 27.4, true, 'Перед Маленией'],
+    ['b3', 'seamless', 74, 27.3, false, null],
+    ['b4', 'vanilla', 61, 26.9, false, null],
+    ['b5', 'удалён', 121, 26.9, false, null],
+  ].map(([id, profileId, hours, size, pinned, label]) => ({
+    id: id as string,
+    profileId: profileId as string,
+    profileName: 'Старая сборка',
+    orphaned: id === 'b5',
+    vanilla: id === 'b3',
+    createdAt: ago(hours as number),
+    sizeBytes: (size as number) * MB,
+    pinned: pinned as boolean,
+    label: label as string | null,
+  }));
 
 const downloads: Download[] = [
   {
@@ -427,6 +439,20 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
   let activeId: Id | null = profiles[0]?.id ?? null;
   let mods = blank ? catalog.map((mod) => ({ ...mod, installed: false })) : catalog;
   let cancelled = false;
+  let backups = blank ? [] : demoBackups();
+  let sessions: Session[] =
+    scenario === 'session' || scenario === 'recovery'
+      ? [
+          {
+            id: 'session-1',
+            profileId: 'seamless',
+            installationId: 'inst-steam',
+            status: scenario === 'session' ? 'running' : 'recovery_required',
+            errorCode: scenario === 'session' ? null : 'GAME_STATE_UNKNOWN',
+            needsRecovery: scenario === 'recovery',
+          },
+        ]
+      : [];
   let known = scenario === 'first-run' ? [] : installations;
   let nextId = 1;
   let settings: Settings = {
@@ -527,6 +553,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       ) as Record<Feature, boolean>,
       recovered: 0,
       notices: [],
+      finished: [],
     }),
     getSettings: () => reply(() => settings),
     updateSettings: (patch) =>
@@ -707,8 +734,125 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           ok('folder'),
         ] satisfies Check[];
       }),
-    listBackups: () => reply(() => (blank ? [] : backups)),
+    getEngine: () =>
+      reply(() => ({
+        id: 'engine',
+        version: '0.14.0',
+        supported: true,
+        installed: false,
+        url: 'https://github.com/garyttierney/me3/releases/download/v0.14.0/me3-linux-amd64.tar.gz',
+        sizeBytes: 11_599_276,
+        sha256: '0284fe3e7b223f3f8d7cfbd6011915f3916375e94f417dc266613a10adcfba17',
+        folder: '/demo/runekeeper/tools/me3/0.14.0/linux-amd64',
+      })),
+    installEngine: (_, onprogress) => work('downloading', onprogress),
+    preflight: ({ profileId, accountRef, confirmFirstCopy }) =>
+      reply(() => {
+        const profile = find(profileId);
+        const ask = (code: string): Issue => ({
+          id: code,
+          code,
+          severity: 'blocker',
+          modIds: [],
+          subject: '',
+        });
+        const checks: Issue[] = [
+          {
+            id: 'steam',
+            code: 'STEAM_NOT_RUNNING',
+            severity: 'warning',
+            modIds: [],
+            subject: '',
+            message: 'Steam не запущен',
+            fix: 'Запустите Steam и войдите в аккаунт',
+          },
+        ];
+        if (!accountRef) checks.push(ask('ACCOUNT_NOT_SELECTED'));
+        else if (!confirmFirstCopy && profile.separateSave)
+          checks.push(ask('FIRST_COPY_CONFIRMATION'));
+        return {
+          checks,
+          plan: checks.some((c) => c.severity === 'blocker')
+            ? null
+            : {
+                mode: profile.separateSave ? ('modded' as const) : ('vanilla' as const),
+                program: '/demo/runekeeper/tools/me3/bin/me3',
+                argv: ['launch', '--game', 'eldenring'],
+                saveName: 'rk-demo.sl2',
+                backsUpSave: true,
+                copiesVanillaSave: profile.separateSave,
+              },
+        };
+      }),
+    startSession: () =>
+      Promise.reject(
+        new BackendError('DEMO_ONLY', 'demo', t.launch.demo.title, t.launch.demo.body),
+      ),
+    listSessions: () => reply(() => sessions),
+    recoverSession: () => reply(() => ({ finished: [], issues: [] })),
+    dismissSession: (id) =>
+      reply(() => {
+        sessions = sessions.filter((s) => s.id !== id);
+      }),
+    getSessionLog: () => reply(() => null),
+    listAccounts: () =>
+      reply(() => ({
+        lastUsed: null,
+        accounts: blank
+          ? []
+          : [
+              { id: 'a', modifiedAt: ago(3), hasOwnSave: false, hasVanillaSave: true },
+              { id: 'b', modifiedAt: null, hasOwnSave: false, hasVanillaSave: false },
+            ],
+      })),
+    listBackups: () => reply(() => backups),
+    createBackup: (profileId) =>
+      reply(() => {
+        const id = `backup-${nextId++}`;
+        backups = [
+          {
+            id,
+            profileId,
+            profileName: find(profileId).name,
+            orphaned: false,
+            vanilla: false,
+            createdAt: new Date().toISOString(),
+            sizeBytes: 27.4 * MB,
+            pinned: false,
+            label: null,
+          },
+          ...backups,
+        ];
+        return id;
+      }),
+    verifyBackup: () => reply(() => undefined),
+    pinBackup: (id, pinned, label) =>
+      reply(() => {
+        backups = backups.map((b) => (b.id === id ? { ...b, pinned, label } : b));
+      }),
+    restoreBackup: () => reply(() => []),
+    planRetention: () =>
+      reply(() => {
+        const extra = backups.filter(
+          (b) =>
+            !b.pinned &&
+            backups.filter((o) => !o.pinned && o.profileId === b.profileId).indexOf(b) >=
+              settings.backupLimit,
+        );
+        return {
+          ids: extra.map((b) => b.id),
+          sizeBytes: extra.reduce((sum, b) => sum + b.sizeBytes, 0),
+        };
+      }),
+    removeBackups: (ids) =>
+      reply(() => {
+        const left = backups.filter((b) => b.pinned || !ids.includes(b.id));
+        const removed = backups.length - left.length;
+        backups = left;
+        return removed;
+      }),
     listDownloads: () => reply(() => (blank ? [] : downloads)),
     onChanged: () => {},
+    onSession: () => {},
   };
 }

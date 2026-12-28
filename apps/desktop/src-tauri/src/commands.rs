@@ -6,10 +6,11 @@ use std::{
 };
 
 use er_core::{Error, Result};
+use er_launch::LaunchRequest;
 use er_platform::Sources;
 use er_providers::{LayoutChoice, Progress, Stage};
 use er_storage::Locations;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Builder, Emitter, Manager, Runtime, State, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tokio::sync::{OnceCell, oneshot};
@@ -17,11 +18,14 @@ use uuid::Uuid;
 
 use crate::{
     core::{Core, InstallRequest, NewProfile, ProfilePatch},
+    play::Emit,
     views::*,
 };
 
 const TASK_PROGRESS: &str = "task/progress";
 const INSTALLATION_CHANGED: &str = "installation/changed";
+const SESSION_STATE: &str = "session/state";
+const RECOVERY_REQUIRED: &str = "recovery/required";
 
 type Places = Box<dyn Fn() -> Result<(Locations, Sources)> + Send + Sync>;
 
@@ -88,6 +92,23 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         install_mod,
         cancel_task,
         discard_archive,
+        update_settings,
+        get_engine,
+        install_engine,
+        preflight,
+        start_session,
+        list_sessions,
+        recover_session,
+        dismiss_session,
+        get_session_log,
+        list_accounts,
+        list_backups,
+        create_backup,
+        verify_backup,
+        pin_backup,
+        restore_backup,
+        plan_retention,
+        remove_backups,
     ]
 }
 
@@ -96,12 +117,25 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
 async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
     let state = app.state::<App>();
     let core = state.core().await?;
+    let mut notices = errors(&core.notices);
+    // До первого показа: окно сразу знает, идёт ли игра. Ошибка здесь не мешает открыть приложение.
+    let finished = match core.recover_sessions(emitter(app.clone())).await {
+        Ok(done) => {
+            notices.extend(done.issues);
+            done.finished
+        }
+        Err(e) => {
+            notices.extend(errors(&[e]));
+            vec![]
+        }
+    };
     let info = AppInfo {
         version: app.package_info().version.to_string(),
         platform: if cfg!(windows) { "Windows" } else { "Linux" },
-        features: &["install", "filePicker"],
+        features: &["install", "filePicker", "launch", "saves", "engine", "logs"],
         recovered: core.recovered,
-        notices: errors(&core.notices),
+        notices,
+        finished,
     };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -258,7 +292,7 @@ async fn inspect_archive<R: Runtime>(
     id: Uuid,
 ) -> Result<ArchiveView> {
     let core = app.core().await?;
-    core.inspect_archive(id, reporter(handle, id)).await
+    core.inspect_archive(id, stages(reporter(handle, id))).await
 }
 
 #[tauri::command]
@@ -281,7 +315,8 @@ async fn install_mod<R: Runtime>(
     request: InstallRequest,
 ) -> Result<ImportedView> {
     let core = app.core().await?;
-    core.install_mod(id, request, reporter(handle, id)).await
+    core.install_mod(id, request, stages(reporter(handle, id)))
+        .await
 }
 
 #[tauri::command]
@@ -293,6 +328,131 @@ async fn cancel_task(app: State<'_, App>, id: Uuid) -> Result<()> {
 async fn discard_archive(app: State<'_, App>, id: Uuid) -> Result<()> {
     app.core().await?.discard_archive(id);
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsPatch {
+    backup_limit: Option<usize>,
+}
+
+#[tauri::command]
+async fn update_settings(app: State<'_, App>, patch: SettingsPatch) -> Result<()> {
+    let core = app.core().await?;
+    patch
+        .backup_limit
+        .map_or(Ok(()), |n| core.set_backup_limit(n))
+}
+
+#[tauri::command]
+async fn get_engine(app: State<'_, App>) -> Result<EngineView> {
+    app.core().await?.engine().await
+}
+
+#[tauri::command]
+async fn install_engine<R: Runtime>(handle: AppHandle<R>, app: State<'_, App>) -> Result<()> {
+    let core = app.core().await?;
+    let report = reporter(handle, core.engine_task);
+    core.install_engine(report).await
+}
+
+#[tauri::command]
+async fn preflight(app: State<'_, App>, request: LaunchRequest) -> Result<PreflightView> {
+    app.core().await?.preflight(&request).await
+}
+
+#[tauri::command]
+async fn start_session<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    request: LaunchRequest,
+) -> Result<SessionView> {
+    let core = app.core().await?;
+    core.start_session(&request, emitter(handle)).await
+}
+
+#[tauri::command]
+async fn list_sessions(app: State<'_, App>) -> Result<Vec<SessionView>> {
+    app.core().await?.sessions().await
+}
+
+#[tauri::command]
+async fn recover_session<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+) -> Result<RecoveryView> {
+    app.core().await?.recover_sessions(emitter(handle)).await
+}
+
+#[tauri::command]
+async fn dismiss_session<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    id: Uuid,
+) -> Result<()> {
+    app.core().await?.dismiss_session(id, emitter(handle)).await
+}
+
+#[tauri::command]
+async fn get_session_log(app: State<'_, App>, profile_id: Uuid) -> Result<Option<LogView>> {
+    app.core().await?.session_log(profile_id).await
+}
+
+#[tauri::command]
+async fn list_accounts(app: State<'_, App>, profile_id: Uuid) -> Result<AccountsView> {
+    app.core().await?.accounts(profile_id).await
+}
+
+#[tauri::command]
+async fn list_backups(app: State<'_, App>) -> Result<Vec<BackupView>> {
+    app.core().await?.backups().await
+}
+
+#[tauri::command]
+async fn create_backup(app: State<'_, App>, profile_id: Uuid, account_id: String) -> Result<Uuid> {
+    let core = app.core().await?;
+    core.create_backup(profile_id, &account_id).await
+}
+
+#[tauri::command]
+async fn verify_backup(app: State<'_, App>, id: Uuid) -> Result<()> {
+    app.core().await?.verify_backup(id).await
+}
+
+#[tauri::command]
+async fn pin_backup(
+    app: State<'_, App>,
+    id: Uuid,
+    pinned: bool,
+    label: Option<String>,
+) -> Result<()> {
+    let core = app.core().await?;
+    core.pin_backup(id, pinned, label.as_deref()).await
+}
+
+#[tauri::command]
+async fn restore_backup(app: State<'_, App>, id: Uuid, profile_id: Uuid) -> Result<Vec<IssueView>> {
+    app.core().await?.restore_backup(id, profile_id).await
+}
+
+#[tauri::command]
+async fn plan_retention(app: State<'_, App>) -> Result<RetentionView> {
+    app.core().await?.retention().await
+}
+
+#[tauri::command]
+async fn remove_backups(app: State<'_, App>, ids: Vec<Uuid>) -> Result<usize> {
+    app.core().await?.remove_backups(&ids).await
+}
+
+/// Состояния сессии для окна. О необходимости восстановления сообщает отдельное событие.
+fn emitter<R: Runtime>(app: AppHandle<R>) -> Emit {
+    Arc::new(move |session: SessionView| {
+        if session.needs_recovery {
+            let _ = app.emit(RECOVERY_REQUIRED, &session);
+        }
+        let _ = app.emit(SESSION_STATE, session);
+    })
 }
 
 type Picked = Box<dyn FnOnce(Option<FilePath>) + Send>;
@@ -327,16 +487,19 @@ async fn ask<R: Runtime>(
 struct TaskProgress {
     id: Uuid,
     sequence: u64,
-    stage: Stage,
+    stage: &'static str,
     done: u64,
     total: u64,
 }
 
 /// Отправляет ход задачи в окно не чаще десяти раз в секунду и в конце этапа.
-fn reporter<R: Runtime>(app: AppHandle<R>, id: Uuid) -> impl FnMut(Progress) + Send + 'static {
+fn reporter<R: Runtime>(
+    app: AppHandle<R>,
+    id: Uuid,
+) -> impl FnMut(&'static str, u64, u64) + Send + 'static {
     let mut last: Option<Instant> = None;
     let mut sequence = 0;
-    move |Progress { stage, done, total }| {
+    move |stage, done, total| {
         if done < total && last.is_some_and(|at| at.elapsed() < Duration::from_millis(100)) {
             return;
         }
@@ -350,5 +513,18 @@ fn reporter<R: Runtime>(app: AppHandle<R>, id: Uuid) -> impl FnMut(Progress) + S
             total,
         };
         let _ = app.emit(TASK_PROGRESS, progress);
+    }
+}
+
+/// Этапы импорта теми же словами, что в er-providers.
+fn stages(
+    mut report: impl FnMut(&'static str, u64, u64) + Send + 'static,
+) -> impl FnMut(Progress) + Send + 'static {
+    move |Progress { stage, done, total }| {
+        let stage = match stage {
+            Stage::Hashing => "hashing",
+            Stage::Extracting => "extracting",
+        };
+        report(stage, done, total);
     }
 }

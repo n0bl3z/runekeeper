@@ -71,11 +71,12 @@ beforeEach(async () => {
     get_app_info: () => ({
       version: '0.1.0',
       platform: 'Linux',
-      features: ['install', 'filePicker'],
+      features: ['install', 'filePicker', 'launch', 'saves', 'engine', 'logs'],
       recovered: 0,
       notices: [],
+      finished: [],
     }),
-    get_settings: () => ({ libraryPath: '/data', engineVersion: null }),
+    get_settings: () => ({ libraryPath: '/data', engineVersion: null, backupLimit: 10 }),
     list_installations: () => [
       {
         id: 'g1',
@@ -104,6 +105,15 @@ beforeEach(async () => {
       { id: 'conflicts', severity: 'blocker', value: null, issues: [conflict] },
     ],
     discard_archive: () => null,
+    list_sessions: () => [],
+    list_backups: () => [],
+    plan_retention: () => ({ ids: [], sizeBytes: 0 }),
+    list_accounts: () => ({
+      accounts: [
+        { id: 'acct-1', modifiedAt: 1_766_880_000, hasOwnSave: false, hasVanillaSave: true },
+      ],
+      lastUsed: null,
+    }),
   };
   mockIPC(
     (cmd, args?: InvokeArgs) => {
@@ -148,7 +158,10 @@ test('настоящие данные без плашки демо, закрыт
   expect(text()).toContain(`ME3 ${t.common.notSelected}`);
   location.hash = '#/saves';
   await see(t.saves.emptyTitle);
-  expect(button(t.saves.create).getAttribute('aria-disabled')).toBe('true');
+  expect(button(t.saves.create).getAttribute('aria-disabled')).toBeNull();
+  location.hash = '#/settings';
+  await see(t.settings.libraryPath);
+  expect(button(t.settings.move).getAttribute('aria-disabled')).toBe('true');
   location.hash = '#/doctor/p1';
   await see(t.doctor.issues.MERGE_REQUIRED.title('regulation.bin'));
 });
@@ -249,4 +262,209 @@ test('отмена системного диалога ничего не отк�
   button(t.browse.pick).click();
   await vi.waitFor(() => expect(calls.some(([cmd]) => cmd === 'pick_archive')).toBe(true));
   expect(document.querySelector('dialog')).toBeNull();
+});
+
+const issue = (code: string, severity = 'blocker', actions: string[] = []) => ({
+  id: code,
+  code,
+  severity,
+  modIds: [],
+  subject: '',
+  fileCount: 0,
+  message: `Сообщение ${code}`,
+  fix: `Совет ${code}`,
+  actions,
+});
+const session = (status: string, extra = {}) => ({
+  id: 's1',
+  profileId: 'p1',
+  installationId: 'g1',
+  status,
+  startedAt: 1_766_880_000,
+  errorCode: null,
+  needsRecovery: false,
+  ...extra,
+});
+const box = (label: string) =>
+  document.querySelector<HTMLInputElement>(`dialog [aria-label="${label}"]`);
+
+test('запуск: аккаунт, согласие, отказ ядра, затем сессия закрывает профиль до выхода', async () => {
+  commands.analyze_profile = () => [{ id: 'game', severity: 'ok', value: null, issues: [] }];
+  commands.preflight = ({ request }) => {
+    const { accountRef, confirmFirstCopy } = request as Record<string, unknown>;
+    if (!accountRef) return { checks: [issue('ACCOUNT_NOT_SELECTED')], plan: null };
+    if (!confirmFirstCopy) return { checks: [issue('FIRST_COPY_CONFIRMATION')], plan: null };
+    const plan = {
+      mode: 'modded',
+      program: '/data/me3',
+      argv: ['launch'],
+      saveName: 'rk-1.sl2',
+      backsUpSave: true,
+      copiesVanillaSave: true,
+    };
+    return { checks: [], plan };
+  };
+  commands.start_session = fail('GAME_RUNNING', 'Игра уже запущена', 'Закройте');
+  open();
+  await see(t.home.ready);
+  button(t.home.play).click();
+  await vi.waitFor(() => expect(document.querySelector('dialog select')).not.toBeNull());
+  expect(text()).not.toContain('acct-1');
+  const select = document.querySelector<HTMLSelectElement>('dialog select')!;
+  select.value = 'acct-1';
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => expect(box(t.launch.firstCopy)).not.toBeNull());
+  expect(button(t.launch.run).disabled).toBe(true);
+  box(t.launch.firstCopy)!.click();
+  await see(t.launch.steps.firstCopy('rk-1.sl2'));
+  button(t.launch.run).click();
+  await see('Игра уже запущена');
+
+  commands.start_session = () => session('starting');
+  await vi.waitFor(() => expect(button(t.launch.run).disabled).toBe(false));
+  button(t.launch.run).click();
+  await vi.waitFor(() => expect(document.querySelector('dialog')).toBeNull());
+  expect(calls).toContainEqual([
+    'start_session',
+    { request: { profileId: 'p1', accountRef: 'acct-1', confirmFirstCopy: true } },
+  ]);
+  commands.list_sessions = () => [session('running')];
+  await emit('session/state', session('running'));
+  await see(t.session.live('Основной'));
+  expect(button(t.home.playing).disabled).toBe(true);
+  location.hash = '#/profiles/p1';
+  await see(t.session.locked('Основной'));
+  expect(document.querySelector('td.tick input')!.matches(':disabled')).toBe(true);
+
+  commands.list_sessions = () => [];
+  commands.plan_retention = () => ({ ids: ['b1'], sizeBytes: 1 });
+  await emit('session/state', session('failed', { errorCode: 'GAME_CRASHED' }));
+  await see(t.session.extra(1));
+  expect(document.querySelector('td.tick input')!.matches(':disabled')).toBe(false);
+  location.hash = '#/home';
+  await see(t.home.lastFailed);
+  commands.get_session_log = () => ({
+    session: session('failed', { errorCode: 'GAME_CRASHED' }),
+    lines: [{ time: null, status: null, code: null, text: 'строка ME3' }],
+    total: 1,
+  });
+  button(t.doctor.log).click();
+  await see('строка ME3');
+});
+
+test('незавершённая сессия занимает Главную, закрыть её можно только с подтверждением', async () => {
+  const lost = session('recovery_required', { errorCode: 'DISK_FULL', needsRecovery: true });
+  commands.list_sessions = () => [lost];
+  commands.recover_session = () => ({ finished: [], issues: [issue('SESSION_BUSY')] });
+  open();
+  await see(t.recovery.title);
+  expect(text()).toContain(t.session.codes.DISK_FULL);
+  button(t.recovery.retry).click();
+  await see('Сообщение SESSION_BUSY');
+  location.hash = '#/saves';
+  await see(t.session.recoverFirst('Основной'));
+  location.hash = '#/home';
+  await vi.waitFor(() => expect(button(t.recovery.dismiss)).toBeDefined());
+  commands.dismiss_session = () => {
+    commands.list_sessions = () => [];
+    return null;
+  };
+  button(t.recovery.dismiss).click();
+  await see(t.recovery.dismissBody);
+  expect(calls.some(([cmd]) => cmd === 'dismiss_session')).toBe(false);
+  button(t.recovery.dismissAction).click();
+  await see(t.home.blocked);
+});
+
+test('ME3 ставится только по кнопке, ошибка хеша видна, отмена доходит до ядра', async () => {
+  commands.analyze_profile = () => [
+    {
+      id: 'engine',
+      severity: 'blocker',
+      value: null,
+      issues: [issue('ENGINE_NOT_SELECTED', 'blocker', ['install_engine', 'edit_profile'])],
+    },
+  ];
+  commands.get_engine = () => ({
+    id: 'e1',
+    version: '0.14.0',
+    supported: true,
+    installed: false,
+    url: 'https://github.com/me3.tar.gz',
+    sizeBytes: 1024,
+    sha256: 'abc',
+    folder: '/data/tools',
+  });
+  commands.install_engine = fail('ENGINE_HASH_MISMATCH', 'Файл не совпал', 'Файл удалён');
+  commands.cancel_task = () => null;
+  location.hash = '#/doctor/p1';
+  open();
+  await see(t.doctor.issues.ENGINE_NOT_SELECTED.title());
+  button(t.errors.actions.install_engine).click();
+  await see('https://github.com/me3.tar.gz');
+  expect(calls.some(([cmd]) => cmd === 'install_engine')).toBe(false);
+  button(t.engine.install).click();
+  await see('Файл не совпал');
+
+  let fails: (e: unknown) => void = () => {};
+  commands.install_engine = () => new Promise((_, reject) => (fails = reject));
+  button(t.engine.install).click();
+  await vi.waitFor(async () => {
+    await emit('task/progress', { id: 'e1', stage: 'downloading', done: 512, total: 1024 });
+    expect(document.querySelector('progress')?.value).toBe(512);
+  });
+  button(t.engine.cancel).click();
+  await vi.waitFor(() => expect(calls).toContainEqual(['cancel_task', { id: 'e1' }]));
+  fails(failure('CANCELLED'));
+  await see(t.errors.known.CANCELLED.title);
+});
+
+test('копии: сверка, закрепление, лишние удаляются после показа, чужая — в выбранный профиль', async () => {
+  const backup = (id: string, extra = {}) => ({
+    id,
+    profileId: 'p1',
+    profileName: 'Основной',
+    orphaned: false,
+    vanilla: false,
+    createdAt: 1_766_880_000,
+    sizeBytes: 1024,
+    pinned: false,
+    label: null,
+    ...extra,
+  });
+  commands.list_backups = () => [
+    backup('b1', { orphaned: true, profileId: 'p0', profileName: 'Старый' }),
+    backup('b2', { pinned: true, label: 'Перед боссом' }),
+  ];
+  commands.plan_retention = () => ({ ids: ['b1'], sizeBytes: 1024 });
+  commands.verify_backup = ({ id }) => {
+    if (id === 'b2') throw failure('BACKUP_HASH_MISMATCH');
+    return null;
+  };
+  commands.remove_backups = () => 1;
+  commands.restore_backup = () => [];
+  location.hash = '#/saves';
+  open();
+  await see(t.saves.damaged);
+  expect(text()).toContain(t.saves.verified);
+  expect(text()).toContain('Перед боссом');
+  button(t.saves.extraOpen).click();
+  await see(t.saves.extraBody);
+  expect(calls.some(([cmd]) => cmd === 'remove_backups')).toBe(false);
+  [...document.querySelectorAll('dialog footer button')]
+    .find((b) => b.textContent?.includes(t.common.delete))!
+    .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  await see(t.saves.extraDone(1));
+  expect(calls).toContainEqual(['remove_backups', { ids: ['b1'] }]);
+
+  button(t.saves.restore).click();
+  await vi.waitFor(() => expect(document.querySelector('dialog select')).not.toBeNull());
+  expect(button(t.saves.restoreAction).disabled).toBe(true);
+  const select = document.querySelector<HTMLSelectElement>('dialog select')!;
+  select.value = 'p1';
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => expect(button(t.saves.restoreAction).disabled).toBe(false));
+  button(t.saves.restoreAction).click();
+  await see(t.saves.restored);
+  expect(calls).toContainEqual(['restore_backup', { id: 'b1', profileId: 'p1' }]);
 });

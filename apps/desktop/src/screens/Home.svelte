@@ -5,7 +5,9 @@
   import Empty from '../components/Empty.svelte';
   import LaunchDialog from '../components/LaunchDialog.svelte';
   import Loader from '../components/Loader.svelte';
+  import Locked from '../components/Locked.svelte';
   import Menu from '../components/Menu.svelte';
+  import Notice from '../components/Notice.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import ProfileDialog from '../components/ProfileDialog.svelte';
   import Select from '../components/Select.svelte';
@@ -19,6 +21,7 @@
     Check,
     CircleCheck,
     CircleX,
+    FileText,
     Gamepad,
     HardDrive,
     Info,
@@ -44,6 +47,12 @@
     profile?.mods.filter((m) => m.enabled).flatMap((m) => app.mod(m.modId) ?? []) ?? [],
   );
 
+  /** Установку уже занимает сессия, возможно, другого профиля. */
+  const session = $derived(app.sessions.find((s) => s.installationId === profile?.installationId));
+  const failure = $derived(app.failure?.profileId === profile?.id ? app.failure : null);
+  /** Причины, которые не исправить в приложении: установка не из обычного Steam. */
+  const unsupported = ['LAUNCH_NOT_SUPPORTED', 'STEAM_GAME_REQUIRED', 'RUNTIME_UNSUPPORTED'];
+
   const load = async (id: Id) => {
     const [checks, backups] = await Promise.all([
       backend.analyzeProfile(id),
@@ -53,6 +62,7 @@
     return {
       checks,
       blocked: issues.some((i) => i.severity === 'blocker'),
+      unsupported: issues.some((i) => unsupported.includes(i.code)),
       warnings: issues.filter((i) => i.severity === 'warning').length,
       conflicts:
         checks.find((c) => c.id === 'conflicts')?.issues.filter((i) => i.severity !== 'info')
@@ -86,7 +96,9 @@
                   t.common.unknown}
               </p>
               <div class="row wrap">
-                {#if state.blocked}
+                {#if session}
+                  <Button variant="primary" icon={Play} disabled>{t.home.playing}</Button>
+                {:else if state.blocked}
                   <Button variant="primary" icon={Wrench} href={href('doctor', profile.id)}>
                     {t.home.fix}
                   </Button>
@@ -97,26 +109,56 @@
                 {/if}
                 <Button icon={CircleCheck} href={href('doctor', profile.id)}>{t.home.check}</Button>
               </div>
-              {#if state.blocked}
+              {#if session}
+                <p class="small">{t.session.status[session.status]}</p>
+              {:else if state.blocked}
                 <p class="row small blocker">
-                  <CircleX size={17} aria-hidden="true" />{t.home.blockedHint(profile.name)}
+                  <CircleX size={17} aria-hidden="true" />{state.unsupported
+                    ? t.home.unsupportedHint
+                    : t.home.blockedHint(profile.name)}
                 </p>
               {/if}
             </div>
           </section>
 
+          {#if failure}
+            <Notice tone="blocker">
+              <div class="row spread">
+                <span>
+                  <strong>{t.home.lastFailed}:</strong>
+                  {t.session.codes[failure.errorCode ?? '']}
+                </span>
+                <Button
+                  small
+                  icon={FileText}
+                  feature="logs"
+                  onclick={() => (app.logOf = profile.id)}
+                >
+                  {t.doctor.log}
+                </Button>
+              </div>
+            </Notice>
+          {/if}
+
           <section class="strip card">
-            <Select
-              label={t.home.installation}
-              icon={HardDrive}
-              value={profile.installationId}
-              options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
-              onchange={(installationId) =>
-                app.act(() => backend.updateProfile(profile.id, { installationId }), app.changed())}
-            />
+            <Locked profileId={profile.id} quiet>
+              <Select
+                label={t.home.installation}
+                icon={HardDrive}
+                value={profile.installationId}
+                options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
+                onchange={(installationId) =>
+                  app.act(
+                    () => backend.updateProfile(profile.id, { installationId }),
+                    app.changed(),
+                  )}
+              />
+            </Locked>
             <div class="fact">
               <span class="small muted">{t.home.status}</span>
-              {#if state.blocked}
+              {#if session}
+                <span class="row"><Gamepad size={18} />{t.home.playing}</span>
+              {:else if state.blocked}
                 <span class="row blocker"><CircleX size={18} />{t.home.blocked}</span>
               {:else if state.warnings}
                 <span class="row warning">
@@ -182,37 +224,39 @@
                 <a class="link" href={href('mods')}>{t.home.allMods}<ArrowRight size={17} /></a>
               </header>
               {#if enabled.length}
-                <ul class="mods">
-                  {#each enabled.slice(0, 3) as mod (mod.id)}
-                    <li class="row">
-                      <span class="thumb"><Cover cover={mod.cover} thumb /></span>
-                      <a class="grow" href={href('mods', mod.id)}>
-                        <strong class="clip">{mod.name}</strong>
-                        <span class="small muted clamp">{mod.summary}</span>
-                      </a>
-                      <span class="row small ok state"><i></i>{t.mods.enabled}</span>
-                      <Menu
-                        label={t.common.actionsFor(mod.name)}
-                        items={[
-                          {
-                            label: t.common.open,
-                            icon: ArrowRight,
-                            run: () => go('mods', mod.id),
-                          },
-                          {
-                            label: t.doctor.disable,
-                            icon: Power,
-                            run: () =>
-                              app.act(
-                                () => backend.setModEnabled(profile.id, mod.id, false),
-                                t.doctor.disabled(mod.name),
-                              ),
-                          },
-                        ]}
-                      />
-                    </li>
-                  {/each}
-                </ul>
+                <Locked profileId={profile.id} quiet>
+                  <ul class="mods">
+                    {#each enabled.slice(0, 3) as mod (mod.id)}
+                      <li class="row">
+                        <span class="thumb"><Cover cover={mod.cover} thumb /></span>
+                        <a class="grow" href={href('mods', mod.id)}>
+                          <strong class="clip">{mod.name}</strong>
+                          <span class="small muted clamp">{mod.summary}</span>
+                        </a>
+                        <span class="row small ok state"><i></i>{t.mods.enabled}</span>
+                        <Menu
+                          label={t.common.actionsFor(mod.name)}
+                          items={[
+                            {
+                              label: t.common.open,
+                              icon: ArrowRight,
+                              run: () => go('mods', mod.id),
+                            },
+                            {
+                              label: t.doctor.disable,
+                              icon: Power,
+                              run: () =>
+                                app.act(
+                                  () => backend.setModEnabled(profile.id, mod.id, false),
+                                  t.doctor.disabled(mod.name),
+                                ),
+                            },
+                          ]}
+                        />
+                      </li>
+                    {/each}
+                  </ul>
+                </Locked>
               {:else}
                 <Empty icon={Layers} title={t.home.emptyMods} body={t.home.emptyModsBody}>
                   <Button href={href('browse')}>{t.mods.add}</Button>

@@ -3,6 +3,7 @@
   import Cover from '../components/Cover.svelte';
   import Empty from '../components/Empty.svelte';
   import Loader from '../components/Loader.svelte';
+  import Locked from '../components/Locked.svelte';
   import ModTable from '../components/ModTable.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import Select from '../components/Select.svelte';
@@ -107,7 +108,9 @@
                   </Button>
                 </Empty>
               {:else}
-                <ModTable {profile} {visible} {conflicts} detailed />
+                <Locked profileId={profile.id}>
+                  <ModTable {profile} {visible} {conflicts} detailed />
+                </Locked>
               {/if}
             </section>
             {#if profile.mods.length > 1}
@@ -131,7 +134,7 @@
             <Button
               small
               icon={Plus}
-              disabled={!profile}
+              disabled={!profile || !!app.sessionOf(profile.id)}
               onclick={() =>
                 app.act(
                   () => backend.setProfileMod(profileId, mod.id, mod.versions[0].id),

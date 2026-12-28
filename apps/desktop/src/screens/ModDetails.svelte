@@ -5,6 +5,7 @@
   import Cover from '../components/Cover.svelte';
   import Empty from '../components/Empty.svelte';
   import Loader from '../components/Loader.svelte';
+  import Locked from '../components/Locked.svelte';
   import Select from '../components/Select.svelte';
   import InstallDialog from '../components/InstallDialog.svelte';
   import Toggle from '../components/Toggle.svelte';
@@ -118,33 +119,38 @@
         <section class="card pad stack">
           <h2>{t.mod.usedIn}</h2>
           {#each users as profile (profile.id)}
-            <div class="row">
-              <a class="grow clip link" href={href('profiles', profile.id)}>{profile.name}</a>
-              <Toggle
-                kind="switch"
-                checked={profile.mods.find((m) => m.modId === id)?.enabled ?? false}
-                label="{t.mods.toggle(mod.name)}: {profile.name}"
-                onchange={(on) =>
-                  app.act(() => backend.setModEnabled(profile.id, id, on), app.changed())}
-              />
-              <Button
-                variant="ghost"
-                small
-                icon={X}
-                label={t.mod.leave(profile.name)}
-                onclick={() =>
-                  app.act(() => backend.removeProfileMod(profile.id, id), t.mod.left(profile.name))}
-              />
-            </div>
-            {#if mod.versions.length > 1}
-              <Select
-                label={t.mod.versionIn(profile.name)}
-                value={profile.mods.find((m) => m.modId === id)?.versionId ?? ''}
-                options={mod.versions.map((v) => ({ value: v.id, label: v.label }))}
-                onchange={(version) =>
-                  app.act(() => backend.setProfileMod(profile.id, id, version), app.changed())}
-              />
-            {/if}
+            <Locked profileId={profile.id}>
+              <div class="row">
+                <a class="grow clip link" href={href('profiles', profile.id)}>{profile.name}</a>
+                <Toggle
+                  kind="switch"
+                  checked={profile.mods.find((m) => m.modId === id)?.enabled ?? false}
+                  label="{t.mods.toggle(mod.name)}: {profile.name}"
+                  onchange={(on) =>
+                    app.act(() => backend.setModEnabled(profile.id, id, on), app.changed())}
+                />
+                <Button
+                  variant="ghost"
+                  small
+                  icon={X}
+                  label={t.mod.leave(profile.name)}
+                  onclick={() =>
+                    app.act(
+                      () => backend.removeProfileMod(profile.id, id),
+                      t.mod.left(profile.name),
+                    )}
+                />
+              </div>
+              {#if mod.versions.length > 1}
+                <Select
+                  label={t.mod.versionIn(profile.name)}
+                  value={profile.mods.find((m) => m.modId === id)?.versionId ?? ''}
+                  options={mod.versions.map((v) => ({ value: v.id, label: v.label }))}
+                  onchange={(version) =>
+                    app.act(() => backend.setProfileMod(profile.id, id, version), app.changed())}
+                />
+              {/if}
+            </Locked>
           {:else}<p class="muted">{t.mod.unused}</p>{/each}
         </section>
       </div>

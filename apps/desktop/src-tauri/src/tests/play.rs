@@ -1,0 +1,473 @@
+//! ME3, запуск и сохранения через `Core`. Игру, ME3 и Steam заменяют скрипты во временной папке,
+//! сеть — сервер на 127.0.0.1.
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use er_core::{EngineStatus, EngineVersion, Sha256};
+use er_launch::{LaunchRequest, Launcher, Timing};
+use flate2::{Compression, write::GzEncoder};
+use uuid::Uuid;
+
+use super::*;
+use crate::{
+    engine::{self, Release},
+    play::Emit,
+    views::SessionView,
+};
+
+const STEAM_ID: &str = "76561198000012345";
+const TIMING: Timing = Timing {
+    poll: Duration::from_millis(20),
+    settle: Duration::from_millis(150),
+    start_timeout: Duration::from_secs(3),
+};
+/// Поддельная игра видна всем тестам через /proc, поэтому они идут по одному.
+static ONE_GAME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Играет роль и `me3`, и `steam.sh`. Поведение задают файлы в папке `ctl` фикстуры.
+const FAKE: &str = r#"#!/bin/bash
+[ "$1" = --version ] && { echo "me3 0.14.0"; exit 0; }
+ctl="@CTL@"
+echo "аккаунт 76561198000012345"
+[ -e "$ctl/fail" ] && exit 3
+exe="$(cat "$ctl/exe")"
+( cd "$(dirname "$exe")" && exec -a "Z:${exe//\//\\}" /bin/bash "$ctl/game.sh" "$ctl" ) &
+wait $!
+"#;
+const GAME: &str = r#"for ((i = 0; i < 1000; i++)); do [ -e "$1/stop" ] && break; sleep 0.02; done
+[ -s "$1/save" ] && printf PROGRESS > "$(cat "$1/save")"
+exit 0
+"#;
+
+struct Env {
+    fx: Fixture,
+    core: Arc<Core>,
+    modded: Uuid,
+    vanilla: Uuid,
+    account: String,
+    saves: PathBuf,
+    ctl: PathBuf,
+    seen: Arc<Mutex<Vec<SessionView>>>,
+    _one: tokio::sync::MutexGuard<'static, ()>,
+}
+
+fn script(path: PathBuf, text: &str) {
+    common::write(&path, text);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn quick(fx: &Fixture) -> Core {
+    let mut core = open(fx).await.unwrap();
+    core.launcher = Launcher::with_timing(core.workspace.clone(), core.db.clone(), TIMING);
+    core
+}
+
+impl Env {
+    async fn new() -> Self {
+        let one = ONE_GAME.lock().await;
+        let fx = installed();
+        let steam = fx.steam();
+        let ctl = fx.root.join("ctl");
+        let saves = steam
+            .join("steamapps/compatdata/1245620/pfx/drive_c/users/steamuser/AppData/Roaming")
+            .join("EldenRing")
+            .join(STEAM_ID);
+        common::write(saves.join("ER0000.sl2"), "VANILLA");
+        let exe = steam.join("steamapps/common/ELDEN RING/Game/eldenring.exe");
+        common::write(ctl.join("exe"), exe.to_str().unwrap());
+        common::write(ctl.join("game.sh"), GAME);
+        let fake = FAKE.replace("@CTL@", ctl.to_str().unwrap());
+        script(steam.join("steam.sh"), &fake);
+
+        let core = quick(&fx).await;
+        // Запись как после установки, но вместо программы — скрипт.
+        let engine = EngineVersion {
+            id: Uuid::new_v4(),
+            engine: engine::ENGINE.into(),
+            version: er_launch::ME3_VERSION.into(),
+            target: engine::TARGET.into(),
+            artifact_hash: Release::default().sha256,
+            path: engine::dir(&core.workspace),
+            status: EngineStatus::Installed,
+        };
+        for name in ["me3.exe", "me3-launcher.exe", "me3_mod_host.dll"] {
+            common::write(engine.path.join("bin/win64").join(name), "");
+        }
+        script(engine.path.join("bin/me3"), &fake);
+        core.db.save_engine_version(&engine).await.unwrap();
+        let modded = profile(&core, "Сборка").await.unwrap();
+        let vanilla = profile(&core, "Ваниль").await.unwrap();
+        let patch = ProfilePatch {
+            separate_save: Some(false),
+            ..Default::default()
+        };
+        core.update_profile(vanilla, patch).await.unwrap();
+        let account = core.accounts(modded).await.unwrap().accounts.remove(0).id;
+        Self {
+            fx,
+            core: Arc::new(core),
+            modded,
+            vanilla,
+            account,
+            saves,
+            ctl,
+            seen: Default::default(),
+            _one: one,
+        }
+    }
+
+    fn emit(&self) -> Emit {
+        let seen = self.seen.clone();
+        Arc::new(move |s| seen.lock().unwrap().push(s))
+    }
+
+    fn request(&self, profile_id: Uuid) -> LaunchRequest {
+        LaunchRequest {
+            profile_id,
+            account_ref: Some(self.account.clone()),
+            confirm_first_copy: true,
+        }
+    }
+
+    fn own_save(&self) -> PathBuf {
+        self.saves.join(format!("rk-{}.sl2", self.modded.simple()))
+    }
+
+    fn statuses(&self) -> Vec<&'static str> {
+        let seen = self.seen.lock().unwrap();
+        let mut list: Vec<_> = seen.iter().map(|s| s.status.as_str()).collect();
+        list.dedup();
+        list
+    }
+
+    async fn until(&self, status: &str) {
+        for _ in 0..500 {
+            if self.statuses().last() == Some(&status) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("не дождались {status}: {:?}", self.statuses());
+    }
+
+    fn stop(&self) {
+        common::write(self.ctl.join("stop"), "");
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // Поддельная игра не должна пережить упавший тест.
+        self.stop();
+        thread::sleep(Duration::from_millis(60));
+    }
+}
+
+#[tokio::test]
+async fn cycle_locks_the_profile_and_restores_the_save() {
+    let env = Env::new().await;
+    let core = &env.core;
+    let checks = core.analyze_profile(env.modded).await.unwrap();
+    assert_eq!(codes(&checks, "engine"), [""; 0]);
+    // Аккаунт выбирают в окне запуска: до этого он не ошибка.
+    let saves = checks.iter().find(|c| c.id == "saves").unwrap();
+    assert_eq!(saves.severity, "info");
+    assert_eq!(saves.issues[0].code, "ACCOUNT_NOT_SELECTED");
+    let checks = core.analyze_profile(env.vanilla).await.unwrap();
+    assert!(checks.iter().all(|c| c.severity != "blocker"));
+
+    let mut request = env.request(env.modded);
+    request.confirm_first_copy = false;
+    let error = core.start_session(&request, env.emit()).await.unwrap_err();
+    assert_eq!(error.code, "FIRST_COPY_CONFIRMATION");
+    assert!(core.sessions().await.unwrap().is_empty());
+    env.seen.lock().unwrap().clear();
+
+    common::write(env.ctl.join("save"), env.own_save().to_str().unwrap());
+    let request = env.request(env.modded);
+    core.start_session(&request, env.emit()).await.unwrap();
+    env.until("running").await;
+    let active = core.sessions().await.unwrap();
+    assert!(!active[0].needs_recovery);
+    let edit = core.update_profile(
+        env.modded,
+        ProfilePatch {
+            name: Some("Другое".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(edit.await.unwrap_err().code, "PROFILE_IN_SESSION");
+    let backup = core.create_backup(env.modded, &env.account).await;
+    assert_eq!(backup.unwrap_err().code, "GAME_RUNNING");
+    let engine = core.install_engine(|_, _, _| {}).await;
+    assert_eq!(engine.unwrap_err().code, "SESSION_ACTIVE");
+    // Повторное восстановление не мешает живой сессии.
+    let again = core.recover_sessions(env.emit()).await.unwrap();
+    assert!(again.finished.is_empty() && again.issues.is_empty());
+
+    env.stop();
+    env.until("completed").await;
+    assert!(core.sessions().await.unwrap().is_empty());
+    assert_eq!(fs::read(env.own_save()).unwrap(), b"PROGRESS");
+
+    let log = core.session_log(env.modded).await.unwrap().unwrap();
+    let text = format!("{log:?}");
+    assert!(
+        text.contains("<steamid>") || text.contains("<account>"),
+        "{text}"
+    );
+    assert!(!text.contains(STEAM_ID) && !text.contains(&env.account));
+    assert!(!text.contains(env.fx.root.to_str().unwrap()));
+
+    // Копия до игры — обычный сейв, после — отдельный. Возврат к началу и запрет переноса в Vanilla.
+    let backups = core.backups().await.unwrap();
+    assert_eq!(backups.len(), 2);
+    let find = |vanilla| backups.iter().find(|b| b.vanilla == vanilla).unwrap().id;
+    let to_vanilla = core.restore_backup(find(false), env.vanilla).await;
+    assert_eq!(to_vanilla.unwrap_err().code, "MODDED_TO_VANILLA_FORBIDDEN");
+    core.restore_backup(find(true), env.modded).await.unwrap();
+    assert_eq!(fs::read(env.own_save()).unwrap(), b"VANILLA");
+    assert_eq!(core.backups().await.unwrap().len(), 3);
+    core.verify_backup(find(true)).await.unwrap();
+
+    // Vanilla проходит те же проверки и запускается через Steam.
+    fs::remove_file(env.ctl.join("stop")).unwrap();
+    fs::remove_file(env.ctl.join("save")).unwrap();
+    let request = env.request(env.vanilla);
+    let plan = core.preflight(&request).await.unwrap().plan.unwrap();
+    assert!(plan.program.ends_with("steam.sh"));
+    core.start_session(&request, env.emit()).await.unwrap();
+    env.until("running").await;
+    env.stop();
+    env.until("completed").await;
+    assert_eq!(fs::read(env.saves.join("ER0000.sl2")).unwrap(), b"VANILLA");
+    let accounts = core.accounts(env.vanilla).await.unwrap();
+    assert_eq!(accounts.last_used.as_deref(), Some(&*env.account));
+}
+
+#[tokio::test]
+async fn launcher_failure_and_restart_are_visible() {
+    let env = Env::new().await;
+    common::write(env.ctl.join("fail"), "");
+    let request = env.request(env.modded);
+    env.core.start_session(&request, env.emit()).await.unwrap();
+    env.until("failed").await;
+    let last = env.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.error_code.as_deref(), Some("LAUNCHER_FAILED"));
+
+    // Приложение закрыли во время игры: новое ядро подхватывает сессию.
+    fs::remove_file(env.ctl.join("fail")).unwrap();
+    env.core.start_session(&request, env.emit()).await.unwrap();
+    env.until("running").await;
+    // Сессия первого ядра ещё держит блокировку: для второй копии она чужая.
+    let next = quick(&env.fx).await;
+    let busy = next.recover_sessions(env.emit()).await.unwrap();
+    assert_eq!(busy.issues[0].code, "SESSION_BUSY");
+    assert!(next.sessions().await.unwrap()[0].needs_recovery);
+    assert_eq!(
+        next.start_session(&request, env.emit())
+            .await
+            .unwrap_err()
+            .code,
+        "SESSION_ACTIVE"
+    );
+    env.stop();
+    env.until("completed").await;
+}
+
+#[tokio::test]
+async fn rotation_shows_the_plan_and_keeps_pinned() {
+    let env = Env::new().await;
+    let core = &env.core;
+    let mut ids = Vec::new();
+    for text in ["1", "2", "3", "4"] {
+        common::write(env.saves.join("ER0000.sl2"), text);
+        ids.push(core.create_backup(env.vanilla, &env.account).await.unwrap());
+    }
+    core.pin_backup(ids[0], true, Some(" Перед боссом "))
+        .await
+        .unwrap();
+    core.set_backup_limit(2).unwrap();
+    let plan = core.retention().await.unwrap();
+    assert_eq!(plan.ids, [ids[1]]);
+    assert_eq!(core.backups().await.unwrap().len(), 4);
+    // Закреплённую нельзя удалить и по прямой просьбе.
+    assert_eq!(core.remove_backups(&[ids[0], ids[1]]).await.unwrap(), 1);
+    core.remove_profile(env.vanilla).await.unwrap();
+    let left = core.backups().await.unwrap();
+    assert_eq!(left.len(), 3);
+    assert!(
+        left.iter()
+            .all(|b| b.orphaned && b.profile_name == "Ваниль")
+    );
+    let pinned = left.iter().find(|b| b.pinned).unwrap();
+    assert_eq!(pinned.label.as_deref(), Some("Перед боссом"));
+    // Копия удалённого профиля восстанавливается в другой профиль того же аккаунта.
+    core.restore_backup(ids[3], env.modded).await.unwrap();
+    assert_eq!(fs::read(env.own_save()).unwrap(), b"4");
+}
+
+fn archive(files: &[&str]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for name in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(2);
+        header.set_mode(0o755);
+        tar.append_data(&mut header, name, &b"ok"[..]).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+const FILES: [&str; 4] = [
+    "bin/me3",
+    "bin/win64/me3.exe",
+    "bin/win64/me3-launcher.exe",
+    "bin/win64/me3_mod_host.dll",
+];
+
+/// Отвечает на все запросы одинаково. `slow` присылает заголовок и больше ничего.
+fn serve(head: &'static str, body: Vec<u8>, slow: bool) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/me3.tar.gz", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let size = body.len();
+            let _ = write!(stream, "HTTP/1.1 {head}\r\ncontent-length: {size}\r\n\r\n");
+            if slow {
+                let _ = stream.write_all(&body[..1]);
+                thread::sleep(Duration::from_secs(5));
+            }
+            let _ = stream.write_all(&body);
+        }
+    });
+    url
+}
+
+fn leftovers(core: &Core) -> usize {
+    let count = |dir| fs::read_dir(dir).map_or(0, Iterator::count);
+    count(core.workspace.downloads_dir()) + count(core.workspace.tools_dir())
+}
+
+#[tokio::test]
+async fn engine_is_installed_only_from_the_expected_bytes() {
+    let fx = installed();
+    let mut core = open(&fx).await.unwrap();
+    let id = profile(&core, "П").await.unwrap();
+    let good = archive(&FILES);
+    let release = |url: String| Release {
+        url,
+        size: good.len() as u64,
+        sha256: Sha256::of(&good),
+    };
+    let mut wrong = good.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    let outside = "302 Found\r\nlocation: https://example.invalid/me3.tar.gz";
+    for (url, code) in [
+        ("http://127.0.0.1:1/x".to_owned(), "ENGINE_OFFLINE"),
+        (serve("200 OK", wrong, false), "ENGINE_HASH_MISMATCH"),
+        (serve("200 OK", vec![0; 9], false), "ENGINE_HASH_MISMATCH"),
+        (
+            serve("503 Unavailable", vec![], false),
+            "ENGINE_DOWNLOAD_REFUSED",
+        ),
+        (serve(outside, vec![], false), "ENGINE_SOURCE_UNTRUSTED"),
+    ] {
+        core.release = release(url);
+        let error = core.install_engine(|_, _, _| {}).await.unwrap_err();
+        assert_eq!(error.code, code, "{error:?}");
+        assert_eq!(leftovers(&core), 0, "{code}");
+        assert!(!core.engine().await.unwrap().installed);
+    }
+
+    // Отмена не ждёт сервер.
+    core.release = release(serve("200 OK", good.clone(), true));
+    let task = core.engine_task;
+    let started = std::time::Instant::now();
+    let (result, ()) = tokio::join!(core.install_engine(|_, _, _| {}), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        core.cancel_task(task).unwrap();
+    });
+    assert_eq!(result.unwrap_err().code, "CANCELLED");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(leftovers(&core), 0);
+
+    core.release = release(serve("200 OK", good.clone(), false));
+    let mut stages = Vec::new();
+    core.install_engine(|stage, done, total| stages.push((stage, done, total)))
+        .await
+        .unwrap();
+    let size = good.len() as u64;
+    assert!(stages.contains(&("downloading", size, size)));
+    assert_eq!(stages.last(), Some(&("extracting", size, size)));
+    assert!(core.engine().await.unwrap().installed);
+    let me3 = engine::dir(&core.workspace).join("bin/me3");
+    assert_ne!(fs::metadata(&me3).unwrap().permissions().mode() & 0o100, 0);
+    // Прежний профиль и новый закрепили установленную версию.
+    let saved = core.db.profile(id).await.unwrap().engine_version_id;
+    let fresh = profile(&core, "Новый").await.unwrap();
+    let fresh = core.db.profile(fresh).await.unwrap().engine_version_id;
+    assert!(saved.is_some() && saved == fresh);
+
+    // Повреждённая папка чинится без сети: проверенный архив остался в кэше.
+    fs::remove_file(&me3).unwrap();
+    core.release.url = "http://127.0.0.1:1/x".into();
+    core.install_engine(|_, _, _| {}).await.unwrap();
+    assert!(me3.is_file());
+    assert_eq!(core.db.engine_versions().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn installation_outside_steam_is_for_mods_only() {
+    let _one = ONE_GAME.lock().await;
+    let fx = installed();
+    let core = open(&fx).await.unwrap();
+    let root = fx.root.join("Вне Steam/Game");
+    common::game_files(&root);
+    let game = core.add_installation(root).await.unwrap();
+    let id = profile(&core, "П").await.unwrap();
+    let patch = ProfilePatch {
+        installation_id: Some(game.id),
+        ..Default::default()
+    };
+    core.update_profile(id, patch).await.unwrap();
+    let path = zip(&fx, "a.zip", &[("parts/x", "1")]);
+    let (a, v) = install(&core, &path, "А").await;
+    core.set_profile_mod(id, a, v).await.unwrap();
+    let checks = core.analyze_profile(id).await.unwrap();
+    let runtime = codes(&checks, "runtime");
+    assert!(runtime.contains(&"LAUNCH_NOT_SUPPORTED"), "{runtime:?}");
+    let request = LaunchRequest {
+        profile_id: id,
+        account_ref: None,
+        confirm_first_copy: false,
+    };
+    assert!(core.preflight(&request).await.unwrap().plan.is_none());
+    let emit: Emit = Arc::new(|_| {});
+    assert!(core.start_session(&request, emit).await.is_err());
+}
+
+/// Настоящий Steam недостижим из теста: все пути поиска ведут во временную папку.
+#[test]
+fn test_sources_stay_inside_the_fixture() {
+    let fx = installed();
+    let sources = fx.sources();
+    let all = [
+        sources.steam_dirs,
+        sources.tool_dirs,
+        sources.path_dirs,
+        sources.wine_prefixes,
+    ];
+    for path in all.iter().flatten() {
+        assert!(path.starts_with(&fx.root), "{}", path.display());
+    }
+}

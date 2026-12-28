@@ -14,17 +14,21 @@ er-launch = { path = "../../../crates/er-launch" }
 er-platform = { path = "../../../crates/er-platform" }
 er-providers = { path = "../../../crates/er-providers" }
 er-storage = { path = "../../../crates/er-storage" }
+flate2 = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
 tauri = { version = "=2.13.1", features = [] }
 # Вызывается только из Rust: разрешений для WebView плагин не получает.
 tauri-plugin-dialog = "=2.9.0"
-tokio = { version = "1", features = ["sync"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "sync"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
 dunce = "1"
 tauri = { version = "=2.13.1", features = ["test"] }
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 zip = { version = "=9.10.1", default-features = false }

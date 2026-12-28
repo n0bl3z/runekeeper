@@ -105,7 +105,9 @@
             </strong>
             <p class="small muted">{t.settings.engineHint}</p>
           </div>
-          <Button small feature="engine">{t.settings.engineUpdate}</Button>
+          <Button small feature="engine" onclick={() => (app.engineOpen = true)}>
+            {t.engine.open}
+          </Button>
         </div>
       {/snippet}
       {@render section(t.settings.game, Gamepad, game)}
@@ -137,16 +139,10 @@
             class="input limit"
             inputmode="numeric"
             bind:value={limit}
-            disabled={!app.info?.demo}
             aria-invalid={!limitOk}
             aria-describedby="limit-hint"
           />
-          <Button
-            small
-            type="submit"
-            feature={app.info?.demo ? undefined : 'saves'}
-            disabled={!limitOk}
-          >
+          <Button small type="submit" feature="saves" disabled={!limitOk}>
             {t.common.save}
           </Button>
         </form>
