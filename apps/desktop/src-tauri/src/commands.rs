@@ -78,6 +78,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         add_manual_installation,
         list_runtimes,
         configure_wine,
+        proton_space,
+        configure_proton,
         validate_runtime,
         list_profiles,
         create_profile,
@@ -281,6 +283,16 @@ async fn configure_wine<R: Runtime>(
         er_platform::wine_runner(&runner)?.runtime(Some(&er_platform::wine_prefix(&prefix)?))?;
     er_platform::check_wine(&runtime)?;
     core.save_wine(runtime).await.map(Some)
+}
+
+#[tauri::command]
+async fn proton_space(app: State<'_, App>, runtime_id: Uuid) -> Result<crate::proton::Space> {
+    app.core().await?.proton_space(runtime_id).await
+}
+
+#[tauri::command]
+async fn configure_proton(app: State<'_, App>, runtime_id: Uuid, copy: bool) -> Result<Uuid> {
+    app.core().await?.configure_proton(runtime_id, copy).await
 }
 
 #[tauri::command]

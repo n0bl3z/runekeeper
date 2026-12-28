@@ -179,6 +179,8 @@ export const createTauriBackend = (): Backend => ({
     const found = await call<RawInstallation | null>('add_manual_installation');
     return found && toInstallation(found);
   },
+  protonSpace: (runtimeId) => call('proton_space', { runtimeId }),
+  configureProton: (runtimeId, copy) => call('configure_proton', { runtimeId, copy }),
   configureWine: () => call('configure_wine'),
   listRuntimes: async () =>
     (await call<RawRuntime[]>('list_runtimes')).map((r) => ({ ...r, version: r.version ?? '' })),

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RuntimeSelect from './RuntimeSelect.svelte';
   import { untrack } from 'svelte';
   import type { NewProfile, Template } from '../lib/api/types';
   import { app } from '../lib/app.svelte';
@@ -46,6 +47,7 @@
     e.preventDefault();
     submitted = true;
     if (problem) input.focus();
+    else if (!brief && !form.runtimeId) return;
     else onsubmit({ ...$state.snapshot(form), name: form.name.trim() });
   }
 </script>
@@ -88,11 +90,7 @@
         bind:value={form.installationId}
         options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
       />
-      <Select
-        label={t.profiles.runtime}
-        bind:value={form.runtimeId}
-        options={app.runtimes.map((r) => ({ value: r.id, label: `${r.name} ${r.version}`.trim() }))}
-      />
+      <RuntimeSelect installationId={form.installationId} bind:value={form.runtimeId} />
     </div>
   {/if}
 

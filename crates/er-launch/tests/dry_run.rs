@@ -157,6 +157,38 @@ fn rejects_invalid_fixtures_without_fallback() {
 }
 
 #[test]
+fn proton_runs_windows_me3_with_compatdata_parent_and_no_steam_lookup() {
+    let mut f = fixture();
+    let install = f["installation"].as_table_mut().unwrap();
+    install.insert("runtime".into(), "wine_custom".into());
+    install.insert("runner".into(), "/fixture/Proton 11/proton".into());
+    install.insert("prefix".into(), "/fixture/Копия/pfx".into());
+    let result = plan(&f);
+    assert_eq!(result["program"], "/fixture/Proton 11/proton");
+    assert_eq!(
+        result["env_overrides"],
+        json!({
+            "STEAM_COMPAT_DATA_PATH":"/fixture/Копия",
+            "STEAM_COMPAT_CLIENT_INSTALL_PATH":"/fixture/Steam",
+            "STEAM_COMPAT_INSTALL_PATH":"/fixture/Игры Steam/ELDEN RING/Game"
+        })
+    );
+    assert_eq!(result["argv"][0], "run");
+    assert!(
+        result["argv"][1]
+            .as_str()
+            .unwrap()
+            .ends_with("/win64/me3.exe")
+    );
+    assert!(
+        !result["argv"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--steam-dir"))
+    );
+}
+
+#[test]
 fn wine_has_no_steam_lookup_and_translates_all_me3_paths() {
     let mut f = fixture();
     f["installation"]["runtime"] = "wine_custom".into();

@@ -241,7 +241,7 @@ impl Discovery {
                         "STEAM_GAME_REQUIRED",
                         "ME3 для Linux запускает только игру, установленную в выбранном Steam",
                         game.exe_path.display(),
-                        "Установите игру в этом Steam или попробуйте отдельный Wine (экспериментально)",
+                        "На Главной выберите Proton для Windows ME3 или настройте отдельный Wine",
                     ));
                 };
                 status

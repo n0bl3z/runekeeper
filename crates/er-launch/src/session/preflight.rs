@@ -802,7 +802,11 @@ fn vanilla_plan(
     runtime: &Runtime,
     issues: &mut Issues,
 ) -> Option<SessionPlan> {
-    let Some(steam_dir) = runtime.steam_dir.as_ref() else {
+    let Some(steam_dir) = runtime
+        .steam_dir
+        .as_ref()
+        .filter(|_| runtime.kind == er_core::RuntimeKind::SteamProton)
+    else {
         issues.push(Error::new(
             "VANILLA_LAUNCH_UNAVAILABLE",
             "Vanilla требует штатного запуска Steam",
@@ -884,7 +888,7 @@ async fn modded_plan(
     let program = PathBuf::from(&plan.program);
     let wine = plan.runtime == er_core::RuntimeKind::WineCustom;
     let probe = if wine {
-        PathBuf::from(&plan.argv[0])
+        PathBuf::from(&plan.argv[usize::from(plan.argv[0] == "run")])
     } else {
         program.clone()
     };

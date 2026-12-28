@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ProtonSetup from '../components/ProtonSetup.svelte';
+  import { ready, protonGroups } from '../lib/runtimes';
   import WineSetup from '../components/WineSetup.svelte';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
@@ -33,7 +35,10 @@
 
   async function addFolder() {
     const found = await app.act(() => backend.addManualInstallation());
-    if (found?.value) installationId = found.value.id;
+    if (found?.value) {
+      installationId = found.value.id;
+      runtimeId = '';
+    }
   }
 
   async function finish(input: NewProfile) {
@@ -43,6 +48,17 @@
     );
     if (result) go('home');
   }
+
+  const manual = $derived(
+    app.installations.find((i) => i.id === installationId)?.source === 'manual',
+  );
+  const available = $derived(ready(app.runtimes, installationId));
+  const blocked = $derived(
+    app.runtimes.flatMap((r) => {
+      const reason = manual && r.proton ? r.proton.problem : r.unavailable?.[installationId];
+      return reason ? [{ id: r.id, name: r.name, prefix: r.prefix, reason }] : [];
+    }),
+  );
 
   const tone = (s: SupportStatus) => (s === 'supported' ? 'ok' : 'warning');
 </script>
@@ -101,13 +117,10 @@
     <div class="stack content">
       {#if step === 'game'}
         {#each app.installations as i (i.id)}
-          {@render choice(
-            'game',
-            i,
-            i.path,
-            installationId === i.id,
-            (id) => (installationId = id),
-          )}
+          {@render choice('game', i, i.path, installationId === i.id, (id) => {
+            installationId = id;
+            runtimeId = '';
+          })}
         {/each}
         {#if app.info?.demo && app.installations.length}
           <p class="small muted">{t.welcome.foundNote}</p>
@@ -132,13 +145,15 @@
           </Button>
         </div>
       {:else if step === 'runtime'}
-        <WineSetup onchoose={(id) => (runtimeId = id)} />
-        {#each app.runtimes as r (r.id)}
+        {#if manual && !runtimeId}
+          <ProtonSetup onchoose={(id) => (runtimeId = id)} />
+        {/if}
+        {#each available as r (r.id)}
           {@render choice(
             'runtime',
             r,
             [
-              r.version,
+              r.kind === 'steam_proton' ? t.welcome.native : r.version,
               r.kind === 'wine_custom' && r.runner,
               r.prefix && t.welcome.prefix(r.prefix),
             ]
@@ -147,7 +162,23 @@
             runtimeId === r.id,
             (id) => (runtimeId = id),
           )}
-        {:else}<Notice tone="warning">{t.settings.noRuntimes}</Notice>{/each}
+        {:else}{#if !manual}<Notice tone="warning">{t.settings.noRuntimes}</Notice>{/if}{/each}
+        {#if manual}
+          {#if runtimeId && protonGroups(app.runtimes).length}
+            <div><Button small onclick={() => (runtimeId = '')}>{t.welcome.proton}</Button></div>
+          {/if}
+          <WineSetup onchoose={(id) => (runtimeId = id)} />
+        {/if}
+        {#if blocked.length}
+          <details>
+            <summary>{t.welcome.blocked}</summary>
+            {#each blocked as item (item.id)}
+              <p class="small muted selectable">
+                {item.name} · {item.prefix ?? ''} — {item.reason}
+              </p>
+            {/each}
+          </details>
+        {/if}
         {#if runtimeId}
           {#key runtimeId}
             <Loader load={() => backend.validateRuntime(installationId, runtimeId)} rows={1}>
@@ -180,7 +211,7 @@
       {:else}
         <Button
           variant="primary"
-          disabled={!(step === 'game' ? installationId : runtimeId)}
+          disabled={!(step === 'game' ? installationId : available.some((r) => r.id === runtimeId))}
           onclick={() => at++}
         >
           {t.common.next}

@@ -131,7 +131,8 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 ## C02 — Wine
 
 - `configure_wine` в commands.rs получает оба пути через системные диалоги, проверяет пару через `er_platform::check_wine` и возвращает ID среды. Выбор в мастере или на главной привязывает её к профилю. Список путей доступен в настройках.
-- `LaunchInput::plan` формирует аргументы Windows ME3 и WINEPREFIX. `session/preflight.rs` сверяет три хеша, `session/mod.rs` передаёт окружение дочернему процессу. Поиск сейва использует выбранный prefix. [Проверки](testing/C02.md).
+- `ProtonSetup.svelte`, `lib/runtimes.ts` и `src-tauri/src/proton.rs` выбирают и копируют префикс для ручной установки. В `wine_custom` наличие `steam_dir` выбирает скрипт Proton. См. [ADR 0006](adr/0006-proton.md).
+- `LaunchInput::plan` формирует аргументы Windows ME3 и WINEPREFIX либо STEAM_COMPAT_* для Proton. `session/preflight.rs` сверяет три хеша, `session/mod.rs` передаёт окружение дочернему процессу. Поиск сейва использует выбранный prefix. [Проверки](testing/C02.md).
 
 ## Сохранения: `er-launch::saves`
 

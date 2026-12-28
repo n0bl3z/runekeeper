@@ -7,6 +7,7 @@ mod engine;
 mod overhaul;
 mod own_proxy;
 mod play;
+mod proton;
 mod recipes;
 mod safe_mode;
 mod settings;

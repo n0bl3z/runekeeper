@@ -310,7 +310,6 @@ fn check(
     } else if !runtime.is_some_and(|r| {
         (r.kind == RuntimeKind::SteamProton && r.steam_dir.is_some())
             || (r.kind == RuntimeKind::WineCustom
-                && r.steam_dir.is_none()
                 && r.runner_path.is_some()
                 && r.prefix_path.is_some())
     }) {

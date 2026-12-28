@@ -112,11 +112,28 @@ pub fn wine_runner(path: &Path) -> Result<Runner> {
 /// Отдельный префикс должен быть уже инициализирован. Проверка не запускает Wine.
 pub fn check_wine(runtime: &Runtime) -> Result<()> {
     use std::io::Read;
+    let proton = runtime.steam_dir.is_some();
+    if !proton
+        && runtime.runner_path.as_deref().is_some_and(|path| {
+            path.parent().is_some_and(|bin| bin.ends_with("files/bin"))
+                && path
+                    .ancestors()
+                    .nth(3)
+                    .is_some_and(|tool| tool.join("proton").is_file())
+        })
+    {
+        return Err(Error::new(
+            "RUNTIME_UNSUPPORTED",
+            "Выбран встроенный Wine без скрипта Proton",
+            "files/bin/wine",
+            "На Главной выберите Proton с Windows ME3 или укажите отдельный Wine",
+        ));
+    }
     let executable = runtime.runner_path.as_deref().is_some_and(|path| {
         if !path.is_absolute()
             || !matches!(
-                path.file_name().and_then(|s| s.to_str()),
-                Some("wine" | "wine64")
+                (proton, path.file_name().and_then(|s| s.to_str())),
+                (false, Some("wine" | "wine64")) | (true, Some("proton"))
             )
         {
             return false;
@@ -132,12 +149,27 @@ pub fn check_wine(runtime: &Runtime) -> Result<()> {
             false
         }
     });
-    if !executable || runtime.kind != RuntimeKind::WineCustom || runtime.steam_dir.is_some() {
+    if proton
+        && (!executable
+            || !runtime.steam_dir.as_ref().is_some_and(|p| p.is_dir())
+            || !runtime
+                .prefix_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("pfx")))
+    {
+        return Err(Error::new(
+            "RUNTIME_UNSUPPORTED",
+            "Не найден исполняемый скрипт Proton, клиент Steam или папка pfx",
+            "proton run",
+            "Подключите диск с Proton и префиксом, повторите поиск или настройте отдельный Wine",
+        ));
+    }
+    if !executable || runtime.kind != RuntimeKind::WineCustom {
         return Err(Error::new(
             "RUNTIME_UNSUPPORTED",
             "Нужен исполняемый файл Wine для Linux",
             "wine или wine64",
-            "Выберите доверенный Wine или files/bin/wine в папке Proton",
+            "Выберите доверенный Wine или готовую среду Proton в мастере",
         ));
     }
     let valid = runtime.prefix_path.as_deref().is_some_and(|p| {
@@ -172,7 +204,7 @@ pub fn check_wine(runtime: &Runtime) -> Result<()> {
             "PREFIX_MISMATCH",
             "Префикс Wine не готов к запуску",
             "Нужны win64, реестр, drive_c/users, C: → drive_c и Z: → /",
-            "Выберите готовый 64-битный префикс игры. Runekeeper не создаёт префиксы",
+            "Выберите готовый 64-битный префикс игры с дисками C: и Z:",
         ));
     }
     Ok(())
@@ -250,11 +282,6 @@ pub(crate) fn runners(
             };
             if path.is_file() && !found.iter().any(known) {
                 found.push(proton(client, name, &dir, path));
-                if let Ok(wine) = wine_runner(&dir.join("files/bin/wine"))
-                    && !found.iter().any(|r| r.path == wine.path)
-                {
-                    found.push(wine);
-                }
             }
         }
     }
@@ -410,6 +437,35 @@ pub(crate) fn prefixes(
         }
     }
     found
+}
+
+/// Подпись ярлыка Steam из бинарного shortcuts.vdf. Для подписи читаем только
+/// соседние поля appid (int32) и AppName (строка), никогда команду ярлыка.
+pub fn proton_label(client: &Path, id: u32) -> Option<String> {
+    if id == APP_ID {
+        return Some("Elden Ring · Steam".into());
+    }
+    let mut key = b"\x02appid\0".to_vec();
+    key.extend(id.to_le_bytes());
+    key.extend(b"\x01AppName\0");
+    for user in children(&client.join("userdata"), &mut vec![]) {
+        let Ok(bytes) = crate::files::read(&user.join("config/shortcuts.vdf"), 16 << 20) else {
+            continue;
+        };
+        if let Some(i) = bytes
+            .windows(key.len())
+            .position(|w| w.eq_ignore_ascii_case(&key))
+        {
+            let tail = &bytes[i + key.len()..];
+            let name = std::str::from_utf8(&tail[..tail.iter().position(|b| *b == 0)?])
+                .ok()?
+                .trim();
+            if !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control) {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn has_game_data(prefix: &Path) -> bool {

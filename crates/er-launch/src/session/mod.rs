@@ -998,6 +998,19 @@ fn spawn(plan: &SessionPlan, output: &Path) -> Result<Child> {
     let start = || -> io::Result<Child> {
         let out = log::create_raw(output)?;
         let mut command = Command::new(&plan.program);
+        if plan.env_overrides.contains_key("STEAM_COMPAT_DATA_PATH") {
+            // Чужой AppID и параметры другого префикса не должны влиять на Proton.
+            for key in std::env::vars_os().map(|(k, _)| k) {
+                if key.to_string_lossy().starts_with("STEAM_COMPAT_")
+                    || matches!(
+                        key.to_str(),
+                        Some("SteamAppId" | "SteamGameId" | "SteamOverlayGameId" | "WINEPREFIX")
+                    )
+                {
+                    command.env_remove(key);
+                }
+            }
+        }
         command
             .args(&plan.argv)
             .envs(&plan.env_overrides)

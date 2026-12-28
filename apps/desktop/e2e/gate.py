@@ -3,7 +3,7 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions|import|safemode|proxy|ownproxy] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|proton|overhaul|versions|import|safemode|proxy|ownproxy] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
@@ -51,7 +51,7 @@ def host(args):
     try:
         env = {**os.environ, "RUNEKEEPER_FIXTURE": str(root)}
         subprocess.run(
-            ["cargo", "test", "-q", "--locked", "-p", "runekeeper", "write_fixture", "--", "--ignored"],
+            ["cargo", "test", "-j", "4", "-q", "--locked", "-p", "runekeeper", "write_fixture", "--", "--ignored"],
             cwd=repo, env=env, check=True, stdout=subprocess.DEVNULL)
         steam = root / "home/.local/share/Steam"
         ctl = root / "ctl"
@@ -577,7 +577,8 @@ def scenario_failures(g):
 
     (g.ctl / "fail").touch()
     g.play(copy=True)
-    win.see("ME3 или Steam завершились с ошибкой", 40)
+    win.see("Игра не запустилась. Откройте журнал", 40)
+    win.see("войдите в аккаунт с игрой")
     win.click("Показать лог")
     win.see("поддельный отказ")
     win.shot("launch-failed")
@@ -619,11 +620,77 @@ def scenario_failures(g):
     g.ok("копию после игры сделать нельзя: экран восстановления, повтор завершает сессию")
 
 
-def scenario_proxy(g):
+def scenario_proton(g):
+    """Два Proton, два префикса, игра только вне Steam. Никаких настоящих EXE."""
+    win = g.win
+    apps = g.steam / "steamapps"
+    (apps / "appmanifest_1245620.acf").unlink()
+    pfx = apps / "compatdata/3000000000/pfx"
+    pfx.parent.mkdir()
+    (apps / "compatdata/1245620/pfx").rename(pfx)
+    empty = apps / "compatdata/1245620/pfx"
+    saves = Path("drive_c/users/steamuser/AppData/Roaming/EldenRing") / STEAM_ID
+    (empty / saves.parent).mkdir(parents=True)
+    for prefix in (pfx, empty):
+        write(prefix / "system.reg", "WINE REGISTRY Version 2\n#arch=win64\n")
+        write(prefix / "user.reg", "WINE REGISTRY Version 2\n")
+        (prefix / "dosdevices").mkdir()
+        (prefix / "dosdevices/c:").symlink_to(prefix / "drive_c")
+        (prefix / "dosdevices/z:").symlink_to("/")
+    shortcuts = g.steam / "userdata/1/config/shortcuts.vdf"
+    shortcuts.parent.mkdir(parents=True)
+    shortcuts.write_bytes(b"\0shortcuts\0\0000\0\2appid\0" + (3000000000).to_bytes(4, "little")
+                          + b"\1AppName\0Test Shortcut\0\10\10\10")
+    runner = apps / "common/Proton Test/proton"
+    write(runner.parent / "toolmanifest.vdf", '"manifest" { "version" "2" }')
+    write(pfx.parent / "config_info", f"11.0-100\n{runner.parent}/files/lib/\n")
+    write(runner, FAKE.replace("@CTL@", str(g.ctl)).replace("printf ",
+          'printf "%s\\n" "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH" '
+          '"$STEAM_COMPAT_INSTALL_PATH" > "$ctl/compat"\n'
+          'echo "$WINEDLLOVERRIDES $DXVK_LOG_LEVEL" > "$ctl/env"\nprintf ', 1), 0o755)
+    write(apps / "common/Proton 9.0/proton", "#!/bin/sh\nexit 1", 0o755)
+    write(g.ctl / "exe", str(g.root / "manual/Game/eldenring.exe"))
+    g.before = tree(g.steam)
+    win.start()
+    win.see("Где установлена игра?", 40)
+    win.click("Указать папку игры")
+    win.pick(g.root / "manual/Game")
+    win.see("ELDEN RING (вручную)")
+    win.click("Далее")
+    win.see("Для копии нужно")
+    win.see("Test Shortcut")
+    win.see("есть сохранения Elden Ring")
+    win.shot("proton")
+    win.click("Создать копию и выбрать")
+    win.see("Windows ME3 · копия")
+    [copy] = g.data.glob("proton-*/pfx")
+    assert (copy / "dosdevices/c:").resolve() == copy / "drive_c"
+    assert (copy / "dosdevices/z:").resolve() == Path("/")
+    g.saves = copy / saves
+    write(g.ctl / "game.sh", GAME.replace("@SAVES@", str(g.saves)))
+    win.click("Далее")
+    win.click("Создать профиль")
+    win.see("Активный профиль")
+    scenario_proxy(g, proton=True)
+    argv = (g.ctl / "argv").read_text().splitlines()
+    assert argv[:2] == [str(runner), "run"] and argv[2].endswith("/bin/win64/me3.exe"), argv
+    assert "Z:" + (g.ctl / "exe").read_text() in argv and "--steam-dir" not in argv
+    assert (g.ctl / "compat").read_text().splitlines() == [
+        str(copy.parent), str(g.steam), str(g.root / "manual/Game")]
+    assert tree(g.steam) == g.before
+    assert g.own().read_text() == "PROGRESS" and (g.saves / "ER0000.sl2").read_text() == "VANILLA"
+    win.click("Сохранения")
+    win.see("Копия обычного сохранения")
+    win.see("Проверена")
+    g.ok("Proton вне Steam: копия, Windows ME3, исходный префикс цел, проверенные копии сейва")
+
+
+def scenario_proxy(g, proton=False):
     import zipfile
 
     win = g.win
-    g.first_profile()
+    if not proton:
+        g.first_profile()
     game = Path((g.ctl / "exe").read_text()).parent
     before = tree(game)
     files = {"dxgi.dll": b"fake graphics plugin", "screen.ini": b"quality=2"}
@@ -675,6 +742,9 @@ def scenario_proxy(g):
     g.finished()
     assert tree(game) == before
     g.ok("proxy: согласие, рецепт, окружение, перезапуск при живой игре, восстановление по хешам")
+
+    if proton:
+        return
 
     def play(saved):
         (g.ctl / "stop").unlink(missing_ok=True)
@@ -1585,7 +1655,7 @@ def inside(root, scenario):
     g = Gate(root)
     try:
         g.isolation()
-        {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside,
+        {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside, "proton": scenario_proton,
          "overhaul": scenario_overhaul, "versions": scenario_versions,
          "import": scenario_import, "safemode": scenario_safemode, "proxy": scenario_proxy,
          "ownproxy": scenario_ownproxy}[scenario](g)
@@ -1609,7 +1679,7 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
         parser.add_argument("scenario", nargs="?", default="gate", 
-                            choices=["gate", "failures", "outside", "overhaul", "versions", "import", "safemode", "proxy", "ownproxy"])
+                            choices=["gate", "failures", "outside", "proton", "overhaul", "versions", "import", "safemode", "proxy", "ownproxy"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
         sys.exit(host(parser.parse_args()))

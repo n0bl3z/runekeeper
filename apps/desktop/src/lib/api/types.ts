@@ -60,6 +60,8 @@ export interface Runtime {
   /** Папка prefix, если она выбрана. */
   runner?: string | null;
   prefix?: string | null;
+  proton?: { label: string; hasSaves: boolean; preferred: boolean; problem: string | null } | null;
+  unavailable?: Record<Id, string>;
   status: SupportStatus;
 }
 
@@ -890,6 +892,8 @@ export interface Backend {
   discoverInstallations(): Promise<{ installations: Installation[]; issues: Issue[] }>;
   /** Папку выбирают в системном диалоге. null — пользователь передумал. */
   addManualInstallation(): Promise<Installation | null>;
+  protonSpace(runtimeId: Id): Promise<{ bytes: number; free: number }>;
+  configureProton(runtimeId: Id, copy: boolean): Promise<Id>;
   configureWine(): Promise<Id | null>;
   listRuntimes(): Promise<Runtime[]>;
   validateRuntime(

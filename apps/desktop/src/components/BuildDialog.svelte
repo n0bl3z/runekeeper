@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RuntimeSelect from './RuntimeSelect.svelte';
   import { untrack } from 'svelte';
   import { backend } from '../lib/api';
   import type { BackendError, Mod } from '../lib/api/types';
@@ -76,11 +77,7 @@
       bind:value={installationId}
       options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
     />
-    <Select
-      label={t.profiles.runtime}
-      bind:value={runtimeId}
-      options={app.runtimes.map((r) => ({ value: r.id, label: `${r.name} ${r.version}`.trim() }))}
-    />
+    <RuntimeSelect {installationId} bind:value={runtimeId} />
   </form>
   {#snippet footer()}
     <Button onclick={onclose}>{t.common.cancel}</Button>

@@ -58,6 +58,8 @@ pub struct RuntimeView {
     pub version: Option<String>,
     pub runner: Option<String>,
     pub prefix: Option<String>,
+    pub proton: Option<crate::proton::OptionView>,
+    pub unavailable: std::collections::HashMap<Uuid, String>,
     pub status: &'static str,
 }
 

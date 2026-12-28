@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RuntimeSelect from './RuntimeSelect.svelte';
   import { untrack } from 'svelte';
   import { backend } from '../lib/api';
   import type { Profile } from '../lib/api/types';
@@ -26,7 +27,7 @@
 
   function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (problem) return;
+    if (problem || !form.runtimeId) return;
     const patch = { ...$state.snapshot(form), name: form.name.trim() };
     void app.act(() => backend.updateProfile(profile.id, patch), t.profiles.saved);
   }
@@ -49,11 +50,7 @@
     bind:value={form.installationId}
     options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
   />
-  <Select
-    label={t.profiles.runtime}
-    bind:value={form.runtimeId}
-    options={app.runtimes.map((r) => ({ value: r.id, label: `${r.name} ${r.version}`.trim() }))}
-  />
+  <RuntimeSelect installationId={form.installationId} bind:value={form.runtimeId} />
   <div class="row">
     <p class="grow">
       <span class="small muted">{t.profiles.engine}</span><br />ME3 {profile.engineVersion ??
@@ -66,7 +63,9 @@
     {/if}
   </div>
   <div>
-    <Button variant="primary" type="submit" disabled={!!problem}>{t.profiles.save}</Button>
+    <Button variant="primary" type="submit" disabled={!!problem || !form.runtimeId}>
+      {t.profiles.save}
+    </Button>
   </div>
 </form>
 

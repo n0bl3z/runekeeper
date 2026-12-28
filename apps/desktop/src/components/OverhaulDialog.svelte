@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RuntimeSelect from './RuntimeSelect.svelte';
   import { onDestroy } from 'svelte';
   import { backend } from '../lib/api';
   import type {
@@ -501,14 +502,7 @@
             bind:value={installationId}
             options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
           />
-          <Select
-            label={t.profiles.runtime}
-            bind:value={runtimeId}
-            options={app.runtimes.map((r) => ({
-              value: r.id,
-              label: `${r.name} ${r.version}`.trim(),
-            }))}
-          />
+          <RuntimeSelect {installationId} bind:value={runtimeId} />
         </div>
       </section>
       <section class="stack tight">

@@ -307,6 +307,16 @@ fn wine_requires_an_executable_and_a_ready_prefix_with_correct_drives() {
     assert_eq!(check().unwrap_err().code, "RUNTIME_UNSUPPORTED");
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(check().unwrap_err().code, "PREFIX_MISMATCH");
+    let embedded = p.join("files/bin/wine");
+    fs::create_dir_all(embedded.parent().unwrap()).unwrap();
+    fs::copy(&exe, &embedded).unwrap();
+    fs::write(p.join("proton"), "").unwrap();
+    let mut old = r.clone();
+    old.runner_path = Some(embedded);
+    assert_eq!(
+        er_platform::check_wine(&old).unwrap_err().code,
+        "RUNTIME_UNSUPPORTED"
+    );
     fs::write(p.join("system.reg"), "#arch=win64\n").unwrap();
     fs::write(p.join("user.reg"), "").unwrap();
     symlink("../drive_c", p.join("dosdevices/c:")).unwrap();
