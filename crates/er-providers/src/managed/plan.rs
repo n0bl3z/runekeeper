@@ -128,6 +128,12 @@ fn requirements(recipe: &Recipe, env: &Environment) -> Vec<String> {
     {
         blockers.push("ME3_VERSION_UNCONFIRMED".into());
     }
+    if !req.game_patches.is_empty() {
+        blockers.push("GAME_PATCH_UNCONFIRMED".into());
+    }
+    if !req.engine_features.is_empty() {
+        blockers.push("ENGINE_FEATURE_UNCONFIRMED".into());
+    }
     if !req.dlc.is_empty() {
         blockers.push("DLC_UNCONFIRMED".into());
     }
@@ -149,10 +155,12 @@ impl Review {
             &mut recipe.components,
         );
         registry::validate(&recipe)?;
+        settings::validate(&user, &recipe.allowed_values)?;
         if recipe.release != self.draft.release {
             return Err(invalid("Подмена релиза"));
         }
         if self.conflict
+            || (self.draft.save_hint.is_some() && self.draft.save_hint != recipe.save_hint)
             || (matches!(self.selected.method, Method::Me2 | Method::Me3)
                 && compare(&self.selected.components, &recipe.components).1)
         {
@@ -165,6 +173,7 @@ impl Review {
         }
         if let Lookup::Exact { recipe: exact, .. } = &self.lookup
             && (exact.mandatory != recipe.mandatory
+                || exact.allowed_values != recipe.allowed_values
                 || exact.requirements != recipe.requirements
                 || exact.launch != recipe.launch
                 || exact.save_policy != recipe.save_policy
@@ -194,6 +203,15 @@ impl Review {
         if recipe.requirements.unsupported_step.is_some() || !self.selected.blockers.is_empty() {
             support.push(Support::Unsupported);
         }
+        if self.selected.unsupported_options() {
+            blockers.push("ME3_OPTION_UNSUPPORTED".into());
+            if !support.contains(&Support::Unsupported) {
+                support.push(Support::Unsupported);
+            }
+        }
+        if self.selected.has_since() {
+            blockers.push("AUTHOR_VERSION_UNCONFIRMED".into());
+        }
         let stage = &self.inspection.stage;
         let files: BTreeMap<_, _> = stage
             .files
@@ -207,10 +225,21 @@ impl Review {
         let mut configs = BTreeMap::new();
         let mut diff = Diff::new();
         let mut config_bytes = 0;
+        let mut absent = vec![];
         let mut native_names = BTreeSet::new();
         for i in order(&recipe.components)? {
             let c = &mut recipe.components[i];
             let path = c.relative_path.as_str();
+            if c.role == Role::Native
+                && !files.contains_key(path)
+                && (!c.required || self.selected.method == Method::Me3)
+            {
+                if c.required {
+                    blockers.push(format!("MOD_FILES_MISSING: {path}"));
+                }
+                absent.push(path.to_owned());
+                continue;
+            }
             let hash = match c.role {
                 Role::Package | Role::OptionalAddon => {
                     let prefix = if path == "." {
@@ -272,7 +301,14 @@ impl Review {
                             }
                             configs.insert(
                                 path.to_owned(),
-                                settings::render(path, data, &user, &recipe.mandatory, &mut diff)?,
+                                settings::render(
+                                    path,
+                                    data,
+                                    &user,
+                                    &recipe.mandatory,
+                                    &recipe.allowed_values,
+                                    &mut diff,
+                                )?,
                             );
                         }
                         Role::Native => {
@@ -308,6 +344,7 @@ impl Review {
             .iter()
             .filter(|f| !selected.contains(f.path.as_str()))
             .map(|f| f.path.clone())
+            .chain(absent)
             .collect();
         let config_hashes = configs
             .iter()

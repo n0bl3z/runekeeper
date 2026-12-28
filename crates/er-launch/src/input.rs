@@ -91,6 +91,20 @@ pub async fn prepare_launch(
     let mut natives = Vec::new();
     for (mod_id, version_id) in profile.active_versions() {
         let dir = workspace.mod_version_dir(mod_id, version_id);
+        if let Some(base) = profile.overhaul.filter(|b| b.version_id == version_id)
+            && let Some(manifest) = profile.settings.get("managed")
+        {
+            let private = workspace.profile_dir(profile.id).join("runtime-workspace");
+            let input: ManagedFiles =
+                serde_json::from_value(manifest.clone()).map_err(er_core::managed::invalid)?;
+            issues.extend(
+                tokio::task::spawn_blocking(move || input.inspect(base, &dir, &private))
+                    .await
+                    .map_err(er_core::managed::invalid)??,
+            );
+            // До проверки изоляции не передаём в обычный LaunchInput ни DLL, ни имя сейва.
+            continue;
+        }
         let points = db.load_points(version_id).await?;
         let mut missing = Vec::new();
         if points.package {
@@ -145,6 +159,90 @@ pub async fn prepare_launch(
         _ => None,
     };
     Ok(Preparation { issues, input })
+}
+
+/// Только диагностическая проекция манифеста O02. Статусы и разрешения из JSON не читаем.
+#[derive(serde::Deserialize)]
+struct ManagedFiles {
+    recipe: er_core::managed::Recipe,
+    config_hashes: std::collections::BTreeMap<String, er_core::Sha256>,
+    ordered_components: std::collections::BTreeSet<String>,
+}
+
+impl ManagedFiles {
+    fn inspect(&self, base: OverhaulBase, library: &Path, private: &Path) -> Result<Vec<Issue>> {
+        use er_core::managed::Role;
+        let mut missing = vec![];
+        let mut drift = vec![];
+        for c in &self.recipe.components {
+            let name = &c.relative_path;
+            if !c.required && !self.ordered_components.contains(&c.component_id) {
+                continue;
+            }
+            let package = matches!(c.role, Role::Package | Role::OptionalAddon);
+            if !(name == "." && package) {
+                er_core::normalized_key(name)?;
+            }
+            let path = library.join(name);
+            if (package && !path.is_dir()) || (!package && !path.is_file()) {
+                missing.push(name.clone());
+            }
+            if c.role == Role::Config
+                && !self
+                    .config_hashes
+                    .get(name)
+                    .is_some_and(|hash| private_matches(private, name, *hash))
+            {
+                drift.push(name.clone());
+            }
+        }
+        let mut issues = vec![];
+        for (files, code, message) in [
+            (missing, "MOD_FILES_MISSING", "Не найдены компоненты основы"),
+            (
+                drift,
+                "OVERHAUL_CONFIG_DRIFT",
+                "Приватные настройки сборки отсутствуют или изменились",
+            ),
+        ] {
+            if !files.is_empty() {
+                issues.push(Issue {
+                    error: Error::new(
+                        code,
+                        message,
+                        base.version_id,
+                        "Сверьте состав и настройки с планом установки",
+                    ),
+                    mod_ids: vec![base.mod_id],
+                    files,
+                });
+            }
+        }
+        Ok(issues)
+    }
+}
+
+fn private_matches(root: &Path, name: &str, expected: er_core::Sha256) -> bool {
+    use std::io::Read;
+    let mut path = root.to_owned();
+    for part in name.split('/') {
+        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        path.push(part);
+    }
+    const MAX: u64 = 8 << 20;
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX)
+    {
+        return false;
+    }
+    let mut bytes = vec![];
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX + 1).read_to_end(&mut bytes))
+        .is_ok()
+        && er_core::Sha256::of(&bytes) == expected
 }
 
 /// Установка, среда и движок. Коды те же, что у `er-platform`, если смысл совпадает.

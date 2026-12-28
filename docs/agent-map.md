@@ -183,3 +183,10 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 `OVERHAUL_VARIANT_REQUIRED` требует выбора профиля. `OVERHAUL_CONFIG_CONFLICT` и `OVERHAUL_SETTING_CONFLICT` блокируют установку с этим выбором. `ARCHIVE_CHANGED` требует повторного осмотра. Для изменённого релиза `Lookup::Outdated` запрещает автоматическое применение. Даже при `configured` план установки может иметь `import_only`. Для Play по-прежнему требуется разрешающий результат `er_launch::prepare_launch`. На O02 у глобальной основы его нет.
 
 Проверка мастера — `cargo test -p er-providers --test managed`. Входы находятся в `crates/er-providers/src/managed/{mod,plan,install,registry}.rs`, данные встроенного реестра в `recipes.json` рядом с ними.
+
+### O02. Авторские профили и параметры
+
+- `selected.me3` содержит прочитанные поля v1, в том числе `supports[].since`, параметры DLL и движка. Для путей использовать только `recipe.components[].relative_path`. В `ordered_components` нет отсутствующих DLL. Для обязательной отсутствующей DLL показывать `MOD_FILES_MISSING` и путь из `blockers`.
+- Показывать `recipe.save_hint` с полями `file_name`, `extensions` и `evidence` как сведения источника. Это не подтверждённый save binding. Предупреждения `ME3_OPTION_UNSUPPORTED`, `AUTHOR_VERSION_UNCONFIRMED`, `GAME_PATCH_UNCONFIRMED` и `ENGINE_FEATURE_UNCONFIRMED` требуют отдельной проверки. В `requirements` разделены `game_versions` (PE), `game_patches` (патчи автора), `dlc`, `optional_dlc` и `engine_features`.
+- `allowed_values` задаёт список допустимых значений существующего ключа, например `{"mod/sample.ini":{"ui.mode":["off","on"],"ui.scale":[1.25,1.5]}}`. Не менять тип ключа. Для `OVERHAUL_CONFIG_DRIFT` показать пути приватных конфигов из `Issue.files`. Не затирать их автоматически.
+- Проверки после ADR 0002 и 0003 находятся в `crates/er-providers/tests/managed/author.rs`. Запускать командой `cargo test -p er-providers --test managed author::`.

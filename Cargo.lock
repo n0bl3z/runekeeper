@@ -878,6 +878,7 @@ name = "er-providers"
 version = "0.1.0"
 dependencies = [
  "er-core",
+ "er-launch",
  "er-storage",
  "fs4",
  "serde",
@@ -886,6 +887,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "toml_edit",
+ "url",
  "uuid",
  "zip",
 ]
@@ -4240,6 +4243,7 @@ dependencies = [
  "indexmap 2.15.0",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
