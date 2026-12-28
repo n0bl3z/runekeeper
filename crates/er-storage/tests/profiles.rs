@@ -284,7 +284,7 @@ async fn dll_names_and_proxies() {
         codes(&db.analyze_profile(&both).await.unwrap()),
         [
             ("DUPLICATE_NATIVE", Severity::Blocker),
-            ("PROXY_COLLISION", Severity::Blocker),
+            ("PROXY_COLLISION", Severity::Warning),
             ("PROXY_NOT_LOADED", Severity::Warning),
             ("PROXY_NOT_LOADED", Severity::Warning),
         ]

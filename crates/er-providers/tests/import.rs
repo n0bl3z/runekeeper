@@ -1157,3 +1157,27 @@ async fn folder_gets_the_archive_checks() {
     assert_eq!(error.unwrap_err().code, "ARCHIVE_CHANGED");
     env.assert_clean(0).await;
 }
+
+#[tokio::test]
+async fn recipe_dll_with_any_name_is_a_proxy() {
+    let env = env().await;
+    let path = env.archive(
+        "overlay.zip",
+        &zip(&[
+            (
+                "runekeeper-proxy.json",
+                br#"{"files":{"MyOverlay.dll":""}}"#,
+            ),
+            ("MyOverlay.dll", b"a"),
+            ("helper.dll", b"b"),
+        ]),
+    );
+    let version = env.install(&path, new_mod("overlay"), "1").await;
+    let files = env.db.mod_files(version.id).await.unwrap();
+    let role = |name: &str| {
+        let path = format!("natives/{name}");
+        files.iter().find(|f| f.managed_path == path).unwrap().role
+    };
+    assert_eq!(role("MyOverlay.dll"), FileRole::Proxy);
+    assert_eq!(role("helper.dll"), FileRole::Native);
+}

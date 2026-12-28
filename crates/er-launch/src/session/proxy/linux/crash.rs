@@ -25,9 +25,9 @@ pub(super) fn checkpoint() {
 #[test]
 fn restrictive_recipe_and_root() {
     for name in [
-        "eldenring.exe",
-        "steam_api64.dll",
-        "unlisted.dll",
+        "",
+        "..",
+        ".hidden",
         "../a.ini",
         "a/b.toml",
         "C:evil.ini",

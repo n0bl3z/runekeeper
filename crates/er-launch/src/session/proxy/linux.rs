@@ -27,7 +27,6 @@ use super::{
 #[cfg(test)]
 mod crash;
 const OWNER: &str = "user.runekeeper.session";
-const GRAPHICS: &[&str] = &["dxgi.dll", "d3d9.dll", "d3d11.dll", "d3d12.dll"];
 const CONFIG_LIMIT: u64 = 1024 * 1024;
 /// Больше — уже не настройки: решает человек.
 const SETTINGS_LIMIT: u64 = 16 * 1024 * 1024;
@@ -43,14 +42,13 @@ struct Recipe {
     environment: BTreeMap<String, String>,
 }
 
+/// Только имя файла: путь вывел бы из папки игры. Занятое имя, включая EXE, не заменяется.
 fn valid_name(name: &str) -> bool {
-    GRAPHICS.contains(&name)
-        || (name.len() <= 100
-            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            && (name.ends_with(".ini") || name.ends_with(".toml")))
+    name.len() <= 100
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
 fn io_error(e: impl Into<io::Error>) -> Error {
@@ -217,7 +215,7 @@ fn add_env(env: &mut Environment, recipe: &Recipe) -> Result<()> {
                 for rule in val.split(';') {
                     let name = rule.strip_suffix("=n,b").ok_or_else(|| invalid(key))?;
                     let dll = format!("{name}.dll");
-                    if !GRAPHICS.contains(&dll.as_str()) || !recipe.files.contains_key(&dll) {
+                    if !recipe.files.keys().any(|f| f.eq_ignore_ascii_case(&dll)) {
                         return Err(invalid(key));
                     }
                 }
@@ -265,7 +263,6 @@ pub(super) fn plan(
         }
         let recipe: Recipe = serde_json::from_slice(&bytes).map_err(invalid)?;
         if !recipe.requires_game_root
-            || recipe.files.len() > 32
             || !recipe
                 .keep_existing
                 .iter()
@@ -285,16 +282,14 @@ pub(super) fn plan(
             }
             let path = format!("natives/{name}");
             let keep_existing = recipe.keep_existing.contains(&name);
-            let role = if GRAPHICS.contains(&name.as_str()) {
-                FileRole::Proxy
-            } else {
-                FileRole::Config
-            };
+            // Native загрузил бы и ME3: импорт помечает DLL рецепта как proxy.
             let f = files
                 .iter()
-                .find(|f| f.managed_path == path && f.content_hash == sha256 && f.role == role)
+                .find(|f| {
+                    f.managed_path == path && f.content_hash == sha256 && f.role != FileRole::Native
+                })
                 .ok_or_else(|| invalid(&name))?;
-            if keep_existing && (role != FileRole::Config || f.size > CONFIG_LIMIT) {
+            if keep_existing && (f.role != FileRole::Config || f.size > CONFIG_LIMIT) {
                 return Err(invalid(name));
             }
             result.push(Placement {

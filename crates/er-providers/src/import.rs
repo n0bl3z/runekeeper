@@ -11,7 +11,9 @@ use std::{
     sync::Arc,
 };
 
-use er_core::{Compatibility, Error, Mod, ModFile, ModVersion, Provider, Result, Sha256, now};
+use er_core::{
+    Compatibility, Error, FileRole, Mod, ModFile, ModVersion, Provider, Result, Sha256, now,
+};
 use er_storage::{
     FreedVersion, Integrity, RemovalPlan, SnapshotRemovalPlan, Storage, Workspace, check_dir_chain,
     check_library_parent, ensure_space, is_safe_dir, remove_dir_bounded, verify_files,
@@ -220,7 +222,7 @@ pub async fn import(
             fs::create_dir_all(&content).map_err(|e| write_error(&content, &e))?;
             sync_dir(&staging)?;
             let hashes = archive.extract(&layout.files, &content, &mut progress)?;
-            let files: Vec<_> = layout
+            let mut files: Vec<_> = layout
                 .files
                 .into_iter()
                 .zip(hashes)
@@ -232,6 +234,7 @@ pub async fn import(
                     role: file.role,
                 })
                 .collect();
+            mark_recipe_proxies(&content, &mut files)?;
             sync_tree(&content, &files)?;
             if !repairing {
                 publish(&content, &target)?;
@@ -738,6 +741,34 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 /// В Windows папку нельзя открыть как файл, NTFS журналирует имена сама.
 #[cfg(not(unix))]
 pub(crate) fn sync_dir(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// DLL из `runekeeper-proxy.json` с любым именем — proxy: ME3 их не загружает.
+/// Сам рецепт проверяется при запуске, здесь нечитаемый просто ничего не меняет.
+fn mark_recipe_proxies(content: &Path, files: &mut [ModFile]) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Recipe {
+        files: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    const RECIPE: &str = "natives/runekeeper-proxy.json";
+    if !files
+        .iter()
+        .any(|f| f.managed_path == RECIPE && f.size <= 65536)
+    {
+        return Ok(());
+    }
+    let path = content.join(RECIPE);
+    let bytes = fs::read(&path).map_err(|e| write_error(&path, &e))?;
+    let Ok(recipe) = serde_json::from_slice::<Recipe>(&bytes) else {
+        return Ok(());
+    };
+    for file in files {
+        let listed = file.managed_path.strip_prefix("natives/");
+        if file.role == FileRole::Native && listed.is_some_and(|n| recipe.files.contains_key(n)) {
+            file.role = FileRole::Proxy;
+        }
+    }
     Ok(())
 }
 

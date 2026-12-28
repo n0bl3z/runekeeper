@@ -173,12 +173,16 @@ fn dlls(mods: &[ActiveMod], files: &[ActiveFile]) -> Vec<Issue> {
             .iter()
             .any(|f| f.content_hash != group[0].content_hash)
         {
-            let error = Error::new(
-                "PROXY_COLLISION",
-                "Разные моды подменяют одну системную DLL",
-                name,
-                "Оставьте включённым один из этих модов",
-            );
+            // Без размещения эти DLL не загружаются. С ним план откажет: PROXY_SAME_NAME.
+            let error = Error {
+                severity: Severity::Warning,
+                ..Error::new(
+                    "PROXY_COLLISION",
+                    "Разные моды подменяют одну системную DLL",
+                    name,
+                    "Для временного размещения оставьте включённым один из этих модов",
+                )
+            };
             issues.push(issue(error, group));
         }
     }
