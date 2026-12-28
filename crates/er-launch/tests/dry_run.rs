@@ -157,6 +157,41 @@ fn rejects_invalid_fixtures_without_fallback() {
 }
 
 #[test]
+fn wine_has_no_steam_lookup_and_translates_all_me3_paths() {
+    let mut f = fixture();
+    f["installation"]["runtime"] = "wine_custom".into();
+    f["installation"]
+        .as_table_mut()
+        .unwrap()
+        .remove("steam_dir");
+    let install = f["installation"].as_table_mut().unwrap();
+    install.insert("runner".into(), "/fixture/Proton/files/bin/wine".into());
+    install.insert("prefix".into(), "/fixture/我的 префикс".into());
+    let result = plan(&f);
+    assert_eq!(result["program"], "/fixture/Proton/files/bin/wine");
+    assert_eq!(
+        result["env_overrides"],
+        json!({"WINEPREFIX":"/fixture/我的 префикс"})
+    );
+    let argv = result["argv"].as_array().unwrap();
+    assert!(argv[0].as_str().unwrap().ends_with("/bin/win64/me3.exe"));
+    assert!(
+        argv.contains(&json!("--online=false")) && argv.contains(&json!("--skip-steam-init=true"))
+    );
+    assert!(!argv.contains(&json!("--steam-dir")));
+    for flag in ["--exe", "--profile"] {
+        let at = argv.iter().position(|v| v == flag).unwrap();
+        assert!(argv[at + 1].as_str().unwrap().starts_with("Z:/fixture/"));
+    }
+    let generated = profile(&result);
+    for section in ["packages", "natives"] {
+        for entry in generated[section].as_array().unwrap() {
+            assert!(entry["path"].as_str().unwrap().starts_with("Z:/fixture/"));
+        }
+    }
+}
+
+#[test]
 fn cli_rejects_launch_missing_and_malformed_files() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("bad.toml"), "[invalid").unwrap();

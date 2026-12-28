@@ -432,6 +432,7 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
     let ready = [
         "install",
         "filePicker",
+        "wine",
         "launch",
         "saves",
         "engine",

@@ -246,7 +246,8 @@ fn runners_and_prefixes_are_candidates_from_all_libraries() {
         ]
     );
     let runtime = wine.runtime(Some(&found.prefixes[3])).unwrap();
-    assert_eq!(found.assess(game, &runtime).status, Status::Experimental);
+    // В фикстуре пустой drive_c и неисполняемый файл. Это кандидат, запускать его нельзя.
+    assert_eq!(found.assess(game, &runtime).status, Status::Unsupported);
 }
 
 #[test]
@@ -284,4 +285,36 @@ fn manual_wine_is_checked() {
     fs::create_dir_all(&fx.root).unwrap();
     assert_eq!(wine_prefix(&fx.root).unwrap_err().code, "PREFIX_NOT_FOUND");
     assert_eq!(wine_runner(&fx.root).unwrap_err().code, "RUNNER_NOT_FOUND");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wine_requires_an_executable_and_a_ready_prefix_with_correct_drives() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().canonicalize().unwrap();
+    for dir in ["drive_c/users", "dosdevices"] {
+        fs::create_dir_all(p.join(dir)).unwrap();
+    }
+    let exe = p.join("wine");
+    fs::write(&exe, b"").unwrap();
+    let r = wine_runner(&exe)
+        .unwrap()
+        .runtime(Some(&wine_prefix(&p).unwrap()))
+        .unwrap();
+    let check = || er_platform::check_wine(&r);
+    assert_eq!(check().unwrap_err().code, "RUNTIME_UNSUPPORTED");
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(check().unwrap_err().code, "PREFIX_MISMATCH");
+    fs::write(p.join("system.reg"), "#arch=win64\n").unwrap();
+    fs::write(p.join("user.reg"), "").unwrap();
+    symlink("../drive_c", p.join("dosdevices/c:")).unwrap();
+    symlink(&p, p.join("dosdevices/z:")).unwrap();
+    assert_eq!(check().unwrap_err().code, "PREFIX_MISMATCH");
+    fs::remove_file(p.join("dosdevices/z:")).unwrap();
+    symlink("/", p.join("dosdevices/z:")).unwrap();
+    check().unwrap();
+    fs::write(p.join("system.reg"), "#arch=win32\n").unwrap();
+    assert_eq!(check().unwrap_err().code, "PREFIX_MISMATCH");
 }

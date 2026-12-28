@@ -191,7 +191,14 @@ impl Discovery {
     /// Можно ли запускать эту установку в этой среде по матрице раздела 3.2 и ADR 0001.
     /// `Supported` означает документированный сценарий ME3, а не проверенный запуск.
     pub fn assess(&self, game: &GameInstallation, runtime: &Runtime) -> Assessment {
-        self.assess_on(cfg!(windows), game, runtime)
+        let mut assessment = self.assess_on(cfg!(windows), game, runtime);
+        if runtime.kind == RuntimeKind::WineCustom
+            && let Err(e) = runtime::check_wine(runtime)
+        {
+            assessment.status = Status::Unsupported;
+            assessment.reasons.push(e);
+        }
+        assessment
     }
 
     fn assess_on(&self, windows: bool, game: &GameInstallation, runtime: &Runtime) -> Assessment {

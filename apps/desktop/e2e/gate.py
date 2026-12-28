@@ -26,6 +26,7 @@ wait $!
 """
 # Имя сейва и моды игра берёт из профиля ME3. Мод из ctl/culprit её ломает: это видно по коду выхода.
 GAME = """profile="$(grep '\\.me3$' "$1/argv" | tail -1)"
+profile="${profile#Z:}"
 save="$(sed -n 's/^savefile = "\\(.*\\)"$/\\1/p' "$profile" 2>/dev/null)"
 code=0
 [ -e "$1/culprit" ] && grep -qF "$(cat "$1/culprit")" "$profile" && code=1
@@ -302,7 +303,7 @@ class Window:
         time.sleep(1)
         assert "File Chooser Widget" not in self.text(), "диалог сохранения не закрылся"
 
-    def pick(self, path):
+    def pick(self, path, next_dialog=None):
         """Системный диалог GTK."""
         self.see("File Chooser Widget")
         # Из списка недавних папку по пути не выбрать.
@@ -322,6 +323,8 @@ class Window:
         # она включается после Enter: первый принимает путь, следующий подтверждает выбор.
         for _ in range(6):
             time.sleep(0.5)
+            if next_dialog and next_dialog in self.text():
+                return
             if "File Chooser Widget" not in self.text():
                 return
             node = self.find("Open", ("button", "push button"))
@@ -619,7 +622,7 @@ def scenario_failures(g):
 def scenario_outside(g):
     win = g.win
     g.first_profile()
-    win.click("Настройки")
+    g.install_engine()
     win.click("Указать папку")
     win.pick(g.root / "manual/Game")
     win.see("ELDEN RING (вручную)")
@@ -628,16 +631,54 @@ def scenario_outside(g):
     for key in ("Up", "Down"):
         win.choose("Установка", key)
         time.sleep(1.5)
-        if "Запускать эту установку" in win.text():
+        if "Настроить Wine для профиля" in win.text():
             break
-    win.see("Запускать эту установку Runekeeper не умеет", 20)
-    win.click("Исправить")
-    win.click("Среда запуска")
-    win.see("ещё не проверен и отключён")
+    win.see("Настроить Wine для профиля")
     win.shot("outside-steam")
-    win.click("Мои моды")
-    win.see("Добавить мод")
-    g.ok("установка вне Steam: причина показана, моды доступны")
+    # Установки, runner и данные префикса находятся только в корне песочницы.
+    prefix = g.root / "Отдельный префикс"
+    saves = prefix / "drive_c/users/Guest/AppData/Roaming/EldenRing" / STEAM_ID
+    write(saves / "ER0000.sl2", "WINE-ORIGINAL")
+    write(prefix / "system.reg", "WINE REGISTRY Version 2\n#arch=win64\n")
+    write(prefix / "user.reg", "WINE REGISTRY Version 2\n")
+    (prefix / "dosdevices").mkdir()
+    (prefix / "dosdevices/c:").symlink_to("../drive_c")
+    (prefix / "dosdevices/z:").symlink_to("/")
+    write(g.ctl / "exe", str(g.root / "manual/Game/eldenring.exe"))
+    write(g.ctl / "game.sh", GAME.replace("@SAVES@", str(saves)))
+    runner = g.root / "Proton/files/bin/wine"
+    write(runner, FAKE.replace("@CTL@", str(g.ctl)).replace(
+        'printf ', 'echo "$WINEPREFIX" > "$ctl/prefix"\nprintf ', 1), 0o755)
+    # Исключаем даже библиотеку фикстуры при повторном поиске.
+    hidden = g.root / "hidden"
+    g.steam.rename(hidden)
+    win.click("Настроить Wine для профиля")
+    win.pick(runner, "Выберите префикс")
+    win.pick(prefix)
+    win.see("Экспериментально")
+    win.see("Играть")
+    g.play(copy=True)
+    g.running()
+    argv = (g.ctl / "argv").read_text().splitlines()
+    assert argv[0] == str(runner) and argv[1].endswith("/win64/me3.exe"), argv
+    assert "--steam-dir" not in argv and "--online=false" in argv
+    assert "--skip-steam-init=true" in argv and "Z:" + (g.ctl / "exe").read_text() in argv
+    assert (g.ctl / "prefix").read_text().strip() == str(prefix)
+    [own] = saves.glob("rk-*.sl2")
+    assert own.read_text() == "WINE-ORIGINAL"
+    win.crash()
+    win.start()
+    g.running()
+    g.stop()
+    g.finished()
+    assert own.read_text() == "PROGRESS"
+    assert (saves / "ER0000.sl2").read_text() == "WINE-ORIGINAL"
+    assert tree(hidden) == g.before
+    hidden.rename(g.steam)
+    win.click("Сохранения")
+    win.see("Копия обычного сохранения")
+    win.see("Проверена")
+    g.ok("вне Steam: выбран Wine, Windows ME3 и префикс, скопирован верный сейв, сессия пережила перезапуск")
 
 
 ENTRY = ("entry", "text", "text box")

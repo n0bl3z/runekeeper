@@ -701,6 +701,9 @@ impl Session {
         hide_path(&self.launcher.workspace.locations().data, "<data>");
         hide_path(&self.launcher.workspace.locations().library, "<library>");
         if let Some(runtime) = self.runtime(&profile).await? {
+            if let Some(path) = &runtime.runner_path {
+                hide_path(path, "<runner>");
+            }
             if let Some(path) = &runtime.prefix_path {
                 hide_path(path, "<prefix>");
             }
@@ -826,13 +829,14 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 }
 
 /// Без оболочки: аргументы передаются списком. Своя группа процессов, чтобы Ctrl+C в терминале
-/// лаунчера не закрыл игру. Переменные Steam и Wine не задаём (ADR 0001).
+/// лаунчера не закрыл игру. Для Wine передаём выбранный префикс (ADR 0005).
 fn spawn(plan: &SessionPlan, output: &Path) -> Result<Child> {
     let start = || -> io::Result<Child> {
         let out = log::create_raw(output)?;
         let mut command = Command::new(&plan.program);
         command
             .args(&plan.argv)
+            .envs(&plan.env_overrides)
             .current_dir(&plan.cwd)
             .stdin(Stdio::null())
             .stderr(out.try_clone()?)

@@ -173,7 +173,19 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
     let folder = |path: &PathBuf| Some(path.parent()?.file_name()?.to_string_lossy().into_owned());
     let mut name = match item.kind {
         RuntimeKind::WindowsNative => "Windows".into(),
-        RuntimeKind::WineCustom => "Wine".into(),
+        RuntimeKind::WineCustom => format!(
+            "Wine · {} · {}",
+            item.runner_path
+                .as_ref()
+                .and_then(|p| p.parent()?.parent()?.file_name())
+                .unwrap_or_default()
+                .to_string_lossy(),
+            item.prefix_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .unwrap_or_default()
+                .to_string_lossy()
+        ),
         _ => (item.runner_path.as_ref().and_then(folder)).unwrap_or_else(|| "Proton".into()),
     };
     // Обычный prefix игры не упоминаем, остальные нужно различать.
@@ -183,11 +195,21 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
     {
         name += &format!(", prefix {id}");
     }
+    let status = if item.kind == RuntimeKind::WineCustom && status != InstallationStatus::Missing {
+        if er_platform::check_wine(item).is_ok() {
+            InstallationStatus::Experimental
+        } else {
+            InstallationStatus::Unsupported
+        }
+    } else {
+        status
+    };
     RuntimeView {
         id: item.id,
         kind: item.kind.as_str(),
         name,
         version: item.runner_version.clone(),
+        runner: item.runner_path.as_ref().map(|p| p.display().to_string()),
         prefix: item.prefix_path.as_ref().map(|p| p.display().to_string()),
         status: status.as_str(),
     }
@@ -196,7 +218,7 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
 /// Раздел диагностики для кода ядра.
 fn section(code: &str) -> &'static str {
     match code {
-        "GAME_DIR_MODIFIED" | "EXTERNAL_CHANGE" => "folder",
+        "GAME_DIR_MODIFIED" | "GAME_UNKNOWN_DLL" | "EXTERNAL_CHANGE" => "folder",
         "GAME_START_TIMEOUT" => "runtime",
         "REGULATION_VERSION_MISMATCH" => "game",
         "OVERHAUL_SAVE_ISOLATION_UNVERIFIED" => "saves",
@@ -354,6 +376,12 @@ impl Core {
         };
         self.scan(true).await?;
         Ok(installation(&found.installation))
+    }
+
+    pub async fn save_wine(&self, runtime: Runtime) -> Result<Uuid> {
+        let saved = save_runtime(&self.db, runtime).await?;
+        self.scan(true).await?;
+        Ok(saved.id)
     }
 
     pub async fn runtimes(&self) -> Result<Vec<RuntimeView>> {

@@ -1179,6 +1179,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         known = installations;
         return installations[1];
       }),
+    configureWine: () => reply(() => null),
     listRuntimes: () => reply(() => runtimes),
     validateRuntime: (_, runtimeId) =>
       reply(() => ({

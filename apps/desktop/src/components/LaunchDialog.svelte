@@ -164,6 +164,9 @@
           </ol>
           <details class="small muted">
             <summary>{t.launch.command}</summary>
+            {#each Object.entries(plan.envOverrides ?? {}) as [key, value] (key)}
+              <code>{key}={value}</code>
+            {/each}
             <code>{[plan.program, ...plan.argv].join(' ')}</code>
           </details>
           {#if warned}

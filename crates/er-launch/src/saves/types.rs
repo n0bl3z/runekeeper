@@ -76,7 +76,9 @@ impl fmt::Display for AccountRef {
 /// Источник поиска сохранений. AppID здесь не используется.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveLocation {
-    /// Linux (Proton/Wine): выбранный пользователем prefix, содержащий `drive_c`.
+    /// Wine вне Steam. Даже одноимённые пользователи в разных префиксах независимы.
+    WinePrefix(PathBuf),
+    /// Linux (Proton): выбранный пользователем prefix, содержащий `drive_c`.
     Prefix(PathBuf),
     /// Windows: каталог `%APPDATA%` выбранного профиля пользователя (внутри ищется `EldenRing`).
     WindowsAppData(PathBuf),
@@ -111,7 +113,11 @@ impl SaveLocation {
                     )
                 })?;
                 validate_abs_path(prefix, "prefix_path")?;
-                Ok(Self::Prefix(prefix.to_path_buf()))
+                Ok(if runtime.kind == RuntimeKind::WineCustom {
+                    Self::WinePrefix(prefix.to_path_buf())
+                } else {
+                    Self::Prefix(prefix.to_path_buf())
+                })
             }
         }
     }

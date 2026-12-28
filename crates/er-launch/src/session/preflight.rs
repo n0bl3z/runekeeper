@@ -122,7 +122,7 @@ impl From<Issue> for Check {
             | "OVERHAUL_RECIPE_MISSING"
             | "OVERHAUL_REQUIREMENT_UNKNOWN" => &[EditProfile],
             "EXTERNAL_CHANGE" => &[RefreshInstallations, EditProfile],
-            "GAME_DIR_MODIFIED" => &[CleanGameFolder, Retry],
+            "GAME_DIR_MODIFIED" | "GAME_UNKNOWN_DLL" => &[CleanGameFolder, Retry],
             "EXTERNAL_SYNC_CONFLICT" | "SAFE_MODE_CLOSING" => &[Retry],
             _ if issue.error.severity == Severity::Blocker => &[EditProfile, Retry],
             _ => &[],
@@ -141,6 +141,7 @@ pub struct SessionPlan {
     pub mode: ProfileMode,
     pub program: PathBuf,
     pub argv: Vec<String>,
+    pub env_overrides: std::collections::BTreeMap<String, String>,
     pub cwd: PathBuf,
     /// Профиль ME3 и его текст. У Vanilla его нет.
     pub generated_profile: Option<(PathBuf, String)>,
@@ -248,7 +249,7 @@ impl Launcher {
                     self.processes.as_ref(),
                     &mut issues,
                 );
-                check_game(game, &mut issues);
+                check_game(game, profile.mode == ProfileMode::Vanilla, &mut issues);
                 plan = match profile.mode {
                     ProfileMode::Vanilla => vanilla_plan(game, runtime, &mut issues),
                     ProfileMode::Modded => {
@@ -518,6 +519,9 @@ fn check_support(
         }
         issues.push(reason);
     }
+    if runtime.kind != er_core::RuntimeKind::SteamProton {
+        return;
+    }
     if status == InstallationStatus::Experimental {
         issues.push(Error::new(
             "LAUNCH_NOT_SUPPORTED",
@@ -577,12 +581,12 @@ pub(super) fn update_checks(
     game: &GameInstallation,
 ) -> Result<Vec<Issue>> {
     let mut issues = Issues::default();
-    check_game(game, &mut issues);
+    check_game(game, false, &mut issues);
     check_process(checker, game, &mut issues)?;
     Ok(issues.0)
 }
 
-fn check_game(game: &GameInstallation, issues: &mut Issues) {
+fn check_game(game: &GameInstallation, vanilla: bool, issues: &mut Issues) {
     if !game.exe_path.is_file() {
         issues.push(Error::new(
             "GAME_NOT_FOUND",
@@ -604,11 +608,32 @@ fn check_game(game: &GameInstallation, issues: &mut Issues) {
         }
         return;
     };
-    let foreign: Vec<String> = entries
-        .into_iter()
-        .filter_map(|f| f.file_name().into_string().ok())
-        .filter(|name| PROXY_DLLS.contains(&name.to_lowercase().as_str()))
-        .collect();
+    let mut foreign = Vec::new();
+    let mut unknown = Vec::new();
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let key = name.to_ascii_lowercase();
+        if PROXY_DLLS.contains(&key.as_str()) {
+            foreign.push(name);
+        } else if key.ends_with(".dll")
+            && !matches!(key.as_str(), "oo2core_6_win64.dll" | "steam_api64.dll")
+        {
+            unknown.push(name);
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort();
+        let mut issue = warning(
+            "GAME_UNKNOWN_DLL",
+            "В папке игры обнаружены неизвестные DLL",
+            &unknown.join(", "),
+            "Проверьте происхождение файлов. Runekeeper не будет их менять. Vanilla недоступна",
+        );
+        if vanilla {
+            issue.severity = Severity::Blocker;
+        }
+        issues.push(issue);
+    }
     if !foreign.is_empty() {
         issues.push(Error::new(
             "GAME_DIR_MODIFIED",
@@ -625,7 +650,15 @@ fn vanilla_plan(
     runtime: &Runtime,
     issues: &mut Issues,
 ) -> Option<SessionPlan> {
-    let steam_dir = runtime.steam_dir.as_ref()?;
+    let Some(steam_dir) = runtime.steam_dir.as_ref() else {
+        issues.push(Error::new(
+            "VANILLA_LAUNCH_UNAVAILABLE",
+            "Vanilla требует штатного запуска Steam",
+            runtime.kind.as_str(),
+            "Для ME3 выберите профиль с отдельным сохранением",
+        ));
+        return None;
+    };
     let program = steam_dir.join("steam.sh");
     if runtime.capabilities.contains(FLATPAK) || !program.is_file() {
         issues.push(Error::new(
@@ -651,6 +684,7 @@ fn vanilla_plan(
         program,
         argv: vec!["-applaunch".into(), APP_ID.to_string()],
         cwd: steam_dir.clone(),
+        env_overrides: Default::default(),
         generated_profile: None,
         save_name: String::new(),
         backs_up_save: false,
@@ -694,14 +728,28 @@ async fn modded_plan(
         }
     };
     let program = PathBuf::from(&plan.program);
-    let probe = program.clone();
-    if let Err(e) = blocking(move || check_engine(&probe)).await {
+    let wine = plan.runtime == er_core::RuntimeKind::WineCustom;
+    let probe = if wine {
+        PathBuf::from(&plan.argv[0])
+    } else {
+        program.clone()
+    };
+    if let Err(e) = blocking(move || {
+        if wine {
+            check_windows_engine(&probe)
+        } else {
+            check_engine(&probe)
+        }
+    })
+    .await
+    {
         issues.push(e);
     }
     Ok(Some(SessionPlan {
         mode: profile.mode,
         program,
         argv: plan.argv,
+        env_overrides: plan.env_overrides,
         cwd: plan.cwd.into(),
         generated_profile: Some((plan.profile_path.into(), plan.profile_toml)),
         save_name: plan.savefile,
@@ -709,6 +757,39 @@ async fn modded_plan(
         copies_vanilla_save: false,
         copies_profile_save: None,
     }))
+}
+
+/// ADR 0005. Не запускаем выбранный Wine во время фоновой диагностики.
+fn check_windows_engine(program: &Path) -> Result<()> {
+    for (name, expected) in [
+        (
+            "me3.exe",
+            "47c9bbe830516748ac36218b58be0ea57821cb6c0a5c2740b3b72164fbdb3c71",
+        ),
+        (
+            "me3-launcher.exe",
+            "b939b57a57b4c61a46341b89e05f84c809784374420f17f953942b80ff4be1bb",
+        ),
+        (
+            "me3_mod_host.dll",
+            "c54b9401ead5fced52981ed7c0a7001d7934a99a4c45e1b84cc9b2cfa98d9041",
+        ),
+    ] {
+        let path = program.with_file_name(name);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !fs::File::open(path)
+                .and_then(er_core::Sha256::read)
+                .is_ok_and(|hash| hash.to_string() == expected)
+        {
+            return Err(Error::new(
+                "ENGINE_DAMAGED",
+                "Не подтверждён SHA-256 Windows ME3",
+                name,
+                "Переустановите ME3 0.14.0",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Состав дистрибутива из ADR 0001 и фактическая версия программы, а не запись в БД.

@@ -109,6 +109,75 @@ pub fn wine_runner(path: &Path) -> Result<Runner> {
     })
 }
 
+/// Отдельный префикс должен быть уже инициализирован. Проверка не запускает Wine.
+pub fn check_wine(runtime: &Runtime) -> Result<()> {
+    use std::io::Read;
+    let executable = runtime.runner_path.as_deref().is_some_and(|path| {
+        if !path.is_absolute()
+            || !matches!(
+                path.file_name().and_then(|s| s.to_str()),
+                Some("wine" | "wine64")
+            )
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    });
+    if !executable || runtime.kind != RuntimeKind::WineCustom || runtime.steam_dir.is_some() {
+        return Err(Error::new(
+            "RUNTIME_UNSUPPORTED",
+            "Нужен исполняемый файл Wine для Linux",
+            "wine или wine64",
+            "Выберите доверенный Wine или files/bin/wine в папке Proton",
+        ));
+    }
+    let valid = runtime.prefix_path.as_deref().is_some_and(|p| {
+        let mut header = [0; 256];
+        p.is_absolute()
+            && p.canonicalize().is_ok_and(|real| real == p)
+            && p.join("drive_c/users")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+            && p.join("drive_c")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+            && p.join("dosdevices/c:")
+                .canonicalize()
+                .is_ok_and(|c| c == p.join("drive_c"))
+            && p.join("dosdevices/z:")
+                .canonicalize()
+                .is_ok_and(|z| z == Path::new("/"))
+            && ["system.reg", "user.reg"]
+                .iter()
+                .all(|name| p.join(name).symlink_metadata().is_ok_and(|m| m.is_file()))
+            && std::fs::File::open(p.join("system.reg"))
+                .and_then(|mut f| f.read(&mut header))
+                .is_ok_and(|n| {
+                    header[..n]
+                        .split(|&b| b == b'\n')
+                        .any(|line| line == b"#arch=win64")
+                })
+    });
+    if !valid {
+        return Err(Error::new(
+            "PREFIX_MISMATCH",
+            "Префикс Wine не готов к запуску",
+            "Нужны win64, реестр, drive_c/users, C: → drive_c и Z: → /",
+            "Выберите готовый 64-битный префикс игры. Runekeeper не создаёт префиксы",
+        ));
+    }
+    Ok(())
+}
+
 /// Prefix Wine, указанный вручную или стандартный. Не создаётся, если его нет.
 pub fn wine_prefix(path: &Path) -> Result<Prefix> {
     let path = dunce::canonicalize(path)
@@ -181,6 +250,11 @@ pub(crate) fn runners(
             };
             if path.is_file() && !found.iter().any(known) {
                 found.push(proton(client, name, &dir, path));
+                if let Ok(wine) = wine_runner(&dir.join("files/bin/wine"))
+                    && !found.iter().any(|r| r.path == wine.path)
+                {
+                    found.push(wine);
+                }
             }
         }
     }

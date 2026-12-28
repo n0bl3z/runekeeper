@@ -10,6 +10,7 @@ export type Feature =
   | 'launch'
   | 'saves'
   | 'filePicker'
+  | 'wine'
   | 'engine'
   | 'logs'
   | 'rollback'
@@ -55,6 +56,7 @@ export interface Runtime {
   name: string;
   version: string;
   /** Папка prefix, если она выбрана. */
+  runner?: string | null;
   prefix?: string | null;
   status: SupportStatus;
 }
@@ -615,6 +617,7 @@ export interface LaunchPlan {
   mode: 'vanilla' | 'modded' | 'seamless_coop';
   program: string;
   argv: string[];
+  envOverrides?: Record<string, string>;
   saveName: string;
   backsUpSave: boolean;
   copiesVanillaSave: boolean;
@@ -733,6 +736,7 @@ export interface Backend {
   discoverInstallations(): Promise<{ installations: Installation[]; issues: Issue[] }>;
   /** Папку выбирают в системном диалоге. null — пользователь передумал. */
   addManualInstallation(): Promise<Installation | null>;
+  configureWine(): Promise<Id | null>;
   listRuntimes(): Promise<Runtime[]>;
   validateRuntime(
     installationId: Id,
