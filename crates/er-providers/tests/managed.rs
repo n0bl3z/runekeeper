@@ -907,3 +907,221 @@ async fn managed_update_checks_addons_and_rollback_selects_original_config() {
         .any(|d| fs::read(d.unwrap().path().join(INI)).is_ok_and(|bytes| bytes == b"personal"));
     assert!(kept, "правки пользователя потеряны");
 }
+
+#[tokio::test]
+async fn managed_overhaul_supports_7z_and_refuses_rar_encrypted_multivolume() {
+    use sevenz_rust2::{
+        ArchiveEntry as SzEntry, ArchiveWriter, Password,
+        encoder_options::{AesEncoderOptions, Lzma2Options},
+    };
+    use std::io::Cursor;
+
+    let f = Fixture::new().await;
+    let fast = || {
+        let mut opt = Lzma2Options::from_level(0);
+        opt.set_dictionary_size(64 * 1024);
+        vec![opt.into()]
+    };
+    let make_7z = |name: &str, files: &[(&str, &str)]| -> PathBuf {
+        let path = f.root.path().join(name);
+        let mut w = ArchiveWriter::create(&path).unwrap();
+        w.set_content_methods(fast());
+        for (file_name, data) in files {
+            w.push_archive_entry(
+                SzEntry::new_file(file_name),
+                Some(Cursor::new(data.as_bytes())),
+            )
+            .unwrap();
+        }
+        w.finish().unwrap();
+        path
+    };
+
+    // 7z-сборка под «неправильным» расширением .zip: формат определяется по содержимому,
+    // заметки из start.bat читаются, исполняемые файлы исключаются, настройки и ремонт работают.
+    let sz_overhaul = make_7z(
+        "big_overhaul.zip",
+        &[
+            ("包装/奇妙/one/regulation.bin", "reg-7z"),
+            ("包装/奇妙/one/msg/en.txt", "abc"),
+            ("包装/奇妙/two/msg/en.txt", "xyz"),
+            ("包装/奇妙/one/event/test", "same"),
+            ("包装/奇妙/two/event/test", "same"),
+            ("包装/奇妙/two/data", "unique"),
+            (INI, "[game]\nscale=2\nlimit=99\nkeep=true\n"),
+            (TOML, "[options]\nflag = false\n"),
+            ("setup.EXE", "ignored"),
+            ("start.bat", "unused.me3"),
+            ("run.sh", "exit 1"),
+            ("install.ps1", "ignored"),
+        ],
+    );
+
+    let review = f.review(&sz_overhaul, "overhaul-7z");
+    assert!(
+        review
+            .assessment()
+            .evidence
+            .iter()
+            .any(|s| s == "start.bat: .me3")
+    );
+    let recipe = manual(&review);
+    let plan = review
+        .plan(recipe.clone(), settings("game.scale", 5), f.env().await)
+        .unwrap();
+    assert_eq!(plan.manifest().excluded.len(), 4);
+    let installed = plan
+        .install(&f.db, "Основа 7z", "Профиль 7z", "Подтверждаю")
+        .await
+        .unwrap();
+    assert!(!installed.reused);
+    let ver_dir =
+        f.ws.mod_version_dir(installed.version.mod_id, installed.version.id);
+    assert!(!ver_dir.join("setup.EXE").exists());
+    assert_eq!(
+        fs::read_to_string(ver_dir.join("包装/奇妙/one/regulation.bin")).unwrap(),
+        "reg-7z"
+    );
+    assert!(
+        fs::read_to_string(
+            f.ws.profile_dir(installed.profile.id)
+                .join("runtime-workspace")
+                .join(INI)
+        )
+        .unwrap()
+        .contains("scale=5\nlimit=7")
+    );
+
+    // Ремонт управляемой версии из 7z.
+    fs::write(ver_dir.join("包装/奇妙/one/regulation.bin"), "damaged").unwrap();
+    f.review(&sz_overhaul, "overhaul-7z")
+        .plan(recipe, Default::default(), f.env().await)
+        .unwrap()
+        .repair(&f.db, installed.version.id)
+        .await
+        .unwrap();
+    assert!(
+        er_providers::verify_version(&f.ws, &f.db, installed.version.id)
+            .await
+            .unwrap()
+            .intact()
+    );
+
+    // Отмена распаковки 7z в O02 не оставляет мусора в staging.
+    assert_eq!(
+        inspect(&f.ws, &sz_overhaul, Limits::default(), |p| {
+            if p.stage == Stage::Extracting && p.done > 0 {
+                ControlFlow::Break(())
+            } else {
+                keep(p)
+            }
+        })
+        .err()
+        .unwrap()
+        .code,
+        "CANCELLED"
+    );
+
+    // RAR -> RAR_UNSUPPORTED.
+    let rar = f.root.path().join("overhaul.rar");
+    fs::write(&rar, b"Rar!\x1A\x07\x01\x00\x00\x00\x00\x00").unwrap();
+    assert_eq!(
+        inspect(&f.ws, &rar, Limits::default(), keep)
+            .err()
+            .unwrap()
+            .code,
+        "RAR_UNSUPPORTED"
+    );
+
+    // Зашифрованный 7z (и содержимое, и заголовок) -> ARCHIVE_ENCRYPTED.
+    for (name, enc_hdr) in [("enc_body.7z", false), ("enc_hdr.7z", true)] {
+        let path = f.root.path().join(name);
+        let mut w = ArchiveWriter::create(&path).unwrap();
+        w.set_content_methods(vec![
+            AesEncoderOptions::new(Password::from("pw")).into(),
+            fast().pop().unwrap(),
+        ]);
+        w.set_encrypt_header(enc_hdr);
+        w.push_archive_entry(
+            SzEntry::new_file("mod/regulation.bin"),
+            Some(Cursor::new(b"x")),
+        )
+        .unwrap();
+        w.finish().unwrap();
+        assert_eq!(
+            inspect(&f.ws, &path, Limits::default(), keep)
+                .err()
+                .unwrap()
+                .code,
+            "ARCHIVE_ENCRYPTED"
+        );
+    }
+
+    // Многотомный 7z -> ARCHIVE_MULTIVOLUME.
+    let raw = fs::read(&sz_overhaul).unwrap();
+    let part1 = f.root.path().join("overhaul.7z.001");
+    let part2 = f.root.path().join("overhaul.7z.002");
+    fs::write(&part1, &raw[..raw.len() / 2]).unwrap();
+    fs::write(&part2, &raw[raw.len() / 2..]).unwrap();
+    assert_eq!(
+        inspect(&f.ws, &part1, Limits::default(), keep)
+            .err()
+            .unwrap()
+            .code,
+        "ARCHIVE_MULTIVOLUME"
+    );
+    assert_eq!(
+        inspect(&f.ws, &part2, Limits::default(), keep)
+            .err()
+            .unwrap()
+            .code,
+        "ARCHIVE_MULTIVOLUME"
+    );
+
+    // Лимит памяти словаря в O02.
+    assert_eq!(
+        inspect(
+            &f.ws,
+            &sz_overhaul,
+            Limits {
+                max_memory: 32 * 1024,
+                ..Default::default()
+            },
+            keep,
+        )
+        .err()
+        .unwrap()
+        .code,
+        "ARCHIVE_TOO_LARGE"
+    );
+}
+
+/// Заметка в конце solid-блока требует распаковать всё перед ней: это тоже можно отменить.
+#[tokio::test]
+async fn reading_notes_from_solid_7z_is_cancellable() {
+    use sevenz_rust2::{ArchiveEntry as SzEntry, ArchiveWriter, SourceReader};
+    let f = Fixture::new().await;
+    let path = f.root.path().join("solid.7z");
+    let mut w = ArchiveWriter::create(&path).unwrap();
+    w.push_archive_entries(
+        vec![
+            SzEntry::new_file("mod/regulation.bin"),
+            SzEntry::new_file("readme.txt"),
+        ],
+        vec![
+            SourceReader::new(std::io::Cursor::new(vec![7u8; 2 << 20])),
+            SourceReader::new(std::io::Cursor::new(b"overhaul".to_vec())),
+        ],
+    )
+    .unwrap();
+    w.finish().unwrap();
+
+    // До записи первого файла распаковка успевает спросить об отмене много раз.
+    let mut before_first_file = 0;
+    inspect(&f.ws, &path, Limits::default(), |p| {
+        before_first_file += (p.stage == Stage::Extracting && p.done == 0) as u32;
+        keep(p)
+    })
+    .unwrap();
+    assert!(before_first_file > 8, "{before_first_file}");
+}

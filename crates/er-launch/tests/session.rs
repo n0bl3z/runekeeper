@@ -7,16 +7,19 @@ mod platform;
 
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use er_core::*;
 use er_launch::{
-    Action, LaunchRequest, Launcher, Preflight, Recovered, SessionPlan, Timing,
+    Action, LaunchRequest, Launcher, Preflight, ProcessSource, Recovered, SessionPlan, Timing,
     saves::{GameProcessChecker, GameProcessState, SaveLocation, SaveManager},
 };
 use er_platform::{Discovery, refresh};
@@ -24,7 +27,6 @@ use er_storage::{
     Locations, ProcessStamp, SaveOrigin, SessionRecord, SessionStatus as Status, Storage, Workspace,
 };
 use serde_json::json;
-use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 const STEAM_ID: &str = "76561198000012345";
@@ -35,14 +37,31 @@ const TIMING: Timing = Timing {
     start_timeout: Duration::from_secs(2),
 };
 
-/// Поддельная игра другого теста видна в /proc и сделала бы ответ «неизвестно». Тесты идут по одному.
-static ONE_GAME: Mutex<()> = Mutex::const_new(());
+/// Изолированный список PID одного теста: видит только процессы, записанные в его `ctl/pids`.
+#[derive(Debug)]
+struct PidDir(PathBuf);
+
+impl ProcessSource for PidDir {
+    fn pids(&self) -> std::io::Result<Vec<u32>> {
+        let entries = match fs::read_dir(&self.0) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .collect())
+    }
+}
 
 /// Играет роль `me3` и `steam.sh`. Поведение задают файлы в папке `ctl`.
 const FAKE: &str = r#"#!/bin/bash
 dir="$(dirname "$0")"
 ctl="$dir/../ctl"; [ -d "$ctl" ] || ctl="$dir/ctl"
 if [ "$1" = --version ]; then cat "$ctl/version"; exit 0; fi
+mkdir -p "$ctl/pids"
+: > "$ctl/pids/$$"
 printf '%s\n' "$@" > "$ctl/argv"
 echo "папка $PWD, аккаунт 76561198000012345"
 mode="$(cat "$ctl/mode")"
@@ -53,10 +72,12 @@ case "$mode" in
 esac
 exe="$(cat "$ctl/exe")"
 ( cd "$(dirname "$exe")" && exec -a "Z:${exe//\//\\}" /bin/bash "$ctl/game.sh" "$ctl" ) &
+: > "$ctl/pids/$!"
 [ "$mode" = detach ] && exit 0
 wait $!
 "#;
 const GAME: &str = r#"
+: > "$1/pids/$$"
 for ((i = 0; i < 1500; i++)); do [ -e "$1/stop" ] && break; sleep 0.02; done
 [ -s "$1/save" ] && printf 'PROGRESS' > "$(cat "$1/save")"
 exit "$(cat "$1/code")"
@@ -86,7 +107,6 @@ struct Env {
     account: String,
     saves: PathBuf,
     ctl: PathBuf,
-    _one: MutexGuard<'static, ()>,
 }
 
 fn workspace(root: &Path) -> Workspace {
@@ -101,7 +121,6 @@ fn workspace(root: &Path) -> Workspace {
 
 impl Env {
     async fn new() -> Self {
-        let one = ONE_GAME.lock().await;
         let fx = platform::Fixture::new();
         let steam = fx.steam();
         platform::steam(&steam, &[&steam]);
@@ -140,6 +159,7 @@ impl Env {
             platform::write(ctl.join(name), text);
         }
         symlink(&ctl, steam.join("ctl")).unwrap();
+        fs::create_dir_all(ctl.join("pids")).unwrap();
 
         let found = refresh(&db, fx.sources()).await.unwrap();
         let game = found.installations[0].installation.clone();
@@ -151,7 +171,8 @@ impl Env {
         db.save_profile(&profile).await.unwrap();
         let vanilla = Profile::new("Ваниль", game.id, runtime.id, ProfileMode::Vanilla);
         db.save_profile(&vanilla).await.unwrap();
-        let launcher = Launcher::with_timing(workspace.clone(), db.clone(), TIMING);
+        let launcher = Launcher::with_timing(workspace.clone(), db.clone(), TIMING)
+            .with_process_source(Arc::new(PidDir(ctl.join("pids"))));
         let account = SaveManager::new(&workspace, &db, launcher.game_guard())
             .discover(&SaveLocation::Prefix(prefix))
             .unwrap()
@@ -171,7 +192,6 @@ impl Env {
             account,
             saves,
             ctl,
-            _one: one,
         }
     }
 
@@ -572,7 +592,9 @@ async fn crash_helper() {
     let home = root.join("Дом игрока");
     let sources = er_platform::Sources::linux(&home, &home.join(".local/share"));
     let found = refresh(&db, sources).await.unwrap();
-    let launcher = Launcher::with_timing(workspace, db, TIMING);
+    let pids = workspace.tools_dir().join("me3/ctl/pids");
+    let launcher =
+        Launcher::with_timing(workspace, db, TIMING).with_process_source(Arc::new(PidDir(pids)));
     let mut seen = 0;
     let mut observe = |s: &SessionRecord| {
         if s.status.as_str() == point {
@@ -1549,4 +1571,63 @@ async fn launch_after_a_game_update_records_the_new_game_revision() {
     env.restart();
     let session = env.start(&env.profile).await.unwrap();
     assert_eq!(env.play(session).await.0.snapshot_id, Some(used));
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Сторонний процесс с именем игры не ломает изолированные тесты, но штатный `Launcher` его видит.
+#[tokio::test]
+async fn isolated_session_ignores_unrelated_game_while_default_detects_it() {
+    let env = Env::new().await;
+    let foreign = ChildGuard(
+        Command::new("/bin/sleep")
+            .arg0("eldenring.exe")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let foreign_pid = foreign.0.id();
+
+    // Штатный Launcher по умолчанию читает /proc и не ослабляет проверку: видит чужую eldenring.exe.
+    let system = Launcher::with_timing(env.workspace.clone(), env.db.clone(), TIMING);
+    assert_eq!(
+        system.game_guard().check_game_process(&env.game).unwrap(),
+        GameProcessState::Unknown
+    );
+    let system_preflight = system
+        .preflight(&env.found, &env.request(&env.profile))
+        .await
+        .unwrap();
+    assert!(
+        system_preflight
+            .checks
+            .iter()
+            .any(|c| c.issue.error.code == "GAME_STATE_UNKNOWN")
+    );
+
+    // Изолированный Launcher в тесте не видит посторонний процесс и проходит полный цикл.
+    assert_eq!(env.game_state(), GameProcessState::NotRunning);
+    env.plan(&env.profile).await;
+    let (end, _) = env.play(env.start(&env.profile).await.unwrap()).await;
+    assert_eq!(end.status, Status::Completed);
+    env.assert_clean().await;
+
+    // Если чужой процесс попадает в собственный список PID теста, проверка срабатывает как обычно.
+    fs::write(env.ctl.join("pids").join(foreign_pid.to_string()), "").unwrap();
+    assert_eq!(env.game_state(), GameProcessState::Unknown);
+    assert_eq!(
+        env.blockers(&env.request(&env.profile)).await,
+        ["GAME_STATE_UNKNOWN"]
+    );
+    drop(foreign);
 }

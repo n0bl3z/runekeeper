@@ -9,8 +9,8 @@
 | `crates/er-storage/src/` | папки приложения (`workspace.rs`), SQLite (`db.rs`), профили, зависимости и данные для UI (`profiles.rs`), копия перед миграцией (`backup.rs`), пути без потерь (`path_blob.rs`) |
 | `crates/er-storage/migrations/`, `crates/er-storage/tests/` | схема; тесты открытия (`open.rs`), записей (`records.rs`), профилей и замер (`profiles.rs`), миграции (`migration.rs`) |
 | `crates/er-storage/src/save_backups.rs`, `migrations/0003_save_backups.sql` | записи о резервных копиях сохранений |
-| `crates/er-providers/src/` | импорт ZIP: проверка и распаковка (`archive.rs`), раскладка (`layout.rs`), предпросмотр, импорт и уборка (`import.rs`) |
-| `crates/er-providers/tests/import.rs` | угрозы, сбои, повтор и версии на архивах из тестов |
+| `crates/er-providers/src/` | общий слой архивов ZIP/7z и отказ RAR (`archive/{mod,zip_fmt,sevenz_fmt}.rs`), раскладка (`layout.rs`), предпросмотр, импорт и уборка (`import.rs`), мастер O02 (`managed/`) |
+| `crates/er-providers/tests/` | угрозы, сбои, повтор и версии ZIP (`import.rs`), 7z/RAR/многотомные/словари (`archives.rs`), мастер O02 (`managed.rs`) |
 | `crates/er-platform/src/` | поиск и сохранение (`discovery.rs`), Steam (`steam.rs`), Proton/Wine/prefix (`runtime.rs`), проверка игры (`game.rs`), разбор VDF (`vdf.rs`) и PE (`pe.rs`) |
 | `crates/er-platform/tests/`, `examples/discover.rs` | фикстуры Steam и EXE в `tests/common`; пример печатает найденное и ничего не пишет |
 | `crates/er-launch/src/lib.rs`, `src/main.rs` | план и TOML для ME3 v0.14.0, CLI dry-run без запуска |
@@ -219,3 +219,14 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 
 - Миграция `0006_versions.sql` добавляет `profile_snapshots.game_version`, `profile_snapshots.regulation_hash` и служебную таблицу `base_transition` для атомарной смены версии той же основы внутри одной транзакции.
 - Код и тесты — `crates/er-storage/{migrations/0006_versions.sql,src/versions.rs,src/integrity.rs,tests/migration.rs,tests/integrity.rs}`, `crates/er-providers/{src/import.rs,src/managed/install.rs,tests/import.rs,tests/managed.rs}`, `crates/er-launch/src/session/{versions.rs,diagnostics.rs,preflight.rs}`, `crates/er-launch/tests/session.rs`.
+
+## C03 — архивы
+
+Серверная часть готова в `crates/er-providers/src/archive/{mod,zip_fmt,sevenz_fmt}.rs` ([ADR 0004](adr/0004-archives-7z-rar.md)). `er_providers::preview`, `er_providers::import` и `er_providers::managed::inspect` принимают ZIP и 7z автоматически по сигнатуре содержимого (не по расширению), возвращают `ImportPreview.format` (`zip` | `seven_z`) и проверяют лимит памяти словаря/заголовка `Limits::max_memory` (по умолчанию 272 МиБ) до выделения памяти.
+
+Что подключить в UI (`apps/desktop`, в этом срезе не менялся):
+
+- **`apps/desktop/src-tauri/src/commands.rs:282` (`pick_archive`)**: расширить фильтр системного диалога с `("ZIP", &["zip", "ZIP"])` на архивы `zip`, `7z` (и при желании `rar`, чтобы пользователь получал структурированную подсказку `RAR_UNSUPPORTED` вместо невидимого файла). Аналогично для диалога выбора архива в мастере O02.
+- **`apps/desktop/src/lib/i18n/ru.ts:326` (и `errors.known` с `:91`)**: обновить текст «Подходит ZIP» на «Подходят ZIP и 7z»; при необходимости добавить в `errors.known` локализованные записи для новых кодов `RAR_UNSUPPORTED` и `ARCHIVE_MULTIVOLUME` (а также `ARCHIVE_ENCRYPTED`, `ARCHIVE_TOO_LARGE`, `ARCHIVE_DAMAGED`, `ARCHIVE_LINK`). `errorText()` в `apps/desktop/src/lib/text.ts:16` уже умеет показывать `title` и `fix` из ядра для кодов, которых нет в `errors.known`, поэтому ядро уже отдаёт понятный русский текст и совет.
+- **`apps/desktop/src-tauri/src/views.rs` / `core.rs`**: при желании пробросить `ImportPreview.format` (`ArchiveFormat::Zip` / `ArchiveFormat::SevenZ`) в `ArchiveView` для отображения бейджа формата.
+- **Тесты `apps/desktop/src-tauri/src/tests/play.rs`**: при необходимости их тоже можно перевести на `Launcher::with_process_source` (как в `crates/er-launch/tests/session.rs`), чтобы они не падали с `GAME_STATE_UNKNOWN` при параллельно запущенной игре.

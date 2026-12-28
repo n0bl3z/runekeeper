@@ -1776,7 +1776,17 @@ fn profile_backups_dir(workspace: &Workspace, profile_id: Uuid) -> PathBuf {
     workspace.profile_dir(profile_id).join("backups")
 }
 
-fn lock_profile_saves(workspace: &Workspace, profile_id: Uuid) -> Result<File> {
+/// Снимает блокировку явно: закрытия файла мало, пока копия дескриптора есть у процесса,
+/// запущенного параллельно и ещё не дошедшего до `exec`.
+pub(super) struct SaveLock(pub(super) File);
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock_profile_saves(workspace: &Workspace, profile_id: Uuid) -> Result<SaveLock> {
     let dir = profile_backups_dir(workspace, profile_id);
     fs::create_dir_all(&dir).map_err(|e| {
         Error::new(
@@ -1796,7 +1806,7 @@ fn lock_profile_saves(workspace: &Workspace, profile_id: Uuid) -> Result<File> {
         )
     })?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(SaveLock(file)),
         Err(TryLockError::WouldBlock) => Err(Error::new(
             "SAVES_BUSY",
             "Другая операция с сохранениями этого профиля ещё не завершена",
@@ -1814,7 +1824,10 @@ fn lock_profile_saves(workspace: &Workspace, profile_id: Uuid) -> Result<File> {
 
 /// Одна операция на папку аккаунта: `ER0000.sl2` общий для всех профилей Vanilla.
 /// Под блокировкой любой файл подготовки — остаток прерванной операции, его данные есть в копии.
-fn lock_account(workspace: &Workspace, account: &SaveAccountCandidate) -> Result<File> {
+pub(super) fn lock_account(
+    workspace: &Workspace,
+    account: &SaveAccountCandidate,
+) -> Result<SaveLock> {
     let failed = |e: &io::Error| {
         Error::new(
             "BACKUP_IO_ERROR",
@@ -1827,8 +1840,8 @@ fn lock_account(workspace: &Workspace, account: &SaveAccountCandidate) -> Result
     fs::create_dir_all(&dir).map_err(|e| failed(&e))?;
     let file = File::create(dir.join(format!("saves-{}.lock", account.account_ref)))
         .map_err(|e| failed(&e))?;
-    match file.try_lock() {
-        Ok(()) => {}
+    let lock = match file.try_lock() {
+        Ok(()) => SaveLock(file),
         Err(TryLockError::WouldBlock) => {
             return Err(Error::new(
                 "SAVES_BUSY",
@@ -1838,7 +1851,7 @@ fn lock_account(workspace: &Workspace, account: &SaveAccountCandidate) -> Result
             ));
         }
         Err(TryLockError::Error(e)) => return Err(failed(&e)),
-    }
+    };
     for entry in fs::read_dir(account.save_dir())
         .into_iter()
         .flatten()
@@ -1852,7 +1865,7 @@ fn lock_account(workspace: &Workspace, account: &SaveAccountCandidate) -> Result
             let _ = fs::remove_file(entry.path());
         }
     }
-    Ok(file)
+    Ok(lock)
 }
 
 fn cleanup_stage(primary: &Path, bak: &Path) {

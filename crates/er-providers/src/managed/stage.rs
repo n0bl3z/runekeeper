@@ -269,7 +269,7 @@ impl Staged {
     ) -> Result<Self> {
         let meta = source.symlink_metadata().map_err(io_error)?;
         if !regular(&meta) {
-            return Err(invalid("Ожидался ZIP или каталог без ссылок"));
+            return Err(invalid("Ожидался архив (ZIP/7z) или каталог без ссылок"));
         }
         let root = source.canonicalize().map_err(io_error)?;
         let staging = ws.staging_dir();
@@ -330,7 +330,7 @@ impl Staged {
         fs::create_dir(&content).map_err(io_error)?;
         let mut notes = Notes::select(&stage.entries);
         let (hash, hashes) = if let Some(archive) = &mut zip {
-            archive.read_notes(&notes.selected, |name, bytes| {
+            archive.read_notes(&notes.selected, progress, |name, bytes| {
                 Notes::record(&mut notes.hints, name, bytes)
             })?;
             (archive.hash, archive.extract(&plan, &content, progress)?)

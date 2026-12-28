@@ -372,11 +372,8 @@ async fn rejects_dangerous_archives() {
             "ARCHIVE_UNSUPPORTED",
             patch_headers(one("parts/b"), 8, 10, &[14, 0]),
         ),
-        (
-            "ARCHIVE_UNSUPPORTED",
-            b"7z\xBC\xAF\x27\x1C and more".to_vec(),
-        ),
-        ("ARCHIVE_UNSUPPORTED", b"Rar!\x1A\x07\x01\x00".to_vec()),
+        ("ARCHIVE_DAMAGED", b"7z\xBC\xAF\x27\x1C and more".to_vec()),
+        ("RAR_UNSUPPORTED", b"Rar!\x1A\x07\x01\x00".to_vec()),
         ("ARCHIVE_DAMAGED", b"not a zip".to_vec()),
         ("ARCHIVE_DAMAGED", Vec::new()),
         ("ARCHIVE_DAMAGED", truncated),

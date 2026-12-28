@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::{
     Launcher, blocking,
-    process::{ProcessChecker, steam_is_running},
+    process::{ProcessChecker, ProcessSource, steam_is_running},
 };
 use crate::{
     ME3_VERSION, prepare_launch,
@@ -230,7 +230,13 @@ impl Launcher {
         }
         match (found.map(|f| &f.installation), runtime) {
             (Some(game), Some(runtime)) => {
-                check_support(discovery, game, runtime, &mut issues);
+                check_support(
+                    discovery,
+                    game,
+                    runtime,
+                    self.processes.as_ref(),
+                    &mut issues,
+                );
                 check_game(game, &mut issues);
                 plan = match profile.mode {
                     ProfileMode::Vanilla => vanilla_plan(game, runtime, &mut issues),
@@ -295,8 +301,9 @@ impl Launcher {
         runtime: &Runtime,
         issues: &mut Issues,
     ) -> Result<Option<(SaveAccountCandidate, IsolationReport)>> {
-        check_process(game, issues)?;
-        let manager = SaveManager::new(&self.workspace, &self.db, ProcessChecker);
+        let checker = self.process_checker();
+        check_process(&checker, game, issues)?;
+        let manager = SaveManager::new(&self.workspace, &self.db, checker);
         let found =
             SaveLocation::from_runtime(runtime, None).and_then(|place| manager.discover(&place));
         let accounts = match found {
@@ -414,6 +421,7 @@ fn check_support(
     discovery: &Discovery,
     game: &GameInstallation,
     runtime: &Runtime,
+    processes: &dyn ProcessSource,
     issues: &mut Issues,
 ) {
     let assessment = discovery.assess(game, runtime);
@@ -446,7 +454,7 @@ fn check_support(
             "Выберите в профиле prefix 1245620 этого же Steam",
         ));
     }
-    if !steam_is_running() {
+    if !steam_is_running(processes) {
         issues.push(warning(
             "STEAM_NOT_RUNNING",
             "Steam не запущен",
@@ -456,8 +464,12 @@ fn check_support(
     }
 }
 
-fn check_process(game: &GameInstallation, issues: &mut Issues) -> Result<()> {
-    match ProcessChecker.check_game_process(game)? {
+fn check_process(
+    checker: &ProcessChecker,
+    game: &GameInstallation,
+    issues: &mut Issues,
+) -> Result<()> {
+    match checker.check_game_process(game)? {
         GameProcessState::NotRunning => {}
         GameProcessState::Running => issues.push(Error::new(
             "GAME_RUNNING",
@@ -475,10 +487,13 @@ fn check_process(game: &GameInstallation, issues: &mut Issues) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn update_checks(game: &GameInstallation) -> Result<Vec<Issue>> {
+pub(super) fn update_checks(
+    checker: &ProcessChecker,
+    game: &GameInstallation,
+) -> Result<Vec<Issue>> {
     let mut issues = Issues::default();
     check_game(game, &mut issues);
-    check_process(game, &mut issues)?;
+    check_process(checker, game, &mut issues)?;
     Ok(issues.0)
 }
 
