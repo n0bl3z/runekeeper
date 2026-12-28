@@ -2996,6 +2996,7 @@ dependencies = [
  "er-providers",
  "er-storage",
  "flate2",
+ "fs4",
  "reqwest",
  "serde",
  "serde_json",

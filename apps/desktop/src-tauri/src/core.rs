@@ -15,7 +15,7 @@ use er_core::{
     normalized_key,
 };
 use er_launch::{Launcher, VersionPlan, prepare_launch};
-use er_platform::{APP_ID, Discovery, Sources, add_manual, refresh, save_runtime};
+use er_platform::{Discovery, Sources, add_manual, refresh, save_runtime};
 use er_providers::{
     ImportPreview, ImportRequest, LayoutChoice, Limits, Outcome, Progress, Target, clean_staging,
     import, preview,
@@ -173,8 +173,20 @@ fn installation(game: &GameInstallation) -> InstallationView {
 
 fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
     let folder = |path: &PathBuf| Some(path.parent()?.file_name()?.to_string_lossy().into_owned());
-    let mut name = match item.kind {
+    let name = match item.kind {
         RuntimeKind::WindowsNative => "Windows".into(),
+        RuntimeKind::WineCustom if item.steam_dir.is_some() => format!(
+            "{} · Windows ME3{}",
+            item.runner_path
+                .as_ref()
+                .and_then(folder)
+                .unwrap_or_else(|| "Proton".into()),
+            if item.capabilities.contains("prefix_copy") {
+                " · копия"
+            } else {
+                " · исходный префикс"
+            }
+        ),
         RuntimeKind::WineCustom => format!(
             "Wine · {} · {}",
             item.runner_path
@@ -190,13 +202,6 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
         ),
         _ => (item.runner_path.as_ref().and_then(folder)).unwrap_or_else(|| "Proton".into()),
     };
-    // Обычный prefix игры не упоминаем, остальные нужно различать.
-    if item.kind == RuntimeKind::SteamProton
-        && let Some(id) = item.prefix_path.as_ref().and_then(folder)
-        && id != APP_ID.to_string()
-    {
-        name += &format!(", prefix {id}");
-    }
     let status = if item.kind == RuntimeKind::WineCustom && status != InstallationStatus::Missing {
         if er_platform::check_wine(item).is_ok() {
             InstallationStatus::Experimental
@@ -212,6 +217,8 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
         name,
         version: item.runner_version.clone(),
         runner: item.runner_path.as_ref().map(|p| p.display().to_string()),
+        proton: None,
+        unavailable: HashMap::new(),
         prefix: item.prefix_path.as_ref().map(|p| p.display().to_string()),
         status: status.as_str(),
     }
@@ -398,20 +405,31 @@ impl Core {
     pub async fn runtimes(&self) -> Result<Vec<RuntimeView>> {
         let scan = lock(&self.scan).clone();
         let saved = self.db.runtimes().await?;
-        let status = |item: &Runtime| {
-            let known = scan.iter().flat_map(|s| &s.discovery.runtimes);
-            let mut found = known.filter(|r| r.runtime.id == item.id);
-            found
-                .next()
-                .map_or(InstallationStatus::Configured, |r| r.status)
-        };
-        let mut views: Vec<_> = saved.iter().map(|r| runtime(r, status(r))).collect();
-        for (item, status) in scan.iter().flat_map(|s| &s.candidates) {
-            if !saved.iter().any(|r| same_runtime(r, item)) {
-                views.push(runtime(item, *status));
+        // VDF, метаданные префикса и список сейвов могут быть на другом диске.
+        blocking(move || {
+            let status = |item: &Runtime| {
+                let known = scan.iter().flat_map(|s| &s.discovery.runtimes);
+                let mut found = known.filter(|r| r.runtime.id == item.id);
+                found
+                    .next()
+                    .map_or(InstallationStatus::Configured, |r| r.status)
+            };
+            let view = |item: &Runtime, status| {
+                let mut view = runtime(item, status);
+                if let Some(scan) = &scan {
+                    crate::proton::describe(&mut view, &scan.discovery, item);
+                }
+                view
+            };
+            let mut views: Vec<_> = saved.iter().map(|r| view(r, status(r))).collect();
+            for (item, status) in scan.iter().flat_map(|s| &s.candidates) {
+                if !saved.iter().any(|r| same_runtime(r, item)) {
+                    views.push(view(item, *status));
+                }
             }
-        }
-        Ok(views)
+            views
+        })
+        .await
     }
 
     pub(crate) async fn find_runtime(&self, id: Uuid) -> Result<Runtime> {

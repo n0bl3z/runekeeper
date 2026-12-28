@@ -18,6 +18,15 @@ pub use types::{
     SaveAccountCandidate, SaveLocation, VANILLA_SAVE_NAME, companion_bak_name, profile_save_name,
 };
 
+/// Поиск для сортировки префиксов. Имена пользователей и аккаунтов наружу не передаются.
+pub fn has_saves(prefix: &std::path::Path) -> bool {
+    discover::discover_accounts(
+        &SaveLocation::Prefix(prefix.to_owned()),
+        &FsSyncChecker::new(),
+    )
+    .is_ok_and(|report| report.candidates.iter().any(|c| !c.files.is_empty()))
+}
+
 impl<'a, G: GameProcessChecker> SaveManager<'a, G, FsSyncChecker> {
     /// Создаёт `SaveManager` со стандартной файловой проверкой внешней синхронизации.
     pub fn new(

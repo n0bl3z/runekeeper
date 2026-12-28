@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ProtonSetup from '../components/ProtonSetup.svelte';
   import WineSetup from '../components/WineSetup.svelte';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
@@ -35,6 +36,7 @@
     User,
     Wrench,
   } from '../lib/icons';
+  import { ready } from '../lib/runtimes';
   import { go, href } from '../lib/router.svelte';
 
   let launching = $state(false);
@@ -94,9 +96,9 @@
               <h2 class="clamp" title={profile.name}>{profile.name}</h2>
               <p>
                 Elden Ring {installation?.gameVersion ?? ''} · ME3 {engine} · {runtime?.name ??
-                  t.common.unknown}{runtime?.kind === 'wine_custom'
-                  ? ' · ' + t.support[runtime.status]
-                  : ''}
+                  t.common.unknown}{runtime?.kind === 'steam_proton'
+                  ? ' · ME3 Linux'
+                  : ''}{runtime?.kind === 'wine_custom' ? ' · ' + t.support[runtime.status] : ''}
               </p>
               <div class="row wrap">
                 {#if session}
@@ -125,7 +127,10 @@
           </section>
 
           {#if installation?.source === 'manual' && !session && (runtime?.kind !== 'wine_custom' || runtime.status !== 'experimental') && app.can('wine') && app.info?.platform === 'Linux'}
-            <div class="card wine"><WineSetup profileId={profile.id} /></div>
+            <div class="card wine stack">
+              <ProtonSetup profileId={profile.id} />
+              <WineSetup profileId={profile.id} />
+            </div>
           {/if}
           {#if failure}
             <Notice tone="blocker">
@@ -154,10 +159,18 @@
                 value={profile.installationId}
                 options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
                 onchange={(installationId) =>
-                  app.act(
-                    () => backend.updateProfile(profile.id, { installationId }),
-                    app.changed(),
-                  )}
+                  app.act(() => {
+                    const steam = app.installations.some(
+                      (i) => i.id === installationId && i.source === 'steam',
+                    );
+                    const native = steam
+                      ? ready(app.runtimes, installationId).find((r) => r.kind === 'steam_proton')
+                      : undefined;
+                    return backend.updateProfile(profile.id, {
+                      installationId,
+                      runtimeId: native?.id,
+                    });
+                  }, app.changed())}
               />
             </Locked>
             <div class="fact">

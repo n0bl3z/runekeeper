@@ -309,19 +309,36 @@ impl LaunchInput {
         let profile_toml = profile.render(&savefile, wine)?;
         let mut env_overrides = BTreeMap::new();
         let (program, mut argv) = match (runtime, steam_dir) {
-            (RuntimeKind::WineCustom, None) => {
+            (RuntimeKind::WineCustom, client) => {
                 let runner = runner.ok_or_else(unsupported)?;
                 let prefix = prefix.ok_or_else(unsupported)?;
                 validate_path(&runner, "runner")?;
                 validate_path(&prefix, "prefix")?;
-                env_overrides.insert("WINEPREFIX".into(), prefix);
-                (
-                    runner,
-                    vec![
-                        format!("{bin}/win64/me3.exe"),
-                        "--crash-reporting=false".into(),
-                    ],
-                )
+                let mut args = Vec::new();
+                if let Some(client) = client {
+                    validate_path(&client, "steam_dir")?;
+                    let data = prefix
+                        .strip_suffix("/pfx")
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(unsupported)?;
+                    if basename(&runner) != "proton" {
+                        return Err(unsupported());
+                    }
+                    env_overrides.insert("STEAM_COMPAT_DATA_PATH".into(), data.to_owned());
+                    env_overrides.insert("STEAM_COMPAT_CLIENT_INSTALL_PATH".into(), client);
+                    env_overrides.insert(
+                        "STEAM_COMPAT_INSTALL_PATH".into(),
+                        exe.rsplit_once('/').ok_or_else(unsupported)?.0.to_owned(),
+                    );
+                    args.push("run".into());
+                } else {
+                    env_overrides.insert("WINEPREFIX".into(), prefix);
+                }
+                args.extend([
+                    format!("{bin}/win64/me3.exe"),
+                    "--crash-reporting=false".into(),
+                ]);
+                (runner, args)
             }
             (RuntimeKind::SteamProton, Some(dir)) => {
                 validate_path(&dir, "steam_dir")?;
