@@ -4,8 +4,8 @@ ALTER TABLE profile_snapshots ADD COLUMN regulation_hash BLOB CHECK (length(regu
 
 -- Разрешение живёт только внутри одной транзакции со снапшотом и правкой профиля.
 CREATE TABLE base_transition (
-    profile_id BLOB PRIMARY KEY REFERENCES profiles(id),
-    version_id BLOB NOT NULL REFERENCES mod_versions(id)
+    profile_id BLOB PRIMARY KEY NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
+    version_id BLOB NOT NULL CHECK (length(version_id) = 16) REFERENCES mod_versions(id)
 ) STRICT;
 
 DROP TRIGGER overhaul_base_pinned;

@@ -105,6 +105,7 @@ impl From<Issue> for Check {
             | "MULTIPLE_PREFIXES" => &[EditProfile, RefreshInstallations],
             code if code.starts_with("ENGINE_") => &[InstallEngine, EditProfile],
             "MOD_FILES_MISSING" | "MOD_FILES_DAMAGED" => &[ReinstallMod, EditProfile],
+            "LIBRARY_UNREADABLE" => &[Retry, EditProfile],
             "ACCOUNT_NOT_SELECTED" | "ACCOUNT_NOT_FOUND" => &[SelectAccount],
             "FIRST_COPY_CONFIRMATION" => &[ConfirmFirstCopy],
             "SAVE_ONLY_BAK" => &[RestoreBackup],
@@ -113,9 +114,13 @@ impl From<Issue> for Check {
             "SESSION_UNFINISHED" | "RECOVERY_REQUIRED" => &[RecoverSession],
             "GAME_START_TIMEOUT" | "LAST_SESSION_FAILED" => &[ViewLog, CreateSeparateProfile],
             "MISSING_DEPENDENCY" => &[InstallDependency, EditProfile],
-            "PROXY_COLLISION" | "REGULATION_VERSION_MISMATCH" | "SAVE_ISOLATION_UNVERIFIED" => {
-                &[EditProfile]
-            }
+            "PROXY_COLLISION"
+            | "REGULATION_VERSION_MISMATCH"
+            | "SAVE_ISOLATION_UNVERIFIED"
+            | "OVERHAUL_UPDATE_BLOCKED"
+            | "OVERHAUL_CONFIG_DRIFT"
+            | "OVERHAUL_RECIPE_MISSING"
+            | "OVERHAUL_REQUIREMENT_UNKNOWN" => &[EditProfile],
             "EXTERNAL_CHANGE" => &[RefreshInstallations, EditProfile],
             "GAME_DIR_MODIFIED" => &[CleanGameFolder, Retry],
             "EXTERNAL_SYNC_CONFLICT" => &[Retry],
@@ -564,9 +569,17 @@ async fn modded_plan(
     for (mod_id, version_id) in profile.active_versions() {
         let dir = workspace.mod_version_dir(mod_id, version_id);
         let files = db.mod_files(version_id).await?;
-        let report = blocking(move || er_storage::verify_files(&dir, &files)).await?;
-        if let Some(issue) = report.issue(mod_id) {
-            issues.push(issue);
+        match blocking(move || er_storage::verify_files(&dir, &files)).await {
+            Ok(report) => {
+                if let Some(issue) = report.issue(mod_id) {
+                    issues.push(issue);
+                }
+            }
+            Err(error) => issues.push(Issue {
+                error,
+                mod_ids: vec![mod_id],
+                files: vec![],
+            }),
         }
     }
     let Some(input) = ready.input else {

@@ -13,7 +13,8 @@ use std::{
 
 use er_core::{Compatibility, Error, Mod, ModFile, ModVersion, Provider, Result, Sha256, now};
 use er_storage::{
-    Integrity, RemovalPlan, Storage, Workspace, check_library_parent, ensure_space, verify_files,
+    Integrity, RemovalPlan, Storage, Workspace, check_library_parent, ensure_space, is_safe_dir,
+    remove_dir_bounded, verify_files,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -167,6 +168,14 @@ pub async fn import(
         if verify_version(workspace, db, found.id).await?.intact() {
             return Ok(Outcome::AlreadyInstalled(found.clone()));
         }
+        if !db.plan_removal(found.id).await?.sessions.is_empty() {
+            return Err(Error::new(
+                "PROFILE_IN_SESSION",
+                "Версия занята сессией",
+                found.id,
+                "Завершите игру и восстановление",
+            ));
+        }
         (found.mod_id, found.id)
     } else {
         (mod_id, version_id)
@@ -246,10 +255,11 @@ pub async fn remove_version(ws: &Workspace, db: &Storage, plan: &RemovalPlan) ->
     let target = ws.mod_version_dir(m, v);
     check_library_parent(&target)?;
     if exists(&target)?
-        && !target
-            .symlink_metadata()
-            .map_err(|e| write_error(&target, &e))?
-            .is_dir()
+        && !is_safe_dir(
+            &target
+                .symlink_metadata()
+                .map_err(|e| write_error(&target, &e))?,
+        )
     {
         return Err(changed());
     }
@@ -315,6 +325,12 @@ pub(crate) async fn replace(
     sync_dir(&ws.staging_dir())?;
     db.repair_version(m, id, || {
         if exists(&target)? {
+            let meta = target
+                .symlink_metadata()
+                .map_err(|e| write_error(&target, &e))?;
+            if !is_safe_dir(&meta) {
+                return Err(changed());
+            }
             move_dir(&target, &job.join("previous"))?;
         }
         publish(content, &target)
@@ -363,10 +379,8 @@ pub(crate) async fn finish(
     if !exists(job)? {
         return Ok(recorded);
     }
-    if !job
-        .symlink_metadata()
-        .map_err(|e| write_error(job, &e))?
-        .is_dir()
+    if job.parent() != Some(workspace.staging_dir().as_path())
+        || !is_safe_dir(&job.symlink_metadata().map_err(|e| write_error(job, &e))?)
     {
         return Err(changed());
     }
@@ -385,12 +399,19 @@ pub(crate) async fn finish(
     }
     if !recorded {
         if exists(&target)? {
+            if !is_safe_dir(
+                &target
+                    .symlink_metadata()
+                    .map_err(|e| write_error(&target, &e))?,
+            ) {
+                return Err(changed());
+            }
             move_dir(&target, &job.join("removed"))?;
         }
         // Удалится, только если пуста: у мода могут быть другие версии.
         let _ = fs::remove_dir(target.parent().expect("mods/<mod_id>"));
     }
-    remove_tree(job)?;
+    remove_dir_bounded(job, &workspace.staging_dir())?;
     Ok(recorded)
 }
 
@@ -488,11 +509,4 @@ fn sync_dir(dir: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn sync_dir(_: &Path) -> Result<()> {
     Ok(())
-}
-
-pub(crate) fn remove_tree(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(write_error(path, &e)),
-        _ => Ok(()),
-    }
 }

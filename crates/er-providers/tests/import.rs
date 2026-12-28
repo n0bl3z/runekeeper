@@ -833,19 +833,160 @@ async fn restart_after_every_removal_and_repair_boundary() {
 async fn integrity_does_not_follow_external_links() {
     let env = env().await;
     let ws = &env.workspace;
-    let zip = env.archive("mod.zip", &zip(&[("parts/a", b"abc")]));
-    let v = env.install(&zip, new_mod("mod"), "1").await;
-    let path = env.version_dir(&v).join("package/parts/a");
-    let external = env.dir.path().join("personal");
-    fs::write(&external, "abc").unwrap();
+    let z = env.archive("mod.zip", &zip(&[("parts/a", b"abc")]));
+    let v = env.install(&z, new_mod("mod"), "1").await;
+    let root = env.version_dir(&v);
+    let path = root.join("package/parts/a");
+    let external_file = env.dir.path().join("personal");
+    fs::write(&external_file, "abc").unwrap();
     fs::remove_file(&path).unwrap();
-    std::os::unix::fs::symlink(&external, &path).unwrap();
-    assert_eq!(
-        verify_version(ws, &env.db, v.id).await.unwrap().changed,
-        ["package/parts/a"]
-    );
+    std::os::unix::fs::symlink(&external_file, &path).unwrap();
+
+    // Симлинк на внешний каталог внутри версии тоже не обходится и не удаляет цель.
+    let external_dir = env.dir.path().join("outside-dir");
+    fs::create_dir(&external_dir).unwrap();
+    fs::write(external_dir.join("secret.txt"), "keep").unwrap();
+    let dir_link = root.join("package/linked-dir");
+    std::os::unix::fs::symlink(&external_dir, &dir_link).unwrap();
+
+    let report = verify_version(ws, &env.db, v.id).await.unwrap();
+    assert_eq!(report.changed, ["package/parts/a"]);
+    assert_eq!(report.extra, ["package/linked-dir"]);
+
     remove_version(ws, &env.db, &env.db.plan_removal(v.id).await.unwrap())
         .await
         .unwrap();
-    assert_eq!(fs::read(external).unwrap(), b"abc");
+    assert_eq!(fs::read(&external_file).unwrap(), b"abc");
+    assert_eq!(fs::read(external_dir.join("secret.txt")).unwrap(), b"keep");
+
+    // Подмена самой папки версии симлинком на внешний каталог блокируется до удаления в БД.
+    let v2 = env.install(&z, new_mod("mod2"), "1").await;
+    let root2 = env.version_dir(&v2);
+    fs::remove_dir_all(&root2).unwrap();
+    std::os::unix::fs::symlink(&external_dir, &root2).unwrap();
+    assert_eq!(
+        verify_version(ws, &env.db, v2.id).await.unwrap_err().code,
+        "LIBRARY_UNREADABLE"
+    );
+    let plan2 = env.db.plan_removal(v2.id).await.unwrap();
+    assert_eq!(
+        remove_version(ws, &env.db, &plan2).await.unwrap_err().code,
+        "ARCHIVE_CHANGED"
+    );
+    assert_eq!(env.db.mod_versions(v2.mod_id).await.unwrap().len(), 1);
+    assert_eq!(fs::read(external_dir.join("secret.txt")).unwrap(), b"keep");
+    fs::remove_file(&root2).unwrap();
+
+    // Подмена родительской папки mods/<mod_id> симлинком блокируется до любых операций.
+    let mod_parent = root2.parent().unwrap().to_path_buf();
+    fs::remove_dir_all(&mod_parent).unwrap();
+    std::os::unix::fs::symlink(&external_dir, &mod_parent).unwrap();
+    assert_eq!(
+        verify_version(ws, &env.db, v2.id).await.unwrap_err().code,
+        "LIBRARY_UNREADABLE"
+    );
+    assert_eq!(
+        remove_version(ws, &env.db, &plan2).await.unwrap_err().code,
+        "LIBRARY_UNREADABLE"
+    );
+    assert_eq!(fs::read(external_dir.join("secret.txt")).unwrap(), b"keep");
+    fs::remove_file(&mod_parent).unwrap();
+}
+
+#[tokio::test]
+async fn removal_stays_bounded_to_version_dir_and_respects_overhaul_refs() {
+    use er_core::{Classification, ContentKind, Evidence, LaunchStrategy, Profile, Provenance};
+
+    let env = env().await;
+    let db = &env.db;
+    let ws = &env.workspace;
+    let z1 = env.archive("v1.zip", &zip(&[("parts/a", b"old")]));
+    let z2 = env.archive("v2.zip", &zip(&[("parts/a", b"new")]));
+    let v1 = env.install(&z1, new_mod("multi"), "1").await;
+    let v2 = env.install(&z2, Target::ExistingMod(v1.mod_id), "2").await;
+
+    // Удаление v1 не затрагивает соседнюю версию v2 того же мода.
+    let plan1 = db.plan_removal(v1.id).await.unwrap();
+    assert!(plan1.removable());
+    remove_version(ws, db, &plan1).await.unwrap();
+    assert!(!env.version_dir(&v1).exists());
+    assert!(env.version_dir(&v2).join("package/parts/a").is_file());
+    assert!(verify_version(ws, db, v2.id).await.unwrap().intact());
+
+    // Для глобальной основы учитываются профиль, снапшот и активная сессия.
+    db.classify_mod(
+        v2.mod_id,
+        &Classification {
+            content_kind: ContentKind::Overhaul,
+            provenance: Some(Provenance {
+                source: Evidence::User,
+                basis: "тест".into(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let p_dummy = records::profile(db, env.dir.path(), vec![]).await;
+    let ov_profile = Profile::new_overhaul(
+        "Сборка основы",
+        p_dummy.installation_id,
+        p_dummy.runtime_id,
+        &v2,
+        LaunchStrategy::ImportOnly,
+    );
+    db.save_profile(&ov_profile).await.unwrap();
+    let snap = db.create_snapshot(ov_profile.id).await.unwrap();
+    let refs = db.plan_removal(v2.id).await.unwrap();
+    assert_eq!(refs.profiles, [ov_profile.id]);
+    assert_eq!(refs.snapshots, [snap.id]);
+    assert!(!refs.removable());
+    assert_eq!(
+        remove_version(ws, db, &refs).await.unwrap_err().code,
+        "REFERENCE_VIOLATION"
+    );
+    db.delete_profile(ov_profile.id).await.unwrap();
+    let refs = db.plan_removal(v2.id).await.unwrap();
+    assert!(refs.removable());
+    remove_version(ws, db, &refs).await.unwrap();
+    assert!(!env.version_dir(&v2).exists());
+    assert!(!env.mods_dir().join(v2.mod_id.to_string()).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mid_removal_io_failure_recovers_cleanly_on_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = env().await;
+    let ws = &env.workspace;
+    let z = env.archive(
+        "perm.zip",
+        &zip(&[("parts/a", b"aaa"), ("parts/b", b"bbb")]),
+    );
+    let v = env.install(&z, new_mod("perm"), "1").await;
+    let root = env.version_dir(&v);
+    let parts = root.join("package/parts");
+    let plan = env.db.plan_removal(v.id).await.unwrap();
+
+    // Лишаем прав записи на подкаталог: перенос target в staging/removed пройдёт,
+    // а удаление файлов внутри упадёт посередине.
+    fs::set_permissions(&parts, fs::Permissions::from_mode(0o555)).unwrap();
+    let err = remove_version(ws, &env.db, &plan).await;
+    // Если тест запущен от root, права 0555 не мешают удалению — тогда просто проверяем чистоту.
+    if err.is_err() {
+        assert!(!root.exists());
+        assert!(env.db.mod_versions(v.mod_id).await.unwrap().is_empty());
+        let job = ws
+            .staging_dir()
+            .join(format!("import-{}_{}", v.mod_id, v.id));
+        assert!(job.exists());
+        let stuck = job.join("removed/package/parts");
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(recover(ws, &env.db).await.unwrap(), 1);
+        assert_eq!(recover(ws, &env.db).await.unwrap(), 0);
+        assert!(!job.exists());
+    } else {
+        assert!(!root.exists());
+        assert!(env.db.mod_versions(v.mod_id).await.unwrap().is_empty());
+    }
 }

@@ -1,17 +1,20 @@
 //! C01. Предпросмотр хранится в Rust. Единственная точка фиксации — транзакция профиля.
 use super::{
-    Check, Launcher, blocking, lock_session, preflight, session_active, session_unfinished,
+    Check, Launcher, blocking, lock_session, preflight, session_active, session_is_locked,
+    session_unfinished,
 };
 use crate::input::{config_dir, private_matches};
 use er_core::{
     Dependency, Error, Issue, ModFile, Profile, Result, Severity, Sha256, Snapshot,
     managed::{Recipe, invalid},
 };
-use er_storage::{GameRevision, Workspace, verify_files};
+use er_storage::{
+    GameRevision, Workspace, check_dir_chain, is_safe_dir, remove_dir_bounded, verify_files,
+};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
 };
 use uuid::Uuid;
 
@@ -186,6 +189,15 @@ impl Launcher {
         id: Uuid,
         change: VersionChange,
     ) -> Result<VersionPlan> {
+        self.plan_version_change_inner(id, change, true).await
+    }
+
+    async fn plan_version_change_inner(
+        &self,
+        id: Uuid,
+        change: VersionChange,
+        check_lock: bool,
+    ) -> Result<VersionPlan> {
         let before = self.db.profile(id).await?;
         let mut after = before.clone();
         let mut source = None;
@@ -274,16 +286,56 @@ impl Launcher {
             Some(s) => Some(self.db.snapshot_game(s).await?),
             None => None,
         };
-        let game = self
-            .db
-            .installations()
-            .await?
-            .into_iter()
+        let installations = self.db.installations().await?;
+        let game = installations
+            .iter()
             .find(|g| g.id == after.installation_id)
+            .cloned()
             .ok_or_else(|| unavailable(after.installation_id))?;
+        if !self
+            .db
+            .runtimes()
+            .await?
+            .iter()
+            .any(|r| r.id == after.runtime_id)
+        {
+            return Err(unavailable(after.runtime_id));
+        }
+        if let Some(engine_id) = after.engine_version_id
+            && !self
+                .db
+                .engine_versions()
+                .await?
+                .iter()
+                .any(|e| e.id == engine_id)
+        {
+            return Err(unavailable(engine_id));
+        }
         let mut issues = preflight::update_checks(&game)?;
+        if before.installation_id != after.installation_id
+            && let Some(prev_game) = installations
+                .iter()
+                .find(|g| g.id == before.installation_id)
+        {
+            for issue in preflight::update_checks(prev_game)? {
+                if !issues.iter().any(|old| old.error.code == issue.error.code) {
+                    issues.push(issue);
+                }
+            }
+        }
+        let mut locked_ids = vec![before.installation_id];
+        if after.installation_id != before.installation_id {
+            locked_ids.push(after.installation_id);
+        }
+        if check_lock {
+            for inst_id in &locked_ids {
+                if session_is_locked(&self.workspace, *inst_id)? {
+                    issues.push(session_active(*inst_id).into());
+                }
+            }
+        }
         for s in self.db.unfinished_sessions().await? {
-            if [before.installation_id, after.installation_id].contains(&s.installation_id) {
+            if locked_ids.contains(&s.installation_id) || s.profile_id == id {
                 issues.push(session_unfinished(&s).into());
             }
         }
@@ -295,13 +347,24 @@ impl Launcher {
                 .workspace
                 .mod_version_dir(entry.mod_id, entry.version_id);
             let files = self.db.mod_files(entry.version_id).await?;
-            let report = blocking(move || verify_files(&dir, &files)).await?;
-            if let Some(issue) = report.issue(entry.mod_id) {
-                issues.push(issue);
+            match blocking(move || verify_files(&dir, &files)).await {
+                Ok(report) => {
+                    if let Some(issue) = report.issue(entry.mod_id) {
+                        issues.push(issue);
+                    }
+                }
+                Err(error) => issues.push(Issue {
+                    error,
+                    mod_ids: vec![entry.mod_id],
+                    files: vec![],
+                }),
             }
         }
         if after.overhaul.is_some() {
-            issues.extend(self.check_base(&after, &game, source.as_deref()).await?);
+            issues.extend(
+                self.check_base(&before, &after, &game, source.as_deref())
+                    .await?,
+            );
         }
         let files = self.diff(&before, &after).await?;
         Ok(VersionPlan {
@@ -331,10 +394,20 @@ impl Launcher {
 
     pub async fn apply_version_change(&self, plan: &VersionPlan) -> Result<Snapshot> {
         let id = plan.before.id;
-        let installation = plan.before.installation_id;
-        let _lock = lock_session(&self.workspace, installation)?
-            .ok_or_else(|| session_active(installation))?;
-        let current = self.plan_version_change(id, plan.change).await?;
+        let mut lock_ids = vec![plan.before.installation_id];
+        if plan.after.installation_id != plan.before.installation_id {
+            lock_ids.push(plan.after.installation_id);
+            lock_ids.sort();
+        }
+        let mut _locks = Vec::with_capacity(lock_ids.len());
+        for installation in lock_ids {
+            let guard = lock_session(&self.workspace, installation)?
+                .ok_or_else(|| session_active(installation))?;
+            _locks.push(guard);
+        }
+        let current = self
+            .plan_version_change_inner(id, plan.change, false)
+            .await?;
         if let Some(check) = current
             .checks
             .iter()
@@ -363,6 +436,7 @@ impl Launcher {
 impl Launcher {
     async fn check_base(
         &self,
+        before: &Profile,
         profile: &Profile,
         game: &er_core::GameInstallation,
         source: Option<&std::path::Path>,
@@ -462,6 +536,29 @@ impl Launcher {
                 );
             }
         }
+        if before.overhaul != profile.overhaul {
+            let prev_recipe = before
+                .settings
+                .get("managed")
+                .and_then(|m| serde_json::from_value::<Recipe>(m["recipe"].clone()).ok());
+            let save_changed = prev_recipe.as_ref().is_none_or(|prev| {
+                prev.save_policy != recipe.save_policy || prev.save_hint != recipe.save_hint
+            });
+            if save_changed || recipe.save_hint.is_some() {
+                issues.push(
+                    Error {
+                        severity: Severity::Warning,
+                        ..Error::new(
+                            "SAVE_MIGRATION_NOTICE",
+                            "Сохранения при смене версии основы не переносятся автоматически",
+                            base.version_id,
+                            "Сделайте резервную копию сохранения и проверьте миграцию отдельно",
+                        )
+                    }
+                    .into(),
+                );
+            }
+        }
         let private = config_dir(&self.workspace, profile)?;
         let dir = source.unwrap_or(&private);
         for (path, hash) in config_hashes(profile)? {
@@ -499,19 +596,29 @@ fn copy_configs(ws: &Workspace, donor: &Profile, target: &Profile) -> Result<()>
     if hashes.is_empty() {
         return Ok(());
     }
-    if to.try_exists().map_err(invalid)? {
-        return if hashes
-            .iter()
-            .all(|(name, hash)| private_matches(&to, name, *hash))
-        {
-            Ok(())
-        } else {
-            Err(unavailable(target.id))
-        };
-    }
     let parent = ws.profile_dir(target.id);
-    if !parent.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Err(unavailable(target.id));
+    check_dir_chain(&parent, 1)?;
+    match parent.symlink_metadata() {
+        Ok(m) if is_safe_dir(&m) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(&parent).map_err(invalid)?
+        }
+        _ => return Err(unavailable(target.id)),
+    }
+    match to.symlink_metadata() {
+        Ok(m) if is_safe_dir(&m) => {
+            return if hashes
+                .iter()
+                .all(|(name, hash)| private_matches(&to, name, *hash))
+            {
+                Ok(())
+            } else {
+                Err(unavailable(target.id))
+            };
+        }
+        Ok(_) => return Err(unavailable(target.id)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(invalid(e)),
     }
     let stage = parent.join(format!(".config-{}", Uuid::new_v4()));
     fs::create_dir(&stage).map_err(invalid)?;
@@ -532,13 +639,13 @@ fn copy_configs(ws: &Workspace, donor: &Profile, target: &Profile) -> Result<()>
         }
         fs::rename(&stage, to).map_err(invalid)?;
         #[cfg(unix)]
-        fs::File::open(parent)
+        fs::File::open(&parent)
             .and_then(|dir| dir.sync_all())
             .map_err(invalid)?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_dir_all(stage);
+        let _ = remove_dir_bounded(&stage, &parent);
     }
     result
 }

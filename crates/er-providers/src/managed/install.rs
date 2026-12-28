@@ -4,7 +4,9 @@ use er_core::{
     Classification, Compatibility, ContentKind, Evidence, Mod, ModVersion, Profile, Provenance,
     Provider, Result, managed::invalid, now,
 };
-use er_storage::{Storage, Workspace, ensure_space};
+use er_storage::{
+    Storage, Workspace, check_dir_chain, check_library_parent, ensure_space, remove_dir_bounded,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -47,13 +49,17 @@ impl Journal {
     async fn finish(&self, ws: &Workspace, db: &Storage) -> Result<bool> {
         let recorded = db.profiles().await?.iter().any(|p| p.id == self.profile);
         if !recorded {
-            import::remove_tree(&ws.profile_dir(self.profile).join("runtime-workspace"))?;
-            let _ = fs::remove_dir(ws.profile_dir(self.profile));
+            let profile_dir = ws.profile_dir(self.profile);
+            check_dir_chain(&profile_dir, 1)?;
+            remove_dir_bounded(&profile_dir.join("runtime-workspace"), &profile_dir)?;
+            let _ = fs::remove_dir(&profile_dir);
             if let Some((m, v)) = self.new_version
                 && !db.mod_versions(m).await?.iter().any(|item| item.id == v)
             {
-                import::remove_tree(&ws.mod_version_dir(m, v))?;
-                let _ = fs::remove_dir(ws.mod_version_dir(m, v).parent().unwrap());
+                let version_dir = ws.mod_version_dir(m, v);
+                check_library_parent(&version_dir)?;
+                remove_dir_bounded(&version_dir, &ws.locations().library.join("mods"))?;
+                let _ = fs::remove_dir(version_dir.parent().unwrap());
             }
         }
         Ok(recorded)
@@ -95,7 +101,7 @@ pub(crate) async fn recover(ws: &Workspace, db: &Storage) -> Result<usize> {
                 serde_json::from_slice(&fs::read(intent).map_err(io_error)?).map_err(invalid)?;
             record.finish(ws, db).await?;
         }
-        import::remove_tree(&dir)?;
+        remove_dir_bounded(&dir, &ws.staging_dir())?;
         count += 1;
     }
     Ok(count)

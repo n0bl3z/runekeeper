@@ -1280,3 +1280,228 @@ async fn diagnostic_export_excludes_all_dynamic_data_and_reports_recovery() {
     record.status = Status::Failed;
     db.update_session(&record).await.unwrap();
 }
+
+#[tokio::test]
+async fn active_session_blocks_version_update_and_rollback_checks_missing_runtime() {
+    use er_launch::VersionChange::*;
+
+    let env = Env::new().await;
+    let db = &env.db;
+    let launcher = &env.launcher;
+    let id = env.profile.id;
+    let m = records::new_mod();
+    let a = records::version(m.id, "1");
+    let b = records::version(m.id, "2");
+    for (item, version, data) in [(Some(&m), &a, "old"), (None, &b, "new")] {
+        let mut file = records::file("package/parts/a");
+        file.size = 3;
+        file.content_hash = Sha256::of(data.as_bytes());
+        platform::write(
+            env.workspace
+                .mod_version_dir(version.mod_id, version.id)
+                .join("package/parts/a"),
+            data,
+        );
+        db.add_mod_version(item, version, &[file]).await.unwrap();
+    }
+    db.edit_profile(id, |p| p.add_mod(m.id, a.id, true))
+        .await
+        .unwrap();
+    let snap = db.create_snapshot(id).await.unwrap();
+    let change = SetVersion {
+        mod_id: m.id,
+        version_id: b.id,
+    };
+    let plan = launcher.plan_version_change(id, change).await.unwrap();
+
+    // Во время активной игровой сессии ни предпросмотр, ни применение обновления не проходят.
+    let session = env.start(&env.profile).await.unwrap();
+    let during = launcher.plan_version_change(id, change).await.unwrap();
+    assert!(
+        during
+            .checks
+            .iter()
+            .any(|c| c.issue.error.code == "SESSION_ACTIVE")
+    );
+    assert_eq!(
+        launcher.apply_version_change(&plan).await.unwrap_err().code,
+        "SESSION_ACTIVE"
+    );
+    let (end, _) = env.play(session).await;
+    assert_eq!(end.status, Status::Completed);
+
+    // Откат на снапшот с удалённой средой честно сообщает о невоспроизводимости на этапе плана.
+    let other_rt = Runtime {
+        id: Uuid::new_v4(),
+        kind: RuntimeKind::WineCustom,
+        runner_path: Some(env.fx.root.join("wine")),
+        runner_version: None,
+        prefix_path: Some(env.fx.root.join("pfx")),
+        work_dir: None,
+        steam_dir: None,
+        steam_runtime: None,
+        capabilities: Default::default(),
+    };
+    db.save_runtime(&other_rt).await.unwrap();
+    db.edit_profile(id, |p| {
+        p.runtime_id = other_rt.id;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.delete_profile(env.vanilla.id).await.unwrap();
+    db.delete_runtime(env.runtime.id).await.unwrap();
+    assert_eq!(
+        launcher
+            .plan_version_change(
+                id,
+                Rollback {
+                    snapshot_id: snap.id,
+                    mod_id: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "VERSION_UNAVAILABLE"
+    );
+}
+
+#[tokio::test]
+async fn diagnostic_service_covers_section_10_checks_and_external_change() {
+    use er_launch::DiagnosticService;
+
+    let env = Env::new().await;
+    let db = &env.db;
+    let diag = DiagnosticService::new(&env.launcher);
+
+    // 1. MISSING_DEPENDENCY + PROXY_COLLISION + EXTERNAL_CHANGE (изменённый regulation_hash + испорченный мод)
+    let m1 = records::new_mod();
+    let v1 = records::version(m1.id, "1");
+    let m2 = records::new_mod();
+    let v2 = records::version(m2.id, "1");
+    let mut proxy1 = records::file("natives/dxgi.dll");
+    proxy1.role = FileRole::Proxy;
+    proxy1.content_hash = Sha256::of(b"p1");
+    proxy1.size = 2;
+    let mut proxy2 = records::file("natives/dxgi.dll");
+    proxy2.role = FileRole::Proxy;
+    proxy2.content_hash = Sha256::of(b"p2");
+    proxy2.size = 2;
+    platform::write(
+        env.workspace
+            .mod_version_dir(m1.id, v1.id)
+            .join("natives/dxgi.dll"),
+        "p1",
+    );
+    platform::write(
+        env.workspace
+            .mod_version_dir(m2.id, v2.id)
+            .join("natives/dxgi.dll"),
+        "p2",
+    );
+    db.add_mod_version(Some(&m1), &v1, &[proxy1]).await.unwrap();
+    db.add_mod_version(Some(&m2), &v2, &[proxy2]).await.unwrap();
+    db.set_dependencies(
+        v1.id,
+        &[Dependency {
+            name: "Нужный мод".into(),
+            mod_id: None,
+            version_label: None,
+            relation: Relation::Required,
+            evidence: Evidence::Author,
+        }],
+    )
+    .await
+    .unwrap();
+    db.edit_profile(env.profile.id, |p| {
+        p.add_mod(m1.id, v1.id, true)?;
+        p.add_mod(m2.id, v2.id, true)
+    })
+    .await
+    .unwrap();
+    let _snap = db.create_snapshot(env.profile.id).await.unwrap();
+
+    // Испортим файл мода и изменим regulation_hash в свежем discovery.
+    platform::write(
+        env.workspace
+            .mod_version_dir(m1.id, v1.id)
+            .join("natives/dxgi.dll"),
+        "XX",
+    );
+    let mut found = env.found.clone();
+    found.installations[0].installation.regulation_hash = Some(Sha256::of(b"patched-game"));
+    let report = diag
+        .diagnose(&found, &env.request(&env.profile))
+        .await
+        .unwrap();
+    let codes: Vec<_> = report.checks().iter().map(|c| c.issue.error.code).collect();
+    for expected in [
+        "MISSING_DEPENDENCY",
+        "PROXY_COLLISION",
+        "MOD_FILES_DAMAGED",
+        "EXTERNAL_CHANGE",
+    ] {
+        assert!(codes.contains(&expected), "нет {expected} в {codes:?}");
+    }
+    let missing_dep = report
+        .checks()
+        .iter()
+        .find(|c| c.issue.error.code == "MISSING_DEPENDENCY")
+        .unwrap();
+    assert_eq!(
+        missing_dep.actions,
+        [Action::InstallDependency, Action::EditProfile]
+    );
+
+    // 2. GAME_NOT_FOUND + ENGINE_MISSING + RUNTIME_UNSUPPORTED + PREFIX_NOT_FOUND
+    let mut empty_discovery = env.found.clone();
+    empty_discovery.installations.clear();
+    let report_missing = diag
+        .diagnose(&empty_discovery, &env.request(&env.profile))
+        .await
+        .unwrap();
+    let codes_missing: Vec<_> = report_missing
+        .checks()
+        .iter()
+        .map(|c| c.issue.error.code)
+        .collect();
+    assert!(codes_missing.contains(&"GAME_NOT_FOUND"));
+    assert!(codes_missing.contains(&"MISSING_DEPENDENCY"));
+
+    let mut bad_rt = env.runtime.clone();
+    bad_rt.id = Uuid::new_v4();
+    bad_rt.kind = RuntimeKind::WineCustom;
+    bad_rt.prefix_path = Some(env.fx.root.join("missing-prefix"));
+    db.save_runtime(&bad_rt).await.unwrap();
+    let mut bad_engine = db.engine_versions().await.unwrap().pop().unwrap();
+    bad_engine.status = EngineStatus::Missing;
+    db.save_engine_version(&bad_engine).await.unwrap();
+    let mut broken = Profile::new("Сломанный", env.game.id, bad_rt.id, ProfileMode::Modded);
+    broken.engine_version_id = Some(bad_engine.id);
+    db.save_profile(&broken).await.unwrap();
+    let report_broken = diag
+        .diagnose(&env.found, &env.request(&broken))
+        .await
+        .unwrap();
+    let codes_broken: Vec<_> = report_broken
+        .checks()
+        .iter()
+        .map(|c| c.issue.error.code)
+        .collect();
+    for expected in [
+        "RUNTIME_UNSUPPORTED",
+        "ENGINE_MISSING",
+        "PREFIX_NOT_FOUND",
+        "SAVE_ISOLATION_UNVERIFIED",
+    ] {
+        assert!(
+            codes_broken.contains(&expected),
+            "нет {expected} в {codes_broken:?}"
+        );
+    }
+    let exported: serde_json::Value =
+        serde_json::from_str(&report_broken.export().unwrap()).unwrap();
+    assert_eq!(exported["schemaVersion"], 1);
+    assert!(exported["checks"].as_array().unwrap().len() >= 4);
+}

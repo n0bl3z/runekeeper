@@ -3,7 +3,10 @@ mod backup;
 mod db;
 mod integrity;
 mod versions;
-pub use integrity::{Integrity, check_library_parent, verify_files};
+pub use integrity::{
+    Integrity, check_dir_chain, check_library_parent, is_link_or_reparse, is_safe_dir,
+    remove_dir_bounded, verify_files,
+};
 pub use versions::{GameRevision, RemovalPlan};
 mod overhaul;
 mod path_blob;

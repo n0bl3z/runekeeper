@@ -35,8 +35,10 @@ pub(super) struct Staged {
 impl Drop for Staged {
     fn drop(&mut self) {
         self.lease.take();
-        if !self.pending {
-            let _ = fs::remove_dir_all(&self.dir);
+        if !self.pending
+            && let Some(parent) = self.dir.parent()
+        {
+            let _ = er_storage::remove_dir_bounded(&self.dir, parent);
         }
     }
 }

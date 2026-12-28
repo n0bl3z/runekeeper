@@ -226,41 +226,226 @@ async fn new_database_needs_no_copy() {
 
 #[tokio::test]
 async fn failed_version_transaction_never_publishes_a_partial_profile() {
+    use er_core::{Classification, ContentKind, Evidence, LaunchStrategy, Profile, Provenance};
     use er_storage::GameRevision;
-    let (dir,db)=storage().await;
-    let path=dir.path().join("launcher.sqlite");
-    let item=new_mod();
-    let a=version(item.id,"first");
-    let b=version(item.id,"second");
-    db.add_mod_version(Some(&item),&a,&[]).await.unwrap();
-    db.add_mod_version(None,&b,&[]).await.unwrap();
-    let before=profile(&db,dir.path(),vec![enabled(&a)]).await;
-    let mut after=before.clone();
-    after.mods[0].version_id=b.id;
-    after.settings=serde_json::json!({"new":true});
-    let game=GameRevision {version:Some("1.16.1".into()),regulation_hash:None};
+
+    let (dir, db) = storage().await;
+    let path = dir.path().join("launcher.sqlite");
+    let item = new_mod();
+    let a = version(item.id, "first");
+    let b = version(item.id, "second");
+    db.add_mod_version(Some(&item), &a, &[]).await.unwrap();
+    db.add_mod_version(None, &b, &[]).await.unwrap();
+    let before = profile(&db, dir.path(), vec![enabled(&a)]).await;
+    let mut after = before.clone();
+    after.mods[0].version_id = b.id;
+    after.settings = serde_json::json!({"new":true});
+    let game = GameRevision {
+        version: Some("1.16.1".into()),
+        regulation_hash: None,
+    };
     db.close().await;
-    for boundary in ["INSERT ON profile_snapshots", "INSERT ON snapshot_mods", "UPDATE ON profiles", "DELETE ON profile_mods", "INSERT ON profile_mods"] {
-        let mut conn=raw(&path,false).await;
-        let sql=format!("CREATE TRIGGER fail AFTER {boundary} BEGIN SELECT RAISE(ABORT,'fixture'); END");
-        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&mut conn).await.unwrap();
+    for boundary in [
+        "INSERT ON profile_snapshots",
+        "INSERT ON snapshot_mods",
+        "UPDATE ON profiles",
+        "DELETE ON profile_mods",
+        "INSERT ON profile_mods",
+    ] {
+        let mut conn = raw(&path, false).await;
+        let sql = format!(
+            "CREATE TRIGGER fail AFTER {boundary} BEGIN SELECT RAISE(ABORT,'fixture'); END"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
-        let db=Storage::open(&path).await.unwrap();
-        assert!(db.commit_version_change(&before,&after,&game).await.is_err(),"{boundary}");
+        let db = Storage::open(&path).await.unwrap();
+        assert!(
+            db.commit_version_change(&before, &after, &game)
+                .await
+                .is_err(),
+            "{boundary}"
+        );
         db.close().await;
-        let mut conn=raw(&path,false).await;
-        sqlx::query("DROP TRIGGER fail").execute(&mut conn).await.unwrap();
+        let mut conn = raw(&path, false).await;
+        sqlx::query("DROP TRIGGER fail")
+            .execute(&mut conn)
+            .await
+            .unwrap();
         conn.close().await.unwrap();
-        let db=Storage::open(&path).await.unwrap();
-        assert_eq!(db.profile(before.id).await.unwrap(),before);
+        let db = Storage::open(&path).await.unwrap();
+        assert_eq!(db.profile(before.id).await.unwrap(), before);
         assert!(db.snapshots(before.id).await.unwrap().is_empty());
         db.close().await;
     }
-    let db=Storage::open(&path).await.unwrap();
-    let old=db.commit_version_change(&before,&after,&game).await.unwrap();
+    let db = Storage::open(&path).await.unwrap();
+    let old = db
+        .commit_version_change(&before, &after, &game)
+        .await
+        .unwrap();
     db.close().await;
-    let db=Storage::open(&path).await.unwrap();
-    assert_eq!(db.profile(before.id).await.unwrap(),after);
-    assert_eq!(db.snapshots(before.id).await.unwrap(),[old.clone()]);
-    assert_eq!(db.snapshot_game(old.id).await.unwrap(),game);
+    let db = Storage::open(&path).await.unwrap();
+    assert_eq!(db.profile(before.id).await.unwrap(), after);
+    assert_eq!(
+        db.snapshots(before.id).await.unwrap(),
+        std::slice::from_ref(&old)
+    );
+    assert_eq!(db.snapshot_game(old.id).await.unwrap(), game);
+
+    // Сбой внутри транзакции смены версии основы откатывает и base_transition, и профиль.
+    let mut overhaul = new_mod();
+    overhaul.classification = Classification {
+        content_kind: ContentKind::Overhaul,
+        provenance: Some(Provenance {
+            source: Evidence::User,
+            basis: "фикстура".into(),
+        }),
+    };
+    let ov1 = version(overhaul.id, "1.0");
+    let ov2 = version(overhaul.id, "2.0");
+    db.add_mod_version(Some(&overhaul), &ov1, &[])
+        .await
+        .unwrap();
+    db.add_mod_version(None, &ov2, &[]).await.unwrap();
+    let base_before = Profile::new_overhaul(
+        "Сборка основы",
+        before.installation_id,
+        before.runtime_id,
+        &ov1,
+        LaunchStrategy::ImportOnly,
+    );
+    db.save_profile(&base_before).await.unwrap();
+    let mut base_after = base_before.clone();
+    base_after.overhaul.as_mut().unwrap().version_id = ov2.id;
+    db.close().await;
+
+    let mut conn = raw(&path, false).await;
+    sqlx::query(
+        "CREATE TRIGGER fail AFTER UPDATE ON profiles BEGIN SELECT RAISE(ABORT,'fixture'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let db = Storage::open(&path).await.unwrap();
+    assert!(
+        db.commit_version_change(&base_before, &base_after, &game)
+            .await
+            .is_err()
+    );
+    assert_eq!(db.profile(base_before.id).await.unwrap(), base_before);
+    assert!(db.snapshots(base_before.id).await.unwrap().is_empty());
+    db.close().await;
+
+    let mut conn = raw(&path, false).await;
+    let leftover: i64 = sqlx::query_scalar("SELECT count(*) FROM base_transition")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(leftover, 0);
+    sqlx::query("DROP TRIGGER fail")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    // Без base_transition прямая подмена основы по-прежнему заблокирована триггером.
+    let db = Storage::open(&path).await.unwrap();
+    assert_eq!(
+        db.save_profile(&base_after).await.unwrap_err().code,
+        "OVERHAUL_BASE_CONFLICT"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn upgrade_from_0005_preserves_data_and_pins_overhaul_base() {
+    use er_core::{Sha256, Snapshot};
+    use er_storage::GameRevision;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (path, id) = old_database(dir.path()).await;
+    let mut conn = raw(&path, false).await;
+    sqlx::migrate!().run_to(5, &mut conn).await.unwrap();
+    let mod_id = Uuid::new_v4();
+    let v1 = Uuid::new_v4();
+    let v2 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO mods VALUES (?, 'Основа', NULL, 'local', NULL, NULL, NULL, 10, 'overhaul',
+            '{\"source\":\"user\",\"basis\":\"ok\"}')",
+    )
+    .bind(mod_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for (vid, label) in [(v1, "1"), (v2, "2")] {
+        sqlx::query(
+            "INSERT INTO mod_versions VALUES (?, ?, ?, NULL, NULL, '{}', 20, 'unknown', NULL)",
+        )
+        .bind(vid)
+        .bind(mod_id)
+        .bind(label)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let ov_profile = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO profiles (id, name, installation_id, runtime_id, engine_version_id, mode,
+            save_policy, settings_json, updated_at, overhaul_base_version_id, launch_strategy_kind)
+         VALUES (?, 'Основа 1', ?, ?, NULL, 'modded', 'isolated', '{}', 30, ?, 'import_only')",
+    )
+    .bind(ov_profile)
+    .bind(id)
+    .bind(id)
+    .bind(v1)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let snap_id = Uuid::new_v4();
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "profile": {
+            "id": id, "name": "Старый", "installation_id": id, "runtime_id": id,
+            "engine_version_id": null, "mode": "modded", "save_policy": "isolated",
+            "settings": {}, "mods": []
+        }
+    })
+    .to_string();
+    sqlx::query("INSERT INTO profile_snapshots VALUES (?, ?, NULL, ?, ?, 40)")
+        .bind(snap_id)
+        .bind(id)
+        .bind(Sha256::of(manifest.as_bytes()).0.to_vec())
+        .bind(&manifest)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    let db = Storage::open(&path).await.unwrap();
+    assert_eq!(
+        db.snapshot_game(snap_id).await.unwrap(),
+        GameRevision {
+            version: None,
+            regulation_hash: None,
+        }
+    );
+    let mut loaded = db.profile(ov_profile).await.unwrap();
+    assert_eq!(loaded.overhaul.unwrap().version_id, v1);
+    loaded.overhaul.as_mut().unwrap().version_id = v2;
+    assert_eq!(
+        db.save_profile(&loaded).await.unwrap_err().code,
+        "OVERHAUL_BASE_CONFLICT"
+    );
+    let snap: Snapshot = db.snapshots(id).await.unwrap().pop().unwrap();
+    assert_eq!(snap.id, snap_id);
+    db.close().await;
+    assert_eq!(
+        versions(&dir.path().join("launcher.sqlite.before-0006.bak")).await,
+        [1, 2, 3, 4, 5]
+    );
+    assert!(versions(&path).await.contains(&6));
 }

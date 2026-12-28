@@ -22,6 +22,15 @@ struct PublicCheck<'a> {
     actions: &'a [Action],
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportedReport<'a> {
+    schema_version: u32,
+    os: &'static str,
+    arch: &'static str,
+    checks: Vec<PublicCheck<'a>>,
+}
+
 impl DiagnosticReport {
     /// Только для локального просмотра. В detail и files могут быть пути и имена.
     pub fn checks(&self) -> &[Check] {
@@ -31,7 +40,7 @@ impl DiagnosticReport {
     /// Разрешены только статические строки ядра и перечисления. Никаких данных
     /// из профиля, процесса, журналов, аккаунта, файлов и манифестов.
     pub fn export(&self) -> Result<String> {
-        let public: Vec<_> = self
+        let checks = self
             .checks
             .iter()
             .map(|check| {
@@ -45,7 +54,13 @@ impl DiagnosticReport {
                 }
             })
             .collect();
-        serde_json::to_string_pretty(&public).map_err(|e| {
+        let report = ExportedReport {
+            schema_version: 1,
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            checks,
+        };
+        serde_json::to_string_pretty(&report).map_err(|e| {
             Error::new(
                 "REPORT_FAILED",
                 "Не удалось создать отчёт",

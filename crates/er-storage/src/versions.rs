@@ -145,11 +145,20 @@ impl Storage {
         let mut tx = self.write().await?;
         let id = before.id;
         let current = find_profile(&mut tx, id).await?;
-        let row = sqlx::query("SELECT version, regulation_hash FROM installations WHERE id=?")
-            .bind(after.installation_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_error)?;
+        let Some(row) =
+            sqlx::query("SELECT version, regulation_hash FROM installations WHERE id=?")
+                .bind(after.installation_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?
+        else {
+            return Err(Error::new(
+                "PROFILE_CHANGED",
+                "Профиль или игра изменились",
+                id,
+                "Повторите предпросмотр",
+            ));
+        };
         if before != &current
             || after.id != id
             || get::<Option<String>>(&row, "version")? != game.version
@@ -163,11 +172,13 @@ impl Storage {
             ));
         }
         let busy: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM launch_sessions WHERE installation_id IN (?,?)
-            AND status NOT IN ('completed','failed'))",
+            "SELECT EXISTS(SELECT 1 FROM launch_sessions
+             WHERE (installation_id IN (?,?) OR profile_id = ?)
+             AND status NOT IN ('completed','failed'))",
         )
         .bind(before.installation_id)
         .bind(after.installation_id)
+        .bind(id)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_error)?;

@@ -238,17 +238,27 @@ pub(crate) fn private_matches(root: &Path, name: &str, expected: er_core::Sha256
     use std::io::Read;
     let mut path = root.to_owned();
     for part in name.split('/') {
-        if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| er_storage::is_safe_dir(&m))
+        {
             return false;
         }
         path.push(part);
     }
     const MAX: u64 = 8 << 20;
-    if !path
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() <= MAX)
-    {
+    let Ok(meta) = path.symlink_metadata() else {
         return false;
+    };
+    if !meta.is_file() || er_storage::is_link_or_reparse(&meta) || meta.len() > MAX {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
+        }
     }
     let mut bytes = vec![];
     std::fs::File::open(path)
