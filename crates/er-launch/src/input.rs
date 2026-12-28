@@ -22,7 +22,8 @@ pub struct Preparation {
 }
 
 /// Проверяет профиль и собирает вход плана. Для запуска передавать профиль из снапшота:
-/// `snapshot.manifest()?.profile`. Файлы игры, сейв, активную сессию и состояние Steam не проверяет.
+/// `snapshot.manifest()?.profile`. Файлы игры, сейв, активную сессию и состояние Steam
+/// не проверяет: это делает `Launcher::preflight`.
 pub async fn prepare_launch(
     db: &Storage,
     workspace: &Workspace,
@@ -132,9 +133,9 @@ fn check(
     if profile.mode == ProfileMode::Vanilla {
         errors.push(Error::new(
             "VANILLA_LAUNCH_UNAVAILABLE",
-            "Запуск Vanilla из лаунчера ещё не поддерживается",
+            "Vanilla запускается без ME3, план ME3 для неё не строится",
             &profile.name,
-            "Запустите игру через Steam",
+            "Используйте обычный запуск профиля",
         ));
         return errors;
     }

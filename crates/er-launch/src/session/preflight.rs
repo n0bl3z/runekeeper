@@ -1,0 +1,638 @@
+//! Проверки до старта и план, который видит пользователь (раздел 6.2, пп. 1–3).
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use er_core::{
+    Error, GameInstallation, InstallationStatus, Issue, Profile, ProfileMode, Result, Runtime,
+    Severity,
+};
+use er_platform::{APP_ID, Discovery, FLATPAK};
+use er_storage::{Storage, Workspace, ensure_space};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{
+    Launcher, blocking,
+    process::{ProcessChecker, steam_is_running},
+};
+use crate::{
+    ME3_VERSION, prepare_launch,
+    saves::{
+        GameProcessChecker, GameProcessState, IsolationReport, SaveAccountCandidate, SaveLocation,
+        SaveManager,
+    },
+};
+
+/// Запас сверх двух копий сейва: профиль ME3, журнал, БД.
+const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
+/// Имена системных DLL, которые игра подхватит из своей папки и без ME3. Тот же список, что
+/// у импорта (`PROXY_DLLS` в er-providers).
+const PROXY_DLLS: &[&str] = &[
+    "d3d11.dll",
+    "d3d12.dll",
+    "d3d9.dll",
+    "dinput8.dll",
+    "dsound.dll",
+    "dxgi.dll",
+    "version.dll",
+    "winhttp.dll",
+    "wininet.dll",
+    "winmm.dll",
+    "xinput1_3.dll",
+    "xinput1_4.dll",
+    "xinput9_1_0.dll",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchRequest {
+    pub profile_id: Uuid,
+    /// `account_ref` из `SaveManager::discover`. Выбор всегда явный.
+    pub account_ref: Option<String>,
+    /// Согласие на первое копирование `ER0000.sl2` в отдельный сейв профиля.
+    #[serde(default)]
+    pub confirm_first_copy: bool,
+}
+
+/// Что пользователь может сделать с замечанием.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Retry,
+    EditProfile,
+    RefreshInstallations,
+    InstallEngine,
+    ReinstallMod,
+    SelectAccount,
+    ConfirmFirstCopy,
+    RestoreBackup,
+    FreeSpace,
+    CloseGame,
+    RecoverSession,
+    CleanGameFolder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Check {
+    #[serde(flatten)]
+    pub issue: Issue,
+    pub actions: Vec<Action>,
+}
+
+impl From<Issue> for Check {
+    fn from(issue: Issue) -> Self {
+        use Action::*;
+        let actions: &[Action] = match issue.error.code {
+            "GAME_NOT_FOUND" | "GAME_NOT_USABLE" | "GAME_INCOMPLETE" | "GAME_UNREADABLE" => {
+                &[RefreshInstallations, EditProfile]
+            }
+            "RUNTIME_MISSING"
+            | "RUNTIME_UNSUPPORTED"
+            | "STEAM_GAME_REQUIRED"
+            | "LAUNCH_NOT_SUPPORTED"
+            | "PREFIX_REQUIRED"
+            | "PREFIX_NOT_FOUND"
+            | "PREFIX_MISMATCH"
+            | "MULTIPLE_PREFIXES" => &[EditProfile, RefreshInstallations],
+            code if code.starts_with("ENGINE_") => &[InstallEngine, EditProfile],
+            "MOD_FILES_MISSING" | "MOD_FILES_DAMAGED" => &[ReinstallMod, EditProfile],
+            "ACCOUNT_NOT_SELECTED" | "ACCOUNT_NOT_FOUND" => &[SelectAccount],
+            "FIRST_COPY_CONFIRMATION" => &[ConfirmFirstCopy],
+            "SAVE_ONLY_BAK" => &[RestoreBackup],
+            "DISK_FULL" => &[FreeSpace, Retry],
+            "GAME_RUNNING" | "GAME_STATE_UNKNOWN" | "SESSION_ACTIVE" => &[CloseGame, Retry],
+            "SESSION_UNFINISHED" => &[RecoverSession],
+            "GAME_DIR_MODIFIED" => &[CleanGameFolder, Retry],
+            "EXTERNAL_SYNC_CONFLICT" => &[Retry],
+            _ if issue.error.severity == Severity::Blocker => &[EditProfile, Retry],
+            _ => &[],
+        };
+        Self {
+            actions: actions.to_vec(),
+            issue,
+        }
+    }
+}
+
+/// Полный план: что будет запущено и что изменится на диске. Содержит локальные пути.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPlan {
+    pub mode: ProfileMode,
+    pub program: PathBuf,
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    /// Профиль ME3 и его текст. У Vanilla его нет.
+    pub generated_profile: Option<(PathBuf, String)>,
+    pub save_name: String,
+    /// Перед стартом будет сделана копия сейва.
+    pub backs_up_save: bool,
+    /// `ER0000.sl2` будет скопирован в отдельный сейв профиля. Исходник не меняется.
+    pub copies_vanilla_save: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preflight {
+    pub checks: Vec<Check>,
+    /// `None`, если среди `checks` есть `Blocker`.
+    pub plan: Option<SessionPlan>,
+}
+
+impl Preflight {
+    pub fn blocker(&self) -> Option<&Error> {
+        self.checks
+            .iter()
+            .map(|c| &c.issue.error)
+            .find(|e| e.severity == Severity::Blocker)
+    }
+}
+
+/// Проверенные участники запуска.
+pub(super) struct Target {
+    pub profile: Profile,
+    pub game: GameInstallation,
+    pub account: Option<SaveAccountCandidate>,
+}
+
+impl Launcher {
+    /// Все проверки сразу. Ничего не пишет и не запускает, кроме `me3 --version`.
+    /// `discovery` должен быть свежим: `er_platform::refresh` перечитывает файлы игры.
+    pub async fn preflight(
+        &self,
+        discovery: &Discovery,
+        request: &LaunchRequest,
+    ) -> Result<Preflight> {
+        let profile = self.db.profile(request.profile_id).await?;
+        let mut sessions = Vec::new();
+        if super::session_is_locked(&self.workspace, profile.installation_id)? {
+            sessions.push(super::session_active(profile.installation_id));
+        } else if let Some(old) = self
+            .db
+            .unfinished_sessions()
+            .await?
+            .iter()
+            .find(|s| s.installation_id == profile.installation_id)
+        {
+            sessions.push(super::session_unfinished(old));
+        }
+        let (mut result, _) = self.check(discovery, request).await?;
+        if !sessions.is_empty() {
+            result.plan = None;
+            let sessions = sessions.into_iter().map(|e| Check::from(Issue::from(e)));
+            result.checks.splice(0..0, sessions);
+        }
+        Ok(result)
+    }
+
+    /// Проверки без учёта сессий: ими занимается вызывающий.
+    pub(super) async fn check(
+        &self,
+        discovery: &Discovery,
+        request: &LaunchRequest,
+    ) -> Result<(Preflight, Option<Target>)> {
+        let profile = self.db.profile(request.profile_id).await?;
+        let runtimes = self.db.runtimes().await?;
+        let runtime = runtimes.iter().find(|r| r.id == profile.runtime_id);
+        let found = discovery
+            .installations
+            .iter()
+            .find(|f| f.installation.id == profile.installation_id);
+
+        let mut issues = Issues::default();
+        let mut plan = None;
+        let mut target = None;
+        if let Some(found) = found {
+            issues.extend(found.issues.iter().cloned());
+        }
+        match (found.map(|f| &f.installation), runtime) {
+            (Some(game), Some(runtime)) => {
+                check_support(discovery, game, runtime, &mut issues);
+                check_game(game, &mut issues);
+                plan = match profile.mode {
+                    ProfileMode::Vanilla => vanilla_plan(game, runtime, &mut issues),
+                    ProfileMode::Modded => {
+                        modded_plan(&self.db, &self.workspace, &profile, &mut issues).await?
+                    }
+                    ProfileMode::SeamlessCoop => {
+                        issues.push(Error::new(
+                            "COOP_LAUNCH_UNSUPPORTED",
+                            "Запуск Seamless Co-op ещё не поддерживается",
+                            "отдельный сейв .co2 не проверен",
+                            "Выберите обычный профиль с модами",
+                        ));
+                        None
+                    }
+                };
+                let account = self.check_save(request, &profile, game, runtime, &mut issues)?;
+                if let (Some(plan), Some((_, report))) = (&mut plan, &account) {
+                    plan.save_name.clone_from(&report.target_save_name);
+                    plan.copies_vanilla_save =
+                        !report.target_exists && report.mode != ProfileMode::Vanilla;
+                    plan.copies_vanilla_save &= report.vanilla_exists;
+                    plan.backs_up_save = report.target_exists || plan.copies_vanilla_save;
+                }
+                target = Some(Target {
+                    game: game.clone(),
+                    account: account.map(|(account, _)| account),
+                    profile,
+                });
+            }
+            (None, _) => issues.push(Error::new(
+                "GAME_NOT_FOUND",
+                "Файл игры не найден",
+                profile.installation_id,
+                "Подключите диск с игрой или выберите в профиле другую установку",
+            )),
+            (_, None) => issues.push(Error::new(
+                "RUNTIME_MISSING",
+                "Среда запуска профиля не найдена",
+                profile.runtime_id,
+                "Выберите в профиле другую среду",
+            )),
+        }
+        let checks: Vec<Check> = issues.0.into_iter().map(Check::from).collect();
+        let mut result = Preflight { checks, plan };
+        if result.blocker().is_some() {
+            result.plan = None;
+        }
+        let target = target.filter(|_| result.plan.is_some());
+        Ok((result, target))
+    }
+
+    fn check_save(
+        &self,
+        request: &LaunchRequest,
+        profile: &Profile,
+        game: &GameInstallation,
+        runtime: &Runtime,
+        issues: &mut Issues,
+    ) -> Result<Option<(SaveAccountCandidate, IsolationReport)>> {
+        match ProcessChecker.check_game_process(game)? {
+            GameProcessState::NotRunning => {}
+            GameProcessState::Running => issues.push(Error::new(
+                "GAME_RUNNING",
+                "Игра уже запущена",
+                game.id,
+                "Закройте Elden Ring и повторите",
+            )),
+            GameProcessState::Unknown => issues.push(Error::new(
+                "GAME_STATE_UNKNOWN",
+                "Не удалось подтвердить, что игра закрыта",
+                game.id,
+                "Закройте все копии Elden Ring и повторите",
+            )),
+        }
+        let manager = SaveManager::new(&self.workspace, &self.db, ProcessChecker);
+        let found =
+            SaveLocation::from_runtime(runtime, None).and_then(|place| manager.discover(&place));
+        let accounts = match found {
+            Ok(report) => report.candidates,
+            Err(e) => {
+                issues.push(e);
+                return Ok(None);
+            }
+        };
+        let Some(wanted) = &request.account_ref else {
+            issues.push(if accounts.is_empty() {
+                warning(
+                    "SAVE_NOT_CREATED",
+                    "Сохранений ещё нет, копия перед запуском не нужна",
+                    "",
+                    "Игра создаст новое сохранение",
+                )
+            } else {
+                Error::new(
+                    "ACCOUNT_NOT_SELECTED",
+                    "Не выбран аккаунт с сохранениями",
+                    format!("найдено: {}", accounts.len()),
+                    "Выберите аккаунт, которым вы играете",
+                )
+            });
+            return Ok(None);
+        };
+        let Some(account) = accounts
+            .into_iter()
+            .find(|a| a.account_ref.as_str() == wanted)
+        else {
+            issues.push(Error::new(
+                "ACCOUNT_NOT_FOUND",
+                "Папка выбранного аккаунта не найдена",
+                wanted,
+                "Обновите список аккаунтов и выберите заново",
+            ));
+            return Ok(None);
+        };
+        let report = match manager.profile_isolation(profile, &account) {
+            Ok(report) => report,
+            Err(e) => {
+                issues.push(e);
+                return Ok(None);
+            }
+        };
+        for mut warning in report.warnings.iter().cloned() {
+            // С незаконченной синхронизацией копию перед запуском сделать нельзя.
+            if warning.code == "EXTERNAL_SYNC_CONFLICT" {
+                warning.severity = Severity::Blocker;
+            }
+            issues.push(warning);
+        }
+        if !report.target_exists && report.target_bak_exists {
+            issues.push(Error::new(
+                "SAVE_ONLY_BAK",
+                "Основного файла сохранения нет, остался только .bak",
+                format!("{}: {}", account.account_ref, report.companion_bak_name),
+                "Сделайте резервную копию и восстановите сейв из неё",
+            ));
+        } else if !report.target_exists
+            && report.vanilla_exists
+            && profile.mode != ProfileMode::Vanilla
+            && !request.confirm_first_copy
+        {
+            issues.push(Error::new(
+                "FIRST_COPY_CONFIRMATION",
+                "Для профиля будет создана копия обычного сохранения",
+                format!("ER0000.sl2 -> {}", report.target_save_name),
+                "Подтвердите копирование. Обычное сохранение не изменится",
+            ));
+        }
+        let size: u64 = account
+            .files
+            .iter()
+            .map(|f| f.size + f.bak_size.unwrap_or(0))
+            .sum();
+        for dir in [
+            self.workspace.locations().data.as_path(),
+            account.save_dir(),
+        ] {
+            if let Err(mut e) = ensure_space(dir, size.saturating_mul(2) + SPACE_RESERVE) {
+                e.detail = account.redact_text(&e.detail);
+                issues.push(e);
+            }
+        }
+        Ok(Some((account, report)))
+    }
+}
+
+/// Замечания без повторов: одну причину видят и поиск игры, и сборка плана.
+#[derive(Default)]
+struct Issues(Vec<Issue>);
+
+impl Issues {
+    fn push(&mut self, issue: impl Into<Issue>) {
+        let issue = issue.into();
+        let same = |old: &Issue| {
+            old.error.code == issue.error.code
+                && old.mod_ids == issue.mod_ids
+                && old.error.severity == issue.error.severity
+        };
+        if !self.0.iter().any(same) {
+            self.0.push(issue);
+        }
+    }
+
+    fn extend(&mut self, issues: impl IntoIterator<Item = impl Into<Issue>>) {
+        issues.into_iter().for_each(|issue| self.push(issue));
+    }
+}
+
+/// Запускаем только документированный ME3 сценарий. Остальное — честный отказ (раздел 1, п. 5).
+fn check_support(
+    discovery: &Discovery,
+    game: &GameInstallation,
+    runtime: &Runtime,
+    issues: &mut Issues,
+) {
+    let assessment = discovery.assess(game, runtime);
+    let status = assessment.status;
+    for mut reason in assessment.reasons {
+        // ME3 берёт первый найденный prefix, и копия могла бы относиться не к тому сейву (ADR 0001).
+        if reason.code == "MULTIPLE_PREFIXES" {
+            reason.severity = Severity::Blocker;
+        }
+        issues.push(reason);
+    }
+    if status == InstallationStatus::Experimental {
+        issues.push(Error::new(
+            "LAUNCH_NOT_SUPPORTED",
+            "Запуск этой установки ещё не проверен и отключён",
+            runtime.kind.as_str(),
+            "Используйте игру, установленную в обычном Steam",
+        ));
+    }
+    if let Some(prefix) = &runtime.prefix_path
+        && status == InstallationStatus::Supported
+        && !discovery.prefixes.iter().any(|p| {
+            p.path == *prefix && p.compat_id == Some(APP_ID) && p.steam_dir == runtime.steam_dir
+        })
+    {
+        issues.push(Error::new(
+            "PREFIX_MISMATCH",
+            "Выбран не тот prefix, с которым Steam запускает игру",
+            prefix.display(),
+            "Выберите в профиле prefix 1245620 этого же Steam",
+        ));
+    }
+    if !steam_is_running() {
+        issues.push(warning(
+            "STEAM_NOT_RUNNING",
+            "Steam не запущен",
+            "",
+            "Запустите Steam и войдите в аккаунт",
+        ));
+    }
+}
+
+fn check_game(game: &GameInstallation, issues: &mut Issues) {
+    if !game.exe_path.is_file() {
+        issues.push(Error::new(
+            "GAME_NOT_FOUND",
+            "Файл игры не найден",
+            game.exe_path.display(),
+            "Подключите диск с игрой или выберите в профиле другую установку",
+        ));
+    }
+    let foreign: Vec<String> = fs::read_dir(&game.game_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| f.file_name().into_string().ok())
+        .filter(|name| PROXY_DLLS.contains(&name.to_lowercase().as_str()))
+        .collect();
+    if !foreign.is_empty() {
+        issues.push(Error::new(
+            "GAME_DIR_MODIFIED",
+            "В папке игры лежат посторонние DLL, игра загрузит их в любом режиме",
+            foreign.join(", "),
+            "Уберите эти файлы из папки игры. Лаунчер их не ставил и сам не удаляет",
+        ));
+    }
+}
+
+/// Vanilla запускает сам Steam, со своими проверками и античитом. ME3 не участвует.
+fn vanilla_plan(
+    game: &GameInstallation,
+    runtime: &Runtime,
+    issues: &mut Issues,
+) -> Option<SessionPlan> {
+    let steam_dir = runtime.steam_dir.as_ref()?;
+    let program = steam_dir.join("steam.sh");
+    if runtime.capabilities.contains(FLATPAK) || !program.is_file() {
+        issues.push(Error::new(
+            "RUNTIME_UNSUPPORTED",
+            "Не найден обычный клиент Steam для запуска Vanilla",
+            program.display(),
+            "Запустите игру из библиотеки Steam",
+        ));
+        return None;
+    }
+    // Steam запустит свою копию, а не любую другую папку.
+    if game.steam_app_id != Some(APP_ID) || game.steam_library.is_none() {
+        issues.push(Error::new(
+            "STEAM_GAME_REQUIRED",
+            "Vanilla запускается только для игры, установленной в Steam",
+            game.exe_path.display(),
+            "Выберите в профиле установку из библиотеки Steam",
+        ));
+        return None;
+    }
+    Some(SessionPlan {
+        mode: ProfileMode::Vanilla,
+        program,
+        argv: vec!["-applaunch".into(), APP_ID.to_string()],
+        cwd: steam_dir.clone(),
+        generated_profile: None,
+        save_name: String::new(),
+        backs_up_save: false,
+        copies_vanilla_save: false,
+    })
+}
+
+async fn modded_plan(
+    db: &Storage,
+    workspace: &Workspace,
+    profile: &Profile,
+    issues: &mut Issues,
+) -> Result<Option<SessionPlan>> {
+    let ready = prepare_launch(db, workspace, profile).await?;
+    issues.extend(ready.issues);
+    for item in profile.mods.iter().filter(|m| m.enabled) {
+        let dir = workspace.mod_version_dir(item.mod_id, item.version_id);
+        let files = db.mod_files(item.version_id).await?;
+        let detail = dir.display().to_string();
+        // shortcut: сверяется размер, а не SHA-256; хеш всех файлов добавить, если сборки
+        // начнут портиться без изменения размера.
+        let damaged = blocking(move || {
+            Ok(files
+                .into_iter()
+                .filter(|f| {
+                    fs::metadata(dir.join(&f.managed_path))
+                        .map_or(true, |m| !m.is_file() || m.len() != f.size)
+                })
+                .map(|f| f.managed_path)
+                .collect::<Vec<_>>())
+        })
+        .await?;
+        if !damaged.is_empty() {
+            issues.push(Issue {
+                error: Error::new(
+                    "MOD_FILES_DAMAGED",
+                    "Файлы мода изменены или пропали",
+                    detail,
+                    "Установите мод заново",
+                ),
+                mod_ids: vec![item.mod_id],
+                files: damaged,
+            });
+        }
+    }
+    let Some(input) = ready.input else {
+        return Ok(None);
+    };
+    let plan = match input.plan() {
+        Ok(plan) => plan,
+        Err(e) => {
+            issues.push(e);
+            return Ok(None);
+        }
+    };
+    let program = PathBuf::from(&plan.program);
+    let probe = program.clone();
+    if let Err(e) = blocking(move || check_engine(&probe)).await {
+        issues.push(e);
+    }
+    Ok(Some(SessionPlan {
+        mode: profile.mode,
+        program,
+        argv: plan.argv,
+        cwd: plan.cwd.into(),
+        generated_profile: Some((plan.profile_path.into(), plan.profile_toml)),
+        save_name: plan.savefile,
+        backs_up_save: false,
+        copies_vanilla_save: false,
+    }))
+}
+
+/// Состав дистрибутива из ADR 0001 и фактическая версия программы, а не запись в БД.
+fn check_engine(program: &Path) -> Result<()> {
+    let damaged = |detail: String| {
+        Error::new(
+            "ENGINE_DAMAGED",
+            "Файлы ME3 повреждены или не запускаются",
+            detail,
+            "Установите закреплённую версию ME3 заново",
+        )
+    };
+    let bin = program.parent().unwrap_or(program);
+    for name in [
+        "me3",
+        "win64/me3.exe",
+        "win64/me3-launcher.exe",
+        "win64/me3_mod_host.dll",
+    ] {
+        if !bin.join(name).is_file() {
+            return Err(damaged(format!("нет файла {name}")));
+        }
+    }
+    let mut child = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| damaged(e.to_string()))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(damaged("me3 --version не ответил за 10 с".into()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| damaged(e.to_string()))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() || text.trim() != format!("me3 {ME3_VERSION}") {
+        return Err(Error::new(
+            "ENGINE_VERSION_MISMATCH",
+            "Программа ME3 сообщает другую версию",
+            text.trim().chars().take(100).collect::<String>(),
+            "Установите ME3 0.14.0 заново",
+        ));
+    }
+    Ok(())
+}
+
+fn warning(code: &'static str, message: &'static str, detail: &str, fix: &'static str) -> Error {
+    Error {
+        severity: Severity::Warning,
+        ..Error::new(code, message, detail, fix)
+    }
+}

@@ -194,7 +194,7 @@ pub enum GameProcessState {
     Unknown,
 }
 
-/// Интерфейс проверки, запущена ли игра. Реализацию даст вторая часть B05.
+/// Интерфейс проверки, запущена ли игра. Реализация — `er_launch::GameGuard`.
 pub trait GameProcessChecker: Send + Sync {
     fn check_game_process(&self, installation: &GameInstallation) -> Result<GameProcessState>;
 }

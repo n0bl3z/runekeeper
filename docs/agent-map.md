@@ -16,6 +16,9 @@
 | `crates/er-launch/src/lib.rs`, `src/main.rs` | план и TOML для ME3 v0.14.0, CLI dry-run без запуска |
 | `crates/er-launch/src/input.rs`, `tests/profile_input.rs` | профиль из БД → вход плана или причины отказа |
 | `crates/er-launch/src/saves/`, `tests/saves.rs` | `SaveManager`: поиск аккаунтов, бэкап, проверка, ротация, атомарное восстановление, изоляция, тесты отказов и обезличивания |
+| `crates/er-launch/src/session/` | запуск: проверки и план (`preflight.rs`), сессия и восстановление (`mod.rs`), поиск процесса игры (`process.rs`), журнал без личных данных (`log.rs`) |
+| `crates/er-launch/tests/session.rs` | полный цикл на поддельных ME3 и игре, падения лаунчера через `abort` |
+| `crates/er-storage/src/sessions.rs`, `migrations/0004_launch_sessions.sql` | записи сессий и запрет менять профиль во время игры |
 | `crates/er-launch/fixtures/`, `crates/er-launch/tests/dry_run.rs` | виртуальная установка, эталон профиля и тесты CLI |
 | `docs/adr/0001-me3.md`, `docs/testing/` | проверка релиза A02, протокол A03 и матрица совместимости |
 | `apps/desktop/src-tauri/src/main.rs` | точка входа Tauri; команд IPC пока нет |
@@ -62,11 +65,11 @@ let ready = prepare_launch(&db, &workspace, &snapshot.manifest()?.profile).await
 if let Some(input) = ready.input { let plan = input.plan()?; } // иначе причины в ready.issues
 ```
 
-- **`prepare_launch` — не разрешение на запуск.** Он не проверяет файлы игры, сейв, активную сессию и то, знает ли Steam игру. Последнее делает `Discovery::assess`. Vanilla и всё, кроме Linux Steam + Proton, получает отказ с причиной.
+- **`prepare_launch` — не разрешение на запуск.** Он не проверяет файлы игры, сейв, активную сессию и то, знает ли Steam игру. Всё это делает `Launcher::preflight`, который вызывает его сам. Vanilla здесь получает отказ, потому что ME3 для неё не нужен.
 - **`EngineVersion::path`** — папка распакованного дистрибутива ME3, внутри неё `bin/me3`. `target` — `linux-amd64` или `windows-amd64`, `artifact_hash` — SHA-256 архива.
 - **`analyze_profile(&profile)`** принимает и несохранённый профиль: для `previewInstall` добавить мод в копию в памяти.
 - **`set_dependencies`** пока никто не вызывает: импорт ZIP зависимостей не знает. Если `mod_id` пуст, обязательная зависимость считается отсутствующей, а несовместимость не проверяется.
-- **Удаление профиля** убирает запись и снапшоты. Папка `profile_dir` с сейвами и моды остаются, об этом нужно сказать пользователю.
+- **Удаление профиля** убирает запись, снапшоты и историю сессий. Папка `profile_dir`, моды и резервные копии с их записями остаются, об этом нужно сказать пользователю. Профиль незавершённой сессии нельзя изменить или удалить: `PROFILE_IN_SESSION`.
 
 Отличия данных ядра от `types.ts`, которые закрывает B06:
 
@@ -89,8 +92,36 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 
 ## Сохранения: `er-launch::saves`
 
-- `SaveManager::new(&workspace, &db, game_checker)` (или `with_sync_checker`). `game_checker: GameProcessChecker` реализует вторая часть B05 (`NotRunning` / `Running` / `Unknown`).
+- `SaveManager::new(&workspace, &db, launcher.game_guard())` (или `with_sync_checker`). `GameGuard` отвечает `Running` и тогда, когда лаунчер ещё только запускает игру.
 - `SaveLocation::from_runtime(&runtime, windows_appdata)` → `discover(&location)` возвращает кандидатов `SaveAccountCandidate` с обезличенным `account_ref`; выбор всегда явный, AppID не используется.
-- `profile_isolation`, `backup`, `verify`, `list_backups`, `set_pin`, `plan_retention` → `apply_retention`, `restore_to_profile`, `copy_save_to_profile`. Все отчёты и ошибки возвращают `er_core::Error` без сырых идентификаторов аккаунтов.
+- `profile_isolation`, `backup`, `verify`, `list_backups`, `set_pin`, `plan_retention` → `apply_retention`, `restore_to_profile`, `copy_save_to_profile`, `orphaned_backups` (копии удалённых профилей; восстанавливать в другой профиль того же аккаунта). Установка должна быть из профиля, аккаунт — из копии, иначе `INSTALLATION_MISMATCH` и `ACCOUNT_MISMATCH`. Все отчёты и ошибки возвращают `er_core::Error` без сырых идентификаторов аккаунтов.
+
+## Запуск: команды Tauri для B06
+
+```rust
+let launcher = Launcher::new(workspace.clone(), db.clone());     // один на приложение
+let discovery = er_platform::refresh(&db, sources).await?;       // свежий перед проверкой и запуском
+let request = LaunchRequest { profile_id, account_ref, confirm_first_copy };
+let result = launcher.preflight(&discovery, &request).await?;    // checks и plan
+let session = launcher.start(&discovery, &request, &mut |s| emit(s)).await?;
+tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
+```
+
+| Команда | Вызов | Ответ |
+|---|---|---|
+| при старте приложения и `recover_session` | `launcher.recover(&mut observe)` | список `Recovered`; для `Active` запустить `session.wait` в фоне, для `Unresolved` показать ошибку и кнопку повтора |
+| `preflight(request)` | `launcher.preflight` | `Preflight { checks, plan }`; запуск возможен, только если `plan` не `null` |
+| `start_session(request)` | `launcher.start`, затем `wait` в фоне | `SessionRecord` из `session.record()`; ошибка — первая блокирующая причина |
+| `get_session(id)`, история профиля | `db.session(id)`, `db.sessions(profile_id)` | `SessionRecord` |
+| `dismiss_session(id)` | `launcher.dismiss` | закрывает сессию без копии сейва; только после явного подтверждения |
+| выбор аккаунта | `SaveManager::discover` | `account_ref` каждого кандидата |
+
+- **События.** `observe` получает каждое записанное состояние: это `session/state`. Для `recovery_required` дополнительно слать `recovery/required`.
+- **`LaunchRequest`** приходит из UI в camelCase: `profileId`, `accountRef`, `confirmFirstCopy`. `SessionRecord`, `Preflight` и `SessionPlan` сериализуются так же. В `Check` поля замечания лежат рядом с `actions`.
+- **`actions`** — подсказка, какие кнопки показать: `confirm_first_copy`, `select_account`, `recover_session`, `install_engine` и другие, список в `Action`.
+- **`plan` содержит локальные пути,** в отчёты его не вкладывать. `SessionRecord` и `logs/session-<id>.jsonl` путей и имени аккаунта не содержат.
+- **`Session` держит блокировку установки.** Если значение отбросить, игра продолжит работать, сессию подхватит `recover`. При закрытии окна ничего завершать не нужно.
+- **Ротацию копий** запуск не выполняет: предложить `plan_retention` после сессии должен UI.
+- **Итоги сессии** (`errorCode`): `LAUNCHER_FAILED`, `GAME_NOT_STARTED`, `GAME_CRASHED`, `INTERRUPTED`, `DISMISSED`, при `recovery_required` — `GAME_START_TIMEOUT`, `GAME_STATE_UNKNOWN`, `GAME_RUNNING_UNCONFIRMED`, `LAUNCH_UNCONFIRMED` или код ошибки копирования сейва.
 
 Команды — в `README.md`. Граф SpannerCG не построен.

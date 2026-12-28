@@ -199,6 +199,67 @@ where
         Ok(BackupSummary::from(record))
     }
 
+    /// Копия до и после игры. Если последняя копия совпадает с текущим сейвом и цела, возвращает её,
+    /// чтобы каждый запуск не вытеснял старые копии одинаковыми. `None`, если сейва ещё нет.
+    /// `vanilla` — копировать `ER0000.sl2` перед первым переносом в отдельный сейв профиля.
+    pub(crate) async fn backup_if_changed(
+        &self,
+        installation: &GameInstallation,
+        profile: &Profile,
+        account: &SaveAccountCandidate,
+        vanilla: bool,
+    ) -> Result<Option<BackupSummary>> {
+        let (save_name, origin) = if vanilla {
+            (VANILLA_SAVE_NAME.to_owned(), SaveOrigin::Vanilla)
+        } else {
+            (profile_save_name(profile)?, SaveOrigin::from(profile.mode))
+        };
+        ensure_own_installation(installation, profile)?;
+        ensure_game_not_running(&self.game_checker, installation)?;
+        ensure_account_dir(account)?;
+        let _lock = lock_profile_saves(self.workspace, profile.id)?;
+        let _account_lock = lock_account(self.workspace, account)?;
+
+        let dir = account.save_dir();
+        let now = snapshot_target(
+            &dir.join(&save_name),
+            &dir.join(companion_bak_name(&save_name)),
+            account,
+        )?;
+        // Одинокий `.bak` копируется как основной файл.
+        let (save, bak) = match (now.primary, now.bak) {
+            (Some(save), bak) => (save.hash, bak.map(|b| b.hash)),
+            (None, Some(bak)) => (bak.hash, None),
+            (None, None) => return Ok(None),
+        };
+        let last = self
+            .db
+            .save_backups(profile.id)
+            .await?
+            .into_iter()
+            .find(|b| b.account_ref == account.account_ref.as_str() && b.save_name == save_name);
+        if let Some(last) = last.filter(|b| b.save_hash == save && b.bak_hash == bak) {
+            let copy = last.clone();
+            if blocking(move || verify_backup_record_sync(&copy))
+                .await
+                .is_ok()
+            {
+                return Ok(Some(last.into()));
+            }
+        }
+        self.create_backup_locked(
+            installation,
+            profile,
+            account,
+            &save_name,
+            origin,
+            false,
+            None,
+        )
+        .await
+        .map(|record| Some(record.into()))
+    }
+
     /// Список резервных копий профиля от новых к старым.
     pub async fn list_backups(&self, profile_id: Uuid) -> Result<Vec<BackupSummary>> {
         Ok(self
