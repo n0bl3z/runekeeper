@@ -80,6 +80,8 @@ pub struct VersionView {
     pub id: Uuid,
     pub label: String,
     pub source_file: Option<String>,
+    /// Обычный мод установлен из папки, а не из архива.
+    pub folder: bool,
     pub installed_at: i64,
     pub compatibility: &'static str,
     pub dependencies: Vec<Dependency>,
@@ -188,7 +190,8 @@ pub struct ArchiveView {
     pub id: Uuid,
     pub suggested_name: String,
     pub size_bytes: u64,
-    /// Папки архива: сначала найденные корни, затем остальные.
+    pub format: er_providers::ArchiveFormat,
+    /// Папки источника: сначала найденные корни, затем остальные.
     pub package_roots: Vec<String>,
     pub native_roots: Vec<String>,
     /// `None` — папки выбирает пользователь.

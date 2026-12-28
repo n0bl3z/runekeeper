@@ -14,8 +14,8 @@ use uuid::Uuid;
 use super::{executable, io_error};
 use crate::{
     ArchiveEntry, Limits, PlannedFile, Progress, Stage,
-    archive::{Archive, changed, check_length, report, write_error},
-    import,
+    archive::{Archive, changed, check_length, regular, report, write_error},
+    import::{self, FileLock},
     layout::role,
 };
 
@@ -30,7 +30,7 @@ pub(super) struct Staged {
     pub excluded: Vec<String>,
     pub hints: Vec<String>,
     pub pending: bool,
-    lease: Option<File>,
+    lease: Option<FileLock>,
 }
 impl Drop for Staged {
     fn drop(&mut self) {
@@ -41,24 +41,6 @@ impl Drop for Staged {
             let _ = er_storage::remove_dir_bounded(&self.dir, parent);
         }
     }
-}
-
-fn regular(meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.is_file() && meta.nlink() != 1 {
-            return false;
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    meta.is_file() || meta.is_dir()
 }
 
 fn folder(root: &Path, limits: Limits) -> Result<Vec<ArchiveEntry>> {
@@ -324,7 +306,7 @@ impl Staged {
         };
         let lease = File::create_new(stage.dir.join("lease")).map_err(io_error)?;
         lease.try_lock().map_err(io_error)?;
-        stage.lease = Some(lease);
+        stage.lease = Some(FileLock(lease));
         drop(guard);
         let content = stage.dir.join("payload");
         fs::create_dir(&content).map_err(io_error)?;

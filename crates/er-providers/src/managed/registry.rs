@@ -149,7 +149,12 @@ impl RecipeRegistry {
         Ok(())
     }
 
-    fn read(path: &Path) -> Result<Recipe> {
+    /// Рецепт из файла: та же строгая проверка, что у сохранённых. Ничего не записывает.
+    pub fn read(path: &Path) -> Result<Recipe> {
+        // До открытия: чтение FIFO повисло бы.
+        if !fs::metadata(path).map_err(io_error)?.is_file() {
+            return Err(io_error("Рецепт должен быть файлом"));
+        }
         let mut data = Vec::new();
         fs::File::open(path)
             .map_err(io_error)?
@@ -188,6 +193,7 @@ impl RecipeRegistry {
             .open(dir.join("registry.lock"))
             .map_err(io_error)?;
         guard.try_lock().map_err(io_error)?;
+        let _guard = crate::import::FileLock(guard);
         let target = dir.join(format!("{}.json", Sha256::of(&key)));
         if target.try_exists().map_err(io_error)? {
             return Err(invalid("Такая версия рецепта уже сохранена"));

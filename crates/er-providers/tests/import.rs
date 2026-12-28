@@ -421,7 +421,8 @@ async fn rejects_dangerous_archives() {
         };
         assert_eq!(env.import(request).await.unwrap_err().code, code);
     }
-    let error = env.preview(env.dir.path()).await.unwrap_err();
+    let missing = env.dir.path().join("нет.zip");
+    let error = env.preview(&missing).await.unwrap_err();
     assert_eq!(error.code, "ARCHIVE_UNREADABLE");
     env.assert_clean(0).await;
 }
@@ -1022,4 +1023,136 @@ async fn cancelled_repair_leaves_the_damaged_version_as_it_was() {
     }
     assert!(cancelled > 0);
     assert!(verify_version(ws, &env.db, v.id).await.unwrap().intact());
+}
+
+/// Распакованный архив: те же файлы, что в `zip`.
+fn unpack(root: &Path, files: &[(&str, &[u8])]) {
+    for (name, data) in files {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+}
+
+/// По порядку путей: так папка и отдаёт оглавление.
+const UNPACKED: &[(&str, &[u8])] = &[
+    ("Мод/parts/am.dcx", b"armor"),
+    ("Мод/readme.txt", b"hi"),
+    ("Мод/regulation.bin", b"params"),
+    ("Мод/setup.exe", b"MZ"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_installs_like_an_archive() {
+    let env = env().await;
+    let folder = env.dir.path().join("Мод 1.2");
+    unpack(&folder, UNPACKED);
+    let archive = env.archive("Мод 1.2.zip", &zip(UNPACKED));
+
+    let found = env.preview(&folder).await.unwrap();
+    assert_eq!(found.format, ArchiveFormat::Folder);
+    assert_eq!(found.suggested_name, "Мод 1.2");
+    env.assert_clean(0).await;
+    let packed = env.preview(&archive).await.unwrap();
+    let (a, b) = (found.recommended.unwrap(), packed.recommended.unwrap());
+    assert_eq!((plan(&a), codes(&a)), (plan(&b), codes(&b)));
+
+    let version = env.install(&folder, new_mod("Из папки"), "1").await;
+    assert_eq!(version.manifest["format"], "folder");
+    let twin = env.install(&archive, new_mod("Из архива"), "1").await;
+    let index = async |v: &ModVersion| {
+        let mut files = env.db.mod_files(v.id).await.unwrap();
+        files.sort_by(|a, b| a.managed_path.cmp(&b.managed_path));
+        files
+    };
+    assert_eq!(index(&version).await, index(&twin).await);
+
+    // Библиотека не зависит от источника, а повтор той же папки ничего не копирует.
+    let request = env.request(&folder, new_mod("Ещё раз"), "2").await;
+    let again = env.import(request.clone()).await.unwrap();
+    assert_eq!(again, Outcome::AlreadyInstalled(version.clone()));
+    let installed = env.version_dir(&version).join("package/regulation.bin");
+    fs::write(&installed, "broken").unwrap();
+    env.import(request.clone()).await.unwrap();
+    assert_eq!(fs::read(&installed).unwrap(), b"params");
+
+    fs::write(folder.join("Мод/regulation.bin"), "PARAMS").unwrap();
+    let error = env.import(request).await.unwrap_err();
+    assert_eq!(error.code, "ARCHIVE_CHANGED");
+    assert_eq!(fs::read(&installed).unwrap(), b"params");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_gets_the_archive_checks() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let env = env().await;
+    let secret = env.dir.path().join("secret");
+    fs::write(&secret, "secret").unwrap();
+    type Spoil<'a> = &'a dyn Fn(&Path);
+    let code = async |name: &str, spoil: Spoil| {
+        let folder = env.dir.path().join(name);
+        unpack(&folder, UNPACKED);
+        spoil(&folder.join("Мод"));
+        env.preview(&folder).await.unwrap_err().code
+    };
+    let cases: [(&str, &str, Spoil); 7] = [
+        ("symlink", "ARCHIVE_LINK", &|d| {
+            symlink(&secret, d.join("parts/x")).unwrap()
+        }),
+        ("symlink-dir", "ARCHIVE_LINK", &|d| {
+            symlink(env.dir.path(), d.join("map")).unwrap()
+        }),
+        ("hardlink", "ARCHIVE_LINK", &|d| {
+            fs::hard_link(&secret, d.join("parts/x")).unwrap()
+        }),
+        ("case", "MOD_FILE_COLLISION", &|d| {
+            fs::write(d.join("REGULATION.bin"), "x").unwrap()
+        }),
+        ("windows", "INVALID_MOD_PATH", &|d| {
+            fs::write(d.join("parts/con.dcx"), "x").unwrap()
+        }),
+        ("slash", "INVALID_MOD_PATH", &|d| {
+            fs::write(d.join("..\\x"), "x").unwrap()
+        }),
+        ("bytes", "INVALID_MOD_PATH", &|d| {
+            fs::write(d.join(std::ffi::OsStr::from_bytes(b"\xff")), "x").unwrap()
+        }),
+    ];
+    for (name, expected, spoil) in cases {
+        assert_eq!(code(name, spoil).await, expected, "{name}");
+    }
+
+    let folder = env.dir.path().join("limits");
+    unpack(&folder, UNPACKED);
+    for limits in [
+        Limits {
+            max_entries: 3,
+            ..Default::default()
+        },
+        Limits {
+            max_unpacked: 10,
+            ..Default::default()
+        },
+    ] {
+        let error = preview(&env.db, &folder, limits, go).await.unwrap_err();
+        assert_eq!(error.code, "ARCHIVE_TOO_LARGE");
+    }
+    let stop = |_| ControlFlow::Break(());
+    let error = preview(&env.db, &folder, Limits::default(), stop).await;
+    assert_eq!(error.unwrap_err().code, "CANCELLED");
+
+    // Подмена файла ссылкой между подсчётом хеша и копированием.
+    let request = env.request(&folder, new_mod("Подмена"), "1").await;
+    let (victim, target) = (folder.join("Мод/regulation.bin"), secret.clone());
+    let swap = move |p: Progress| {
+        if p.stage == Stage::Extracting && p.done == 0 && !victim.is_symlink() {
+            fs::remove_file(&victim).unwrap();
+            symlink(&target, &victim).unwrap();
+        }
+        ControlFlow::Continue(())
+    };
+    let error = import(&env.workspace, &env.db, request, Limits::default(), swap).await;
+    assert_eq!(error.unwrap_err().code, "ARCHIVE_CHANGED");
+    env.assert_clean(0).await;
 }

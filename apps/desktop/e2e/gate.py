@@ -3,7 +3,7 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|overhaul|versions|import] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
@@ -679,7 +679,7 @@ def builds(g):
 def scenario_overhaul(g):
     win = g.win
     g.first_profile()
-    wizard(g, "Выбрать ZIP", g.root / "duskfall.zip", "1.0")
+    wizard(g, "Выбрать архив мода", g.root / "duskfall.zip", "1.0")
     win.see("профиль ME3")
     finish(g, "duskfall")
     g.ok("первый большой мод: ZIP, профиль автора, отдельная сборка")
@@ -921,6 +921,145 @@ def scenario_versions(g):
     g.ok("после возврата прав уборка закончена, последняя версия удалена вместе с записью мода")
 
 
+def settings_of(g, name):
+    """Действующий файл настроек сборки, её обязательные и ваши значения, число снимков."""
+    with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
+        [[profile, text]] = db.execute("SELECT hex(id), settings_json FROM profiles WHERE name = ?", (name,))
+        [[count]] = db.execute("SELECT count(*) FROM profile_snapshots WHERE hex(profile_id) = ?", (profile,))
+    saved = json.loads(text)
+    slot = f"runtime-{saved['config_slot']}" if "config_slot" in saved else "runtime-workspace"
+    return g.data / "profiles" / str(uuid.UUID(profile)) / slot / "ashen/config/ashen.ini", saved["overrides"], count
+
+
+def open_settings(g, name):
+    win = g.win
+    win.click("Профили")
+    win.click(name, ("link",))
+    win.click("Настройки", ("page tab",))
+    win.see("Настройки сборки")
+
+
+def scenario_import(g):
+    win = g.win
+    g.first_profile()
+
+    win.click("Обзор модов")
+    win.click("Выбрать архив")
+    win.pick(g.root / "lantern.7z")
+    win.see("7z, ")
+    win.see("Пересечения с профилем")
+    win.click("Установить", last=True)
+    win.see("1 мод")
+    [folder] = library(g, "lantern").values()
+    assert (folder / "package/parts/am_f_2020.partsbnd.dcx").read_text() == "lantern"
+    g.ok("обычный мод установлен из 7z")
+
+    source = g.root / "loose-mod"
+    before = tree(source)
+    win.click("Обзор модов")
+    win.click("Выбрать архив")
+    win.pick(g.root / "packed.rar")
+    win.see("RAR в Runekeeper не открывается", 40)
+    win.shot("rar")
+    win.click("Выбрать распакованную папку")
+    win.pick(source)
+    win.see("Папка, ", 40)
+    win.see("Пересечения с профилем")
+    win.shot("folder-plan")
+    win.click("Установить", last=True)
+    win.see("2 мода")
+    [folder] = library(g, "loose-mod").values()
+    assert (folder / "package/menu/hud.gfx").read_text() == "loose"
+    assert tree(source) == before, "выбранная папка изменилась"
+    g.ok("RAR отклонён с советом, по нему обычный мод установлен из папки")
+
+    win.click("Мои моды")
+    win.click("Импортировать большой мод")
+    win.click("Рецепт из файла…")
+    win.pick(g.root / "danger.json")
+    win.see("Рецепт отклонён")
+    win.shot("recipe-rejected")
+    assert not win.find("Сохранить рецепт", win.BUTTON)
+    assert not list(g.data.glob("recipes/*.json")), "опасный рецепт сохранён"
+    win.keys("Escape")
+    g.ok("опасный рецепт отклонён, на диск ничего не записано")
+
+    win.click("Обзор модов")
+    win.click("Выбрать архив мода")
+    win.pick(g.root / "ashen.7z")
+    win.see("Шаг 1 из 4")
+    win.click("Рецепт из файла…")
+    win.pick(g.root / "recipe.json")
+    win.see("Рецепт написан для выбранного источника")
+    win.see("Не проверен")
+    win.shot("recipe")
+    assert not list(g.data.glob("recipes/*.json")), "предпросмотр сохранил рецепт"
+    win.click("Сохранить рецепт")
+    win.see("Рецепт задаёт состав и требования")
+    assert len(list(g.data.glob("recipes/*.json"))) == 1
+    win.click("Далее")
+    win.see("Состав и требования заданы рецептом")
+    finish(g, "ashen")
+    assert builds(g) == {"ashen": ["ashen", "2.1", "import_only"]}, builds(g)
+    first, _, _ = settings_of(g, "ashen")
+    assert first.read_text() == "[world]\nfog = 3\nlimit = 10\n", first.read_text()
+    assert "start.exe" not in [p.name for p in (g.data / "mods").rglob("*")]
+    g.ok("большой мод из 7z собран по чужому рецепту, программы автора в библиотеке нет")
+
+    win.click("Настройки", ("page tab",))
+    win.see("Настройки сборки")
+    win.choose("Значение world.fog", "Up")
+    win.see("Правки ещё не сохранены")
+    assert not win.find("Значение world.limit", ("combo box", *ENTRY)), "обязательное значение можно менять"
+    win.shot("settings-edit")
+    win.click("Сохранить настройки")
+    g.until("настройка не сохранилась", lambda: settings_of(g, "ashen")[2] == 1)
+    now, own, _ = settings_of(g, "ashen")
+    changed = "[world]\nfog = 1\nlimit = 10\n"
+    assert now != first and now.read_text() == changed, now.read_text()
+    assert own == {"ashen/config/ashen.ini": {"world.fog": 1}}, own
+    assert first.read_text() == "[world]\nfog = 3\nlimit = 10\n", "файлы снимка изменились"
+    g.ok("настройка готовой сборки изменена: новые файлы, снимок, обязательное значение закрыто")
+
+    win.crash()
+    win.start()
+    win.see("Активный профиль", 40)
+    open_settings(g, "ashen")
+    win.see("Вернуть значение автора: world.fog")
+    assert settings_of(g, "ashen")[0] == now and now.read_text() == changed
+    g.ok("настройка пережила перезапуск")
+
+    now.write_text("[world]\nfog = 77\n")
+    win.click("Главная")
+    open_settings(g, "ashen")
+    win.see("Файлы настроек изменены или удалены не в Runekeeper")
+    win.find("Собрать файлы заново", win.BUTTON).scroll_to(win.atspi.ScrollType.ANYWHERE)
+    time.sleep(0.5)
+    win.shot("settings-drift")
+    win.click("Собрать файлы заново")
+    g.until("файлы не собраны", lambda: settings_of(g, "ashen")[2] == 2)
+    g.until("правка не отложена", lambda: list(g.data.glob("profiles/*/changed-config-*")))
+    [kept] = g.data.glob("profiles/*/changed-config-*")
+    assert (kept / "ashen/config/ashen.ini").read_text() == "[world]\nfog = 77\n"
+    assert settings_of(g, "ashen")[0].read_text() == changed
+    win.click("Мои моды")
+    win.see("Изменённые настройки профиля: ashen")
+    g.ok("ручная правка не потеряна: файлы собраны заново, прежние видны в «Уборке»")
+
+    win.click("Профили")
+    win.click("ashen", ("link",))
+    win.click("История", ("page tab",))
+    # Нижний снимок сделан до первой правки.
+    win.click("Сравнить и откатить…", last=True)
+    win.see("Изменятся настройки сборки")
+    win.click("Откатить сборку", last=True)
+    g.until("сборка не откатилась", lambda: settings_of(g, "ashen")[0] == first)
+    assert first.read_text() == "[world]\nfog = 3\nlimit = 10\n" and settings_of(g, "ashen")[1] == {}
+    assert not [p for p in (g.data / "staging").iterdir() if p.is_dir()], "остался временный снимок"
+    assert not (g.ctl / "argv").exists(), "ME3 или Steam вызывались"
+    g.ok("откат к снимку вернул прежние настройки вместе с файлами")
+
+
 def library_profiles(g):
     with sqlite3.connect(f"file:{g.data / 'db/launcher.sqlite'}?mode=ro", uri=True) as db:
         return db.execute("SELECT name FROM profiles").fetchall()
@@ -940,7 +1079,8 @@ def inside(root, scenario):
     try:
         g.isolation()
         {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside,
-         "overhaul": scenario_overhaul, "versions": scenario_versions}[scenario](g)
+         "overhaul": scenario_overhaul, "versions": scenario_versions,
+         "import": scenario_import}[scenario](g)
         g.private()
         g.originals()
         print(f"{scenario}: пройдено", flush=True)
@@ -960,7 +1100,8 @@ if __name__ == "__main__":
         inside(Path(sys.argv[2]), sys.argv[3])
     else:
         parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-        parser.add_argument("scenario", nargs="?", default="gate", choices=["gate", "failures", "outside", "overhaul", "versions"])
+        parser.add_argument("scenario", nargs="?", default="gate", 
+                            choices=["gate", "failures", "outside", "overhaul", "versions", "import"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
         sys.exit(host(parser.parse_args()))

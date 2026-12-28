@@ -1,7 +1,8 @@
-//! Общий слой чтения архивов (ZIP, 7z; RAR отклоняется с `RAR_UNSUPPORTED`).
+//! Общий слой чтения источников: ZIP, 7z и распакованная папка. RAR отклоняется с `RAR_UNSUPPORTED`.
 //! Формат определяется по сигнатуре содержимого, а не по расширению файла.
 //! Все форматы проходят через единые проверки путей, ссылок, дубликатов, имён Windows,
 //! лимитов, числа файлов, места на диске и отмены до записи чего-либо на диск.
+mod folder_fmt;
 mod sevenz_fmt;
 mod zip_fmt;
 
@@ -19,6 +20,7 @@ use serde::Serialize;
 use sha2::Digest;
 
 use crate::layout::PlannedFile;
+pub(crate) use folder_fmt::regular;
 
 pub(super) const CHUNK: usize = 128 * 1024;
 const MAX_PATH_BYTES: usize = 512;
@@ -70,6 +72,7 @@ impl Default for Limits {
 pub enum ArchiveFormat {
     Zip,
     SevenZ,
+    Folder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -107,13 +110,13 @@ pub(super) struct RawEntry {
 enum Backend {
     Zip(zip_fmt::ZipBackend),
     SevenZ(Box<sevenz_fmt::SevenZBackend>),
+    Folder(folder_fmt::FolderBackend),
 }
 
 pub(crate) struct Archive {
     backend: Backend,
-    /// Тот же открытый файл и его состояние до подсчёта хеша.
-    source: File,
-    modified: SystemTime,
+    /// Тот же открытый файл и его состояние до подсчёта хеша. У папки сверяется каждый файл.
+    source: Option<(File, SystemTime)>,
     pub format: ArchiveFormat,
     pub hash: Sha256,
     pub size: u64,
@@ -143,7 +146,11 @@ impl Archive {
             )
         };
         // До открытия: чтение FIFO повисло бы.
-        if !fs::metadata(path).map_err(|e| unreadable(&e))?.is_file() {
+        let meta = fs::metadata(path).map_err(|e| unreadable(&e))?;
+        if meta.is_dir() {
+            return Self::open_folder(path, limits, progress);
+        }
+        if !meta.is_file() {
             return Err(unreadable(&"это не файл"));
         }
         let mut file = File::open(path).map_err(|e| unreadable(&e))?;
@@ -190,8 +197,7 @@ impl Archive {
         let files = validate_entries(raw_entries, size, limits)?;
         let archive = Self {
             backend,
-            source,
-            modified,
+            source: Some((source, modified)),
             format,
             hash: Sha256(hasher.finalize().into()),
             size,
@@ -201,10 +207,34 @@ impl Archive {
         Ok(archive)
     }
 
+    fn open_folder(
+        path: &Path,
+        limits: &Limits,
+        progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
+    ) -> Result<Self> {
+        let root = path.canonicalize().map_err(|_| changed())?;
+        let entries = folder_fmt::list(&root, limits)?;
+        // Папка не сжата, поэтому на степень сжатия её размер не проверяется.
+        let size = entries.iter().map(|e| e.size).fold(0, u64::saturating_add);
+        let files = validate_entries(entries, size, limits)?;
+        let (backend, hash) = folder_fmt::FolderBackend::open(&root, &files, progress)?;
+        Ok(Self {
+            backend: Backend::Folder(backend),
+            source: None,
+            format: ArchiveFormat::Folder,
+            hash,
+            size,
+            files,
+        })
+    }
+
     /// Файл не переписали на месте с начала подсчёта хеша.
     fn check_unchanged(&self) -> Result<()> {
-        let meta = self.source.metadata().map_err(|_| changed())?;
-        if meta.len() != self.size || meta.modified().ok() != Some(self.modified) {
+        let Some((source, modified)) = &self.source else {
+            return Ok(());
+        };
+        let meta = source.metadata().map_err(|_| changed())?;
+        if meta.len() != self.size || meta.modified().ok() != Some(*modified) {
             return Err(changed());
         }
         Ok(())
@@ -227,6 +257,8 @@ impl Archive {
                 let total = self.files.iter().map(|f| f.size).sum();
                 sz.read_notes(selected, total, progress, &mut visit)
             }
+            // Заметки папки мастер читает сам.
+            Backend::Folder(_) => Ok(()),
         }
     }
 
@@ -240,6 +272,7 @@ impl Archive {
         let result = match &mut self.backend {
             Backend::Zip(zip) => zip.extract(plan, root, progress),
             Backend::SevenZ(sz) => sz.extract(plan, root, progress),
+            Backend::Folder(folder) => folder.extract(plan, root, progress),
         };
         // Подмену сообщаем и вместо ошибки распаковки: она лишь её следствие.
         match &result {
@@ -278,7 +311,12 @@ fn detect_format(path: &Path, head: &[u8]) -> Result<Detected> {
         return Ok(Detected::Zip);
     }
     if head.starts_with(b"MZ") || head.starts_with(b"\x7FELF") {
-        return Err(unsupported("самораспаковывающийся архив или программа"));
+        return Err(Error::new(
+            "ARCHIVE_SELF_EXTRACTING",
+            "Это программа или самораспаковывающийся архив",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            "Runekeeper не запускает программы. Распакуйте архив сами и импортируйте папку",
+        ));
     }
     // Продолжение многотомного архива (`.002`, `.z02`, `.r00` и т.п.) не имеет заголовка в начале.
     if let Some(err) = check_continuation_volume(path) {
@@ -402,9 +440,9 @@ fn validate_entries(
         if entry.is_link_or_special {
             return Err(Error::new(
                 "ARCHIVE_LINK",
-                "В архиве есть ссылка или специальный файл",
+                "В источнике есть ссылка или специальный файл",
                 path,
-                "Такие архивы не импортируются. Найдите версию мода без ссылок",
+                "Такие источники не импортируются. Найдите версию мода без ссылок",
             ));
         }
         if entry.encrypted {
@@ -631,7 +669,7 @@ pub(super) fn too_large(detail: String) -> Error {
 pub(crate) fn changed() -> Error {
     Error::new(
         "ARCHIVE_CHANGED",
-        "Архив изменился после предпросмотра",
+        "Источник изменился после предпросмотра",
         "",
         "Откройте предпросмотр ещё раз",
     )

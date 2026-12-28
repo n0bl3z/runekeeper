@@ -27,7 +27,7 @@ const click =
 /** Мастер большого мода до нужного шага: 1 — состав, 2 — требования, 3 — предпросмотр. */
 const wizard = (steps) => async (page) => {
   await click('Импортировать большой мод')(page);
-  await click('Выбрать ZIP', 'menuitem')(page);
+  await click('Выбрать архив мода', 'menuitem')(page);
   await page.getByLabel('Точная версия релиза').fill('2.0');
   await page.getByLabel('Вариант автора').selectOption({ index: 1 });
   const next = click('Далее');
@@ -121,6 +121,16 @@ const screens = [
       await page.getByText('Пересечения с профилем').waitFor();
     },
   ],
+  [
+    'dialog-import-folder',
+    '#/browse',
+    async (page) => {
+      await click('Локальные', 'tab')(page);
+      await click('Выбрать папку')(page);
+      await page.getByLabel('Папка с файлами игры').selectOption('Обычный');
+      await page.getByText('Пересечения с профилем').waitFor();
+    },
+  ],
   ['overhaul-source', '#/mods', wizard(0)],
   ['overhaul-parts', '#/mods', wizard(1)],
   ['overhaul-needs', '#/mods', wizard(2)],
@@ -139,6 +149,44 @@ const screens = [
   ['profile-overhaul', '#/profiles/dusk'],
   ['profile-overhaul-import-only', '#/profiles/crown'],
   ['profile-overhaul-settings', '#/profiles/dusk', click('Настройки', 'tab')],
+  [
+    'profile-overhaul-edit',
+    '#/profiles/dusk',
+    async (page) => {
+      await click('Настройки', 'tab')(page);
+      await page.getByLabel('Значение ui.hints').selectOption({ index: 1 });
+      await page.getByRole('button', { name: 'Сохранить настройки' }).scrollIntoViewIfNeeded();
+    },
+  ],
+  [
+    'dialog-recipe',
+    '#/mods',
+    async (page) => {
+      await click('Импортировать большой мод')(page);
+      await click('Рецепт из файла…', 'menuitem')(page);
+      await page.getByText('Не проверен').first().waitFor();
+    },
+  ],
+  [
+    'dialog-recipe-wizard',
+    '#/mods',
+    async (page) => {
+      await wizard(0)(page);
+      await click('Рецепт из файла…')(page);
+      await page.getByText('написан для выбранного источника').waitFor();
+      await page.getByRole('heading', { name: 'Правила настроек' }).scrollIntoViewIfNeeded();
+    },
+  ],
+  [
+    'overhaul-recipe-chosen',
+    '#/mods',
+    async (page) => {
+      await wizard(0)(page);
+      await click('Рецепт из файла…')(page);
+      await click('Сохранить рецепт')(page);
+      await page.getByText('Рецепт задаёт состав').waitFor();
+    },
+  ],
   ['doctor-overhaul', '#/doctor/crown'],
   ['dialog-launch-overhaul', '#/profiles/crown', click('Играть')],
   [

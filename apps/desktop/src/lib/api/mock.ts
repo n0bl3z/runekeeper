@@ -31,6 +31,7 @@ import {
   type TaskProgress,
   type Integrity,
   type Leftover,
+  type RecipePreview,
 } from './types';
 
 /** Состояния, которые можно открыть адресом ?demo=… или из Настроек. */
@@ -65,6 +66,7 @@ const available: Feature[] = [
   'logs',
   'rollback',
   'report',
+  'folderImport',
 ];
 
 const installations: Installation[] = [
@@ -362,6 +364,7 @@ const catalog: DemoMod[] = (
         label: mod.version,
         installedAt: mod.updatedAt,
         managed: kind === 'overhaul',
+        folder: false,
         addonTarget: kind === 'overhaul_addon' ? target : null,
       },
       ...(older[mod.id] ?? []).map((label) => ({
@@ -369,6 +372,7 @@ const catalog: DemoMod[] = (
         label,
         installedAt: ago(24 * 90),
         managed: false,
+        folder: false,
         addonTarget: null,
       })),
     ],
@@ -380,6 +384,7 @@ const sample: Archive = {
   id: 'demo-archive',
   suggestedName: 'Больше значков на карте',
   sizeBytes: 3.4 * MB,
+  format: 'seven_z',
   packageRoots: ['Обычный', 'Крупные значки', ''],
   nativeRoots: ['', 'Обычный', 'Крупные значки'],
   recommended: null,
@@ -758,6 +763,31 @@ const sourceReview: SourceReview = {
   saveHint: { file_name: 'GLASS.sl2', extensions: [], evidence: 'Glasswaste/profiles/normal.me3' },
 };
 
+/** Рецепт того же мода, который демо «открывает» из файла. */
+const recipe: RecipePreview = {
+  id: 'demo-recipe',
+  hash: source.hash,
+  provider: 'local',
+  modId: '0c0f8a14-5d1c-4f0e-9a57-31b2f0f7c9d2',
+  name: null,
+  version: '2.0',
+  recipeVersion: 3,
+  components: sourceReview.components,
+  needs: { ...sourceReview.needs, runtimes: ['steam_proton'], gamePatches: ['1.16'] },
+  rules: [
+    { file: 'Glasswaste/bin/glass.ini', key: 'online.enabled', values: [false], mandatory: true },
+    {
+      file: 'Glasswaste/bin/glass.ini',
+      key: 'combat.damage_scale',
+      values: [1, 1.5, 2],
+      mandatory: false,
+    },
+  ],
+  claims: 1,
+  current: null,
+  saved: false,
+};
+
 /** Замечания основы: код, уровень и подробность. Текст даёт словарь. */
 const baseIssues = (modIds: Id[], step: string | null): Issue[] =>
   (
@@ -807,6 +837,7 @@ function demoManifest(request: BuildRequest, version: string, modIds: Id[]): Bui
     excluded: [...source.excluded, 'Glasswaste/readme.txt'],
     excludedCount: 3,
     settings,
+    drift: [],
     needs: request.needs,
     saveHint: sourceReview.saveHint,
   };
@@ -835,6 +866,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
   let known = scenario === 'first-run' ? [] : installations;
   let nextId = 1;
   let draftPlan: BuildManifest | null = null;
+  let picksFolder = false;
   let sourceVersion = '';
   let nextChange: { id: Id; profileId: Id; mods: Profile['mods'] } | null = null;
   let nextRemoval: { id: Id; versionId: Id } | null = null;
@@ -921,6 +953,7 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
           label,
           installedAt: new Date().toISOString(),
           managed: false,
+          folder: false,
           addonTarget: null,
         },
       ],
@@ -1084,10 +1117,14 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         if (!mod) throw new BackendError('NOT_FOUND', `mod ${modId}`);
         return plan(mod, profileId);
       }),
-    pickArchive: () => reply(() => sample.id),
+    pickArchive: (folder) =>
+      reply(() => {
+        picksFolder = folder;
+        return sample.id;
+      }),
     async inspectArchive(_, onprogress) {
       await work('hashing', onprogress);
-      return reply(() => sample);
+      return reply(() => (picksFolder ? { ...sample, format: 'folder' } : sample));
     },
     previewInstall: (id, layout, modId, profileId) =>
       reply(() => plan(picked(modId ?? id, '', '1.0', layout), profileId)),
@@ -1499,6 +1536,28 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
         return profile.id;
       }),
     getOverhaul: (profileId) => reply(() => manifestOf(find(profileId))),
+    configureOverhaul: (profileId, overrides) =>
+      reply(() => {
+        const profile = find(profileId);
+        const old = manifestOf(profile)!;
+        const next = demoManifest(
+          { ...old, overrides, installationId: '', runtimeId: '' },
+          old.version,
+          [profile.overhaul!.modId],
+        );
+        touch(profile, 'settings-changed');
+        manifests[profileId] = { ...old, settings: next.settings };
+        return { changed: true, kept: false };
+      }),
+    pickRecipe: () => reply(() => recipe),
+    saveRecipe: () =>
+      reply(() => ({
+        id: recipe.id,
+        name: recipe.name,
+        version: recipe.version,
+        recipeVersion: recipe.recipeVersion,
+        origin: 'user' as const,
+      })),
     compareBases: (profileId, version) =>
       reply(() => {
         const ours = mods.filter((m) => m.id === find(profileId).overhaul?.modId);

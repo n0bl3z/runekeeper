@@ -6,6 +6,7 @@ mod core;
 mod engine;
 mod overhaul;
 mod play;
+mod recipes;
 mod settings;
 #[cfg(test)]
 mod tests;

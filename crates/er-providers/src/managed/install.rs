@@ -1,5 +1,7 @@
-use super::{InstallPlan, ManagedOverhaulManifest, io_error, stage::PREFIX};
-use crate::{archive::write_error, import};
+use super::{
+    InstallPlan, ManagedOverhaulManifest, configure::write_configs, io_error, stage::PREFIX,
+};
+use crate::import;
 use er_core::{
     Classification, Compatibility, ContentKind, Evidence, Mod, ModVersion, Profile, Provenance,
     Provider, Result, managed::invalid, now,
@@ -261,14 +263,7 @@ impl InstallPlan {
                 self.configs.values().map(|v| v.len() as u64).sum(),
             )?;
             let private = profile_dir.join("runtime-workspace");
-            for (relative, bytes) in self.configs {
-                let path = private.join(relative);
-                let error = |e| write_error(&path, &e);
-                fs::create_dir_all(path.parent().unwrap()).map_err(error)?;
-                let mut file = File::create_new(&path).map_err(error)?;
-                file.write_all(&bytes).map_err(error)?;
-                file.sync_all().map_err(error)?;
-            }
+            write_configs(&private, &self.configs)?;
             if reused {
                 db.save_profile(&profile).await
             } else {

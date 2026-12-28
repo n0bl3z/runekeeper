@@ -1,6 +1,7 @@
 <script lang="ts">
   import Badge from '../components/Badge.svelte';
   import BaseRow from '../components/BaseRow.svelte';
+  import BuildSettings from '../components/BuildSettings.svelte';
   import Button from '../components/Button.svelte';
   import Confirm from '../components/Confirm.svelte';
   import Cover from '../components/Cover.svelte';
@@ -8,7 +9,6 @@
   import LaunchDialog from '../components/LaunchDialog.svelte';
   import Loader from '../components/Loader.svelte';
   import Locked from '../components/Locked.svelte';
-  import ManifestView from '../components/ManifestView.svelte';
   import Menu, { type MenuItem } from '../components/Menu.svelte';
   import ModTable from '../components/ModTable.svelte';
   import Notice from '../components/Notice.svelte';
@@ -205,7 +205,10 @@
               {#if selected.overhaul}
                 <Loader load={() => backend.getOverhaul(selected.id)} rows={3}>
                   {#snippet children(manifest)}
-                    {#if manifest}<ManifestView {manifest} />
+                    {#if manifest}
+                      <Locked profileId={selected.id} quiet>
+                        <BuildSettings profileId={selected.id} {manifest} />
+                      </Locked>
                     {:else}<Notice>{t.overhaul.noManifest}</Notice>{/if}
                   {/snippet}
                 </Loader>

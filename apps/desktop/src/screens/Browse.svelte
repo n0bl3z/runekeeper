@@ -44,10 +44,10 @@
     picking = false;
   }
 
-  async function pick() {
+  async function pick(folder: boolean) {
     picking = true;
     try {
-      archive = await backend.pickArchive();
+      archive = await backend.pickArchive(folder);
     } catch (e) {
       app.fail(e);
     }
@@ -112,11 +112,18 @@
             icon={FolderOpen}
             feature="install"
             disabled={picking}
-            onclick={pick}
+            onclick={() => pick(false)}
           >
             {t.browse.pick}
           </Button>
-          <Button icon={Folder} feature="folderImport">{t.browse.pickFolder}</Button>
+          <Button
+            icon={Folder}
+            feature="folderImport"
+            disabled={picking}
+            onclick={() => pick(true)}
+          >
+            {t.browse.pickFolder}
+          </Button>
         </Empty>
       </section>
       <section class="card big row wrap">
@@ -239,7 +246,16 @@
   </div>
 </div>
 
-{#if archive}<ImportDialog id={archive} onclose={() => (archive = null)} />{/if}
+{#if archive}
+  <ImportDialog
+    id={archive}
+    onclose={() => (archive = null)}
+    onfolder={() => {
+      archive = null;
+      void pick(true);
+    }}
+  />
+{/if}
 {#if installing}<InstallDialog mod={installing} onclose={() => (installing = null)} />{/if}
 
 <style>

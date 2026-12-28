@@ -1,11 +1,21 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import type { BackendError } from '../lib/api/types';
   import { t } from '../lib/i18n';
   import { CircleX, RefreshCw } from '../lib/icons';
   import { errorText } from '../lib/text';
   import Button from './Button.svelte';
 
-  let { error, retry }: { error: BackendError; retry: () => void } = $props();
+  let {
+    error,
+    retry,
+    action,
+  }: {
+    error: BackendError;
+    retry: () => void;
+    /** Главное действие, если повтор не поможет. */
+    action?: Snippet;
+  } = $props();
   const text = $derived(errorText(error));
 </script>
 
@@ -18,7 +28,12 @@
       <summary>{t.errors.details}</summary>
       <code>{error.code}: {error.details}</code>
     </details>
-    <div><Button variant="primary" icon={RefreshCw} onclick={retry}>{t.common.retry}</Button></div>
+    <div class="row wrap">
+      {@render action?.()}
+      <Button variant={action ? undefined : 'primary'} icon={RefreshCw} onclick={retry}>
+        {t.common.retry}
+      </Button>
+    </div>
   </div>
 </div>
 

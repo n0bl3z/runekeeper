@@ -7,6 +7,7 @@
   import ErrorState from './components/ErrorState.svelte';
   import LogDialog from './components/LogDialog.svelte';
   import OverhaulDialog from './components/OverhaulDialog.svelte';
+  import RecipeDialog from './components/RecipeDialog.svelte';
   import SearchDialog from './components/SearchDialog.svelte';
   import SessionNotice from './components/SessionNotice.svelte';
   import Sidebar from './components/Sidebar.svelte';
@@ -118,6 +119,7 @@
     <OverhaulDialog id={app.importing} onclose={() => (app.importing = null)} />
   {/key}
 {/if}
+{#if app.recipe}<RecipeDialog picked={app.recipe} onclose={() => (app.recipe = null)} />{/if}
 {#if app.building}
   <BuildDialog mod={app.building} onclose={() => (app.building = null)} />
 {/if}

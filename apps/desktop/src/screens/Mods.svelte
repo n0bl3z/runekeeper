@@ -16,7 +16,7 @@
   import type { Id, OnProgress, Profile } from '../lib/api/types';
   import { app } from '../lib/app.svelte';
   import { t } from '../lib/i18n';
-  import { Folder, FolderOpen, Layers, Plus, Search } from '../lib/icons';
+  import { FileText, Folder, FolderOpen, Layers, Plus, Search } from '../lib/icons';
   import { href } from '../lib/router.svelte';
 
   type Filter = keyof typeof t.mods.filters;
@@ -74,6 +74,11 @@
       items={[
         { label: t.overhaul.pickZip, icon: FolderOpen, run: () => void app.pickOverhaul(false) },
         { label: t.overhaul.pickFolder, icon: Folder, run: () => void app.pickOverhaul(true) },
+        {
+          label: t.overhaul.recipe.open,
+          icon: FileText,
+          run: () => void app.pickRecipe().then((picked) => (app.recipe = picked)),
+        },
       ]}
     />
     <Button variant="primary" icon={Plus} href={href('browse')}>{t.mods.add}</Button>
