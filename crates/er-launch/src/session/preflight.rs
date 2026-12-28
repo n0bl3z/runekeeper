@@ -23,7 +23,7 @@ use crate::{
     ME3_VERSION, prepare_launch,
     saves::{
         GameProcessChecker, GameProcessState, IsolationReport, SaveAccountCandidate, SaveLocation,
-        SaveManager,
+        SaveManager, profile_save_name,
     },
 };
 
@@ -123,7 +123,7 @@ impl From<Issue> for Check {
             | "OVERHAUL_REQUIREMENT_UNKNOWN" => &[EditProfile],
             "EXTERNAL_CHANGE" => &[RefreshInstallations, EditProfile],
             "GAME_DIR_MODIFIED" => &[CleanGameFolder, Retry],
-            "EXTERNAL_SYNC_CONFLICT" => &[Retry],
+            "EXTERNAL_SYNC_CONFLICT" | "SAFE_MODE_CLOSING" => &[Retry],
             _ if issue.error.severity == Severity::Blocker => &[EditProfile, Retry],
             _ => &[],
         };
@@ -149,6 +149,8 @@ pub struct SessionPlan {
     pub backs_up_save: bool,
     /// `ER0000.sl2` будет скопирован в отдельный сейв профиля. Исходник не меняется.
     pub copies_vanilla_save: bool,
+    /// Только safe mode: имя сейва основного профиля, с которого начнётся тестовый.
+    pub copies_profile_save: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -220,6 +222,15 @@ impl Launcher {
             .find(|f| f.installation.id == profile.installation_id);
 
         let mut issues = Issues::default();
+        let mut main = None;
+        if let Some(run) = self.db.safe_mode_by_copy(profile.id).await? {
+            if run.closing {
+                issues.push(er_storage::closing_error(run.id));
+            }
+            if let Some(id) = run.source_profile_id {
+                main = Some(self.db.profile(id).await?);
+            }
+        }
         if let Some(base) = profile.overhaul {
             issues.extend(crate::input::overhaul_blockers(base));
         }
@@ -254,20 +265,21 @@ impl Launcher {
                     }
                 };
                 let account = if profile.overhaul.is_none() {
-                    self.check_save(request, &profile, game, runtime, &mut issues)?
+                    self.check_save(request, &profile, main.as_ref(), game, runtime, &mut issues)?
                 } else {
                     None
                 };
-                if let (Some(plan), Some((_, report))) = (&mut plan, &account) {
+                if let (Some(plan), Some((_, report, main_save))) = (&mut plan, &account) {
                     plan.save_name.clone_from(&report.target_save_name);
                     plan.copies_vanilla_save =
                         !report.target_exists && report.mode != ProfileMode::Vanilla;
-                    plan.copies_vanilla_save &= report.vanilla_exists;
+                    plan.copies_vanilla_save &= report.vanilla_exists && main_save.is_none();
+                    plan.copies_profile_save.clone_from(main_save);
                     plan.backs_up_save = report.target_exists || plan.copies_vanilla_save;
                 }
                 target = Some(Target {
                     game: game.clone(),
-                    account: account.map(|(account, _)| account),
+                    account: account.map(|(account, ..)| account),
                     profile,
                 });
             }
@@ -293,14 +305,17 @@ impl Launcher {
         Ok((result, target))
     }
 
+    /// `main` — основной профиль, если `profile` — его диагностическая копия. Третье поле ответа —
+    /// сейв основного профиля, с которого начнётся тестовый.
     fn check_save(
         &self,
         request: &LaunchRequest,
         profile: &Profile,
+        main: Option<&Profile>,
         game: &GameInstallation,
         runtime: &Runtime,
         issues: &mut Issues,
-    ) -> Result<Option<(SaveAccountCandidate, IsolationReport)>> {
+    ) -> Result<Option<(SaveAccountCandidate, IsolationReport, Option<String>)>> {
         let checker = self.process_checker();
         check_process(&checker, game, issues)?;
         let manager = SaveManager::new(&self.workspace, &self.db, checker);
@@ -350,7 +365,14 @@ impl Launcher {
                 return Ok(None);
             }
         };
+        let main_save = main
+            .filter(|main| !report.target_exists && main.mode == profile.mode)
+            .and_then(|main| profile_save_name(main).ok())
+            .filter(|name| account.save_dir().join(name).is_file());
         for mut warning in report.warnings.iter().cloned() {
+            if warning.code == "FIRST_COPY_FROM_VANILLA" && main_save.is_some() {
+                continue;
+            }
             // С незаконченной синхронизацией копию перед запуском сделать нельзя.
             if warning.code == "EXTERNAL_SYNC_CONFLICT" {
                 warning.severity = Severity::Blocker;
@@ -363,6 +385,15 @@ impl Launcher {
                 "Основного файла сохранения нет, остался только .bak",
                 format!("{}: {}", account.account_ref, report.companion_bak_name),
                 "Сделайте резервную копию и восстановите сейв из неё",
+            ));
+        } else if let Some(name) = &main_save
+            && !request.confirm_first_copy
+        {
+            issues.push(Error::new(
+                "FIRST_COPY_CONFIRMATION",
+                "Для проверки будет создана копия сохранения основного профиля",
+                format!("{name} -> {}", report.target_save_name),
+                "Подтвердите копирование. Сохранение основного профиля не изменится",
             ));
         } else if !report.target_exists
             && report.vanilla_exists
@@ -390,7 +421,7 @@ impl Launcher {
                 issues.push(e);
             }
         }
-        Ok(Some((account, report)))
+        Ok(Some((account, report, main_save)))
     }
 }
 
@@ -570,6 +601,7 @@ fn vanilla_plan(
         save_name: String::new(),
         backs_up_save: false,
         copies_vanilla_save: false,
+        copies_profile_save: None,
     })
 }
 
@@ -621,6 +653,7 @@ async fn modded_plan(
         save_name: plan.savefile,
         backs_up_save: false,
         copies_vanilla_save: false,
+        copies_profile_save: None,
     }))
 }
 

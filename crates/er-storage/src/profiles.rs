@@ -1,15 +1,20 @@
 //! Атомарные правки профиля, зависимости, поиск конфликтов и данные для UI.
 use er_core::{
-    ActiveFile, ActiveMod, ContentKind, Dependency, Error, Issue, OverhaulBase, Profile,
-    ProfileKind, Result, addon_issue, analyze, base_conflict,
+    ActiveFile, ActiveMod, ContentKind, Dependency, DependencyPlan, Error, Issue, LibraryVersion,
+    OverhaulBase, Profile, ProfileKind, Result, addon_issue, analyze_for_game, base_conflict,
+    dependents, library_dependents, resolve,
 };
+use std::collections::HashMap;
+
 use serde::Serialize;
-use sqlx::{QueryBuilder, Sqlite, Transaction};
+use sqlx::{QueryBuilder, Sqlite, Transaction, sqlite::SqliteRow};
 use uuid::Uuid;
 
 use crate::{
     Storage,
-    db::{db_error, find_profile, get, hash, load_profile, not_found, parse, write_profile},
+    db::{
+        bad_data, db_error, find_profile, get, hash, load_profile, not_found, parse, write_profile,
+    },
 };
 
 /// Что из версии мода передаётся ME3.
@@ -96,6 +101,7 @@ impl Storage {
 
     /// Заменяет все зависимости версии.
     pub async fn set_dependencies(&self, version_id: Uuid, items: &[Dependency]) -> Result<()> {
+        items.iter().try_for_each(Dependency::validate)?;
         let mut tx = self.write().await?;
         sqlx::query("DELETE FROM dependencies WHERE version_id = ?")
             .bind(version_id)
@@ -105,7 +111,8 @@ impl Storage {
         for item in items {
             sqlx::query(
                 "INSERT INTO dependencies (version_id, relation, required_mod_ref,
-                    required_mod_id, version_label, evidence) VALUES (?, ?, ?, ?, ?, ?)",
+                    required_mod_id, version_label, evidence, version_range, conditions_json)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(version_id)
             .bind(item.relation.as_str())
@@ -113,6 +120,11 @@ impl Storage {
             .bind(item.mod_id)
             .bind(&item.version_label)
             .bind(item.evidence.as_str())
+            .bind(&item.version_range)
+            .bind(
+                (!item.conditions.is_empty())
+                    .then(|| serde_json::json!(item.conditions).to_string()),
+            )
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
@@ -130,6 +142,32 @@ impl Storage {
     pub async fn analyze_profile(&self, profile: &Profile) -> Result<Vec<Issue>> {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         analyze_in(&mut tx, profile).await
+    }
+
+    /// План зависимостей. Ничего не меняет: шаги выполняет пользователь обычными командами.
+    pub async fn resolve_dependencies(&self, profile: &Profile) -> Result<DependencyPlan> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let game = game_version(&mut tx, profile.installation_id).await?;
+        Ok(resolve(profile, &library(&mut tx).await?, game.as_deref()))
+    }
+
+    /// Кого затронет выключение мода или удаление его из профиля. Показать до изменения.
+    pub async fn disable_impact(&self, profile_id: Uuid, mod_id: Uuid) -> Result<Vec<Issue>> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let profile = find_profile(&mut tx, profile_id).await?;
+        let game = game_version(&mut tx, profile.installation_id).await?;
+        let mods = active_mods(&library(&mut tx).await?, &profile);
+        // Выключенный мод уже никому не помогает.
+        if mods.iter().all(|m| m.mod_id != mod_id) {
+            return Ok(vec![]);
+        }
+        Ok(dependents(&mods, mod_id, game.as_deref()))
+    }
+
+    /// Какие моды библиотеки останутся без нужной версии. Показать до `remove_version`.
+    pub async fn removal_impact(&self, version_id: Uuid) -> Result<Vec<Issue>> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        Ok(library_dependents(&library(&mut tx).await?, version_id))
     }
 
     pub async fn load_points(&self, version_id: Uuid) -> Result<LoadPoints> {
@@ -151,12 +189,14 @@ impl Storage {
         Ok(LoadPoints { package, natives })
     }
 
+    /// Профили пользователя, без диагностических копий safe mode.
     pub async fn profile_views(&self) -> Result<Vec<ProfileView>> {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         let rows = sqlx::query(
             "SELECT p.*, e.version AS engine_version,
                 strftime('%Y-%m-%dT%H:%M:%SZ', p.updated_at, 'unixepoch') AS updated
              FROM profiles p LEFT JOIN engine_versions e ON e.id = p.engine_version_id
+             WHERE p.id NOT IN (SELECT copy_profile_id FROM safe_mode_runs)
              ORDER BY p.name, p.id",
         )
         .fetch_all(&mut *tx)
@@ -231,15 +271,83 @@ async fn dependencies(
         .await
         .map_err(db_error)?
         .iter()
-        .map(|row| {
-            Ok(Dependency {
-                name: get(row, "required_mod_ref")?,
-                mod_id: get(row, "required_mod_id")?,
+        .map(dependency)
+        .collect()
+}
+
+fn dependency(row: &SqliteRow) -> Result<Dependency> {
+    let conditions = get::<Option<&str>>(row, "conditions_json")?;
+    Ok(Dependency {
+        name: get(row, "required_mod_ref")?,
+        mod_id: get(row, "required_mod_id")?,
+        version_label: get(row, "version_label")?,
+        version_range: get(row, "version_range")?,
+        conditions: serde_json::from_str(conditions.unwrap_or("[]"))
+            .map_err(|e| bad_data("conditions_json", e))?,
+        relation: parse(row, "relation")?,
+        evidence: parse(row, "evidence")?,
+    })
+}
+
+pub(crate) async fn game_version(
+    tx: &mut Transaction<'_, Sqlite>,
+    installation_id: Uuid,
+) -> Result<Option<String>> {
+    sqlx::query_scalar("SELECT version FROM installations WHERE id = ?")
+        .bind(installation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map(Option::flatten)
+        .map_err(db_error)
+}
+
+/// Все установленные версии с их зависимостями, от старых к новым.
+pub(crate) async fn library(tx: &mut Transaction<'_, Sqlite>) -> Result<Vec<LibraryVersion>> {
+    let mut rules = HashMap::<Uuid, Vec<Dependency>>::new();
+    for row in &sqlx::query("SELECT * FROM dependencies")
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_error)?
+    {
+        rules
+            .entry(get(row, "version_id")?)
+            .or_default()
+            .push(dependency(row)?);
+    }
+    sqlx::query(
+        "SELECT v.id, v.mod_id, v.version_label, v.compatibility, v.addon_target_json,
+            m.name, m.content_kind
+         FROM mod_versions v JOIN mods m ON m.id = v.mod_id ORDER BY v.installed_at, v.rowid",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_error)?
+    .iter()
+    .map(|row| {
+        let version_id = get(row, "id")?;
+        Ok(LibraryVersion {
+            item: ActiveMod {
+                mod_id: get(row, "mod_id")?,
+                name: get(row, "name")?,
                 version_label: get(row, "version_label")?,
-                relation: parse(row, "relation")?,
-                evidence: parse(row, "evidence")?,
-            })
+                dependencies: rules.remove(&version_id).unwrap_or_default(),
+            },
+            version_id,
+            kind: parse(row, "content_kind")?,
+            compatibility: parse(row, "compatibility")?,
+            target: crate::overhaul::target(row)?,
         })
+    })
+    .collect()
+}
+
+/// Включённые моды профиля вместе с основой, в порядке загрузки.
+pub(crate) fn active_mods(library: &[LibraryVersion], profile: &Profile) -> Vec<ActiveMod> {
+    let find = |id| library.iter().find(|v| v.version_id == id);
+    let active = profile.active_versions();
+    active
+        .filter_map(|(_, id)| find(id))
+        .map(|v| v.item.clone())
         .collect()
 }
 
@@ -336,6 +444,7 @@ pub(crate) async fn analyze_in(
     if managed {
         files = er_core::managed::active_files(&profile.settings["managed"], files)?;
     }
-    issues.extend(analyze(&mods, files));
+    let game = game_version(tx, profile.installation_id).await?;
+    issues.extend(analyze_for_game(&mods, files, game.as_deref()));
     Ok(issues)
 }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{Dependency, Error, Evidence, FileRole, Relation, Severity, Sha256};
+use crate::{Dependency, Error, FileRole, Severity, Sha256};
 
 /// Замечание к профилю. `error.detail` — файл или мод, о котором идёт речь.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -49,64 +49,20 @@ pub struct ActiveFile {
 
 /// `mods` — в порядке загрузки. Из файлов учитываются роли package, native и proxy.
 /// Пустой ответ значит «известных конфликтов нет», а не «сборка совместима».
-pub fn analyze(mods: &[ActiveMod], mut files: Vec<ActiveFile>) -> Vec<Issue> {
-    files.sort_unstable_by(|a, b| (&a.normalized_key, a.order).cmp(&(&b.normalized_key, b.order)));
-    let mut issues = dependencies(mods);
-    issues.extend(overwrites(mods, &files));
-    issues.extend(dlls(mods, &files));
-    issues
+pub fn analyze(mods: &[ActiveMod], files: Vec<ActiveFile>) -> Vec<Issue> {
+    analyze_for_game(mods, files, None)
 }
 
-fn dependencies(mods: &[ActiveMod]) -> Vec<Issue> {
-    let mut issues = Vec::new();
-    for item in mods {
-        for rule in &item.dependencies {
-            let target = mods.iter().find(|m| Some(m.mod_id) == rule.mod_id);
-            let version_fits = target.is_some_and(|m| {
-                let label = rule.version_label.as_ref();
-                label.is_none_or(|label| *label == m.version_label)
-            });
-            let mut error = match (rule.relation, target) {
-                (Relation::Incompatible, _) if version_fits => Error::new(
-                    "INCOMPATIBLE_MODS",
-                    "Моды объявлены несовместимыми",
-                    &rule.name,
-                    "Отключите один из этих модов",
-                ),
-                (Relation::Incompatible, _) => continue,
-                (_, None) => Error::new(
-                    "MISSING_DEPENDENCY",
-                    "Нужный мод не установлен или выключен",
-                    &rule.name,
-                    "Установите этот мод, добавьте его в профиль и включите",
-                ),
-                (_, Some(found)) if !version_fits => Error::new(
-                    "INCOMPATIBLE_VERSION",
-                    "Включена не та версия нужного мода",
-                    format!(
-                        "{}: нужна {}, включена {}",
-                        rule.name,
-                        rule.version_label.as_deref().unwrap_or_default(),
-                        found.version_label
-                    ),
-                    "Выберите в профиле указанную версию",
-                ),
-                _ => continue,
-            };
-            if rule.relation == Relation::Optional || rule.evidence == Evidence::Heuristic {
-                error.severity = Severity::Warning;
-            }
-            issues.push(Issue {
-                error,
-                mod_ids: [Some(item), target]
-                    .into_iter()
-                    .flatten()
-                    .map(|m| m.mod_id)
-                    .collect(),
-                files: vec![],
-            });
-        }
-    }
+/// `game` — FILEVERSION игры. Без неё условия на версию игры остаются непроверенными.
+pub fn analyze_for_game(
+    mods: &[ActiveMod],
+    mut files: Vec<ActiveFile>,
+    game: Option<&str>,
+) -> Vec<Issue> {
+    files.sort_unstable_by(|a, b| (&a.normalized_key, a.order).cmp(&(&b.normalized_key, b.order)));
+    let mut issues = crate::dependency::dependency_issues(mods, game);
+    issues.extend(overwrites(mods, &files));
+    issues.extend(dlls(mods, &files));
     issues
 }
 
