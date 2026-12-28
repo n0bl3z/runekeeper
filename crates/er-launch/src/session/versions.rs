@@ -12,6 +12,7 @@ use er_storage::{
     GameRevision, Workspace, check_dir_chain, is_safe_dir, remove_dir_bounded, verify_files,
 };
 use serde::Serialize;
+use std::io::Write as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -644,9 +645,10 @@ pub(super) fn copy_configs(
             }
             let path = stage.join(name);
             fs::create_dir_all(path.parent().unwrap()).map_err(invalid)?;
-            fs::copy(from.join(name), &path).map_err(invalid)?;
-            fs::File::open(&path)
-                .and_then(|f| f.sync_all())
+            // Не `fs::copy` с открытием на чтение: Windows не сбрасывает на диск такой дескриптор.
+            let data = fs::read(from.join(name)).map_err(invalid)?;
+            fs::File::create_new(&path)
+                .and_then(|mut f| f.write_all(&data).and_then(|()| f.sync_all()))
                 .map_err(invalid)?;
             if !private_matches(&stage, name, hash) {
                 return Err(unavailable(name));
