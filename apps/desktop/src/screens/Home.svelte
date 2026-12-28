@@ -357,7 +357,7 @@
   }
   .strip {
     display: grid;
-    grid-template-columns: 1.25fr 1fr 1.25fr 0.8fr;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 1.25fr) auto;
     gap: var(--s5);
     padding: 12px 20px 14px;
   }
@@ -374,15 +374,19 @@
   }
   .stats {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: var(--s4);
   }
   .stat {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--s4);
     min-height: 88px;
     padding: 12px 20px;
+  }
+  .stat .grow {
+    min-width: min-content;
   }
   .stat:hover {
     border-color: var(--line-strong);
@@ -400,7 +404,7 @@
   }
   .panels {
     display: grid;
-    grid-template-columns: 1.35fr 1fr;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
     gap: var(--s4);
   }
   .panel header {

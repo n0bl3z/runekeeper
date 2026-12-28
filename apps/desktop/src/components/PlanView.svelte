@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import type { Id, InstallPlan } from '../lib/api/types';
+  import type { FileKind, Id, InstallPlan } from '../lib/api/types';
   import { app } from '../lib/app.svelte';
   import { t } from '../lib/i18n';
   import { issueText } from '../lib/text';
@@ -9,40 +9,57 @@
 
   /** Состав архива и пересечения с профилем. children — соседний столбец. */
   let { plan, modId, children }: { plan: InstallPlan; modId: Id; children?: Snippet } = $props();
+  const groups = $derived(
+    (Object.keys(t.install.roles) as FileKind[]).flatMap((role) => {
+      const total = plan.counts[role];
+      return total ? [{ role, total, items: plan.items.filter((i) => i.role === role) }] : [];
+    }),
+  );
+  /** Большой список сначала показывает только виды файлов. */
+  const open = $derived(plan.total <= 20);
   const others = (ids: Id[]) =>
     ids.filter((id) => id !== modId).map((id) => app.mod(id)?.name ?? id);
 </script>
 
-<div class="card scroll">
-  <table class="small">
-    <thead>
-      <tr>
-        <th>{t.install.file}</th>
-        <th class="role">{t.install.role}</th>
-        <th>{t.install.target}</th>
-      </tr>
-    </thead>
-    <tbody>
-      {#each plan.items as item (item.source)}
-        <tr>
-          <td><code>{item.source}</code></td>
-          <td>{t.install.roles[item.role]}</td>
-          <td class="muted">
-            {#if item.target}<code>{item.target}</code>
-            {:else if item.role === 'proxy'}<span class="warning">{t.install.proxy}</span>
-            {:else}{t.install.skipped}{/if}
-          </td>
-        </tr>
-      {/each}
-      {#if plan.total > plan.items.length}
-        <tr>
-          <td colspan="3" class="muted">{t.install.more(plan.total - plan.items.length)}</td>
-        </tr>
-      {/if}
-    </tbody>
-  </table>
-</div>
-{#if plan.items.some((i) => i.role === 'native' || i.role === 'proxy')}
+{#if groups.length}
+  <div class="card">
+    {#each groups as group (group.role)}
+      <details class="small" {open}>
+        <summary><strong>{t.install.roles[group.role]}</strong>: {group.total}</summary>
+        <div class="scroll">
+          <table>
+            <thead class="sr-only">
+              <tr>
+                <th>{t.install.file}</th>
+                <th>{t.install.target}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each group.items as item (item.source)}
+                <tr>
+                  <td><code>{item.source}</code></td>
+                  <td class="muted">
+                    {#if item.target}<code>{item.target}</code>
+                    {:else if item.role === 'proxy'}<span class="warning">{t.install.proxy}</span>
+                    {:else}{t.install.skipped}{/if}
+                  </td>
+                </tr>
+              {/each}
+              {#if group.total > group.items.length}
+                <tr>
+                  <td colspan="2" class="muted">
+                    {t.install.more(group.total - group.items.length)}
+                  </td>
+                </tr>
+              {/if}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    {/each}
+  </div>
+{/if}
+{#if plan.items.some((i) => i.target && ['native', 'proxy', 'loader'].includes(i.role))}
   <Notice tone="warning">{t.install.dll}</Notice>
 {/if}
 {#each plan.warnings.filter((w) => w.code !== 'NATIVE_DLL') as warning (warning.id)}
@@ -74,21 +91,20 @@
     width: 100%;
     border-spacing: 0;
   }
-  th,
   td {
+    width: 50%;
     padding: 9px var(--s3);
     text-align: left;
     vertical-align: top;
+    border-top: 1px solid var(--line);
+    overflow-wrap: anywhere;
   }
-  th {
-    color: var(--text-2);
-    font-weight: 500;
-  }
-  td {
+  details + details {
     border-top: 1px solid var(--line);
   }
-  .role {
-    width: 130px;
+  summary {
+    padding: 10px var(--s3);
+    cursor: pointer;
   }
   .two {
     display: grid;

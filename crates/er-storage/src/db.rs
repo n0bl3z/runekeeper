@@ -281,71 +281,8 @@ impl Storage {
         files: &[ModFile],
         profile: Option<&Profile>,
     ) -> Result<()> {
-        version.validate()?;
-        let keys = index_files(files)?;
-        let mut rows = Vec::with_capacity(files.len());
-        for (file, key) in files.iter().zip(keys) {
-            let size = i64::try_from(file.size)
-                .map_err(|_| bad_data("size", format!("{}: {}", file.managed_path, file.size)))?;
-            rows.push((file, key, size));
-        }
-
         let mut tx = self.write().await?;
-        if let Some(item) = new_mod {
-            item.validate()?;
-            sqlx::query(
-                "INSERT INTO mods (id, name, author, provider, provider_game, provider_mod_id,
-                    source_url, created_at, content_kind, classification_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(item.id)
-            .bind(&item.name)
-            .bind(&item.author)
-            .bind(item.provider.as_str())
-            .bind(&item.provider_game)
-            .bind(&item.provider_mod_id)
-            .bind(&item.source_url)
-            .bind(item.created_at)
-            .bind(item.classification.content_kind.as_str())
-            .bind(provenance_json(&item.classification))
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        }
-        sqlx::query(
-            "INSERT INTO mod_versions (id, mod_id, version_label, provider_file_id, archive_hash,
-                manifest, installed_at, compatibility) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(version.id)
-        .bind(version.mod_id)
-        .bind(&version.version_label)
-        .bind(&version.provider_file_id)
-        .bind(hash_blob(&version.archive_hash))
-        .bind(version.manifest.to_string())
-        .bind(version.installed_at)
-        .bind(version.compatibility.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-        // 7 параметров на строку при лимите SQLite 32766.
-        for chunk in rows.chunks(1000) {
-            QueryBuilder::<Sqlite>::new(
-                "INSERT INTO mod_files (version_id, original_path, managed_path, normalized_key,
-                    content_hash, size, role) ",
-            )
-            .push_values(chunk, |mut row, (file, key, size)| {
-                row.push_bind(version.id)
-                    .push_bind(&file.original_path)
-                    .push_bind(&file.managed_path)
-                    .push_bind(key)
-                    .push_bind(file.content_hash.0.to_vec())
-                    .push_bind(size)
-                    .push_bind(file.role.as_str());
-            })
-            .build()
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        }
+        insert_version(&mut tx, new_mod, version, files).await?;
         if let Some(profile) = profile {
             if profile.overhaul.map(|b| (b.mod_id, b.version_id))
                 != Some((version.mod_id, version.id))
@@ -357,6 +294,14 @@ impl Storage {
         tx.commit().await.map_err(db_error)
     }
 
+    /// Несколько новых модов одной транзакцией: в библиотеке окажутся все или ни одного.
+    pub async fn add_mods(&self, items: &[(Mod, ModVersion, Vec<ModFile>)]) -> Result<()> {
+        let mut tx = self.write().await?;
+        for (item, version, files) in items {
+            insert_version(&mut tx, Some(item), version, files).await?;
+        }
+        tx.commit().await.map_err(db_error)
+    }
     pub async fn mods(&self) -> Result<Vec<Mod>> {
         sqlx::query("SELECT * FROM mods ORDER BY name, id")
             .fetch_all(&self.pool)
@@ -895,4 +840,78 @@ pub(crate) async fn insert_snapshot(
     .await
     .map_err(db_error)?;
     Ok(snapshot)
+}
+
+/// Версия и индекс её файлов. `new_mod` нужен, если мода ещё нет в библиотеке.
+async fn insert_version(
+    tx: &mut Transaction<'static, Sqlite>,
+    new_mod: Option<&Mod>,
+    version: &ModVersion,
+    files: &[ModFile],
+) -> Result<()> {
+    version.validate()?;
+    let keys = index_files(files)?;
+    let mut rows = Vec::with_capacity(files.len());
+    for (file, key) in files.iter().zip(keys) {
+        let size = i64::try_from(file.size)
+            .map_err(|_| bad_data("size", format!("{}: {}", file.managed_path, file.size)))?;
+        rows.push((file, key, size));
+    }
+
+    if let Some(item) = new_mod {
+        item.validate()?;
+        sqlx::query(
+                "INSERT INTO mods (id, name, author, provider, provider_game, provider_mod_id,
+                    source_url, created_at, content_kind, classification_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(item.id)
+            .bind(&item.name)
+            .bind(&item.author)
+            .bind(item.provider.as_str())
+            .bind(&item.provider_game)
+            .bind(&item.provider_mod_id)
+            .bind(&item.source_url)
+            .bind(item.created_at)
+            .bind(item.classification.content_kind.as_str())
+            .bind(provenance_json(&item.classification))
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+    }
+    sqlx::query(
+        "INSERT INTO mod_versions (id, mod_id, version_label, provider_file_id, archive_hash,
+                manifest, installed_at, compatibility) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(version.id)
+    .bind(version.mod_id)
+    .bind(&version.version_label)
+    .bind(&version.provider_file_id)
+    .bind(hash_blob(&version.archive_hash))
+    .bind(version.manifest.to_string())
+    .bind(version.installed_at)
+    .bind(version.compatibility.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    // 7 параметров на строку при лимите SQLite 32766.
+    for chunk in rows.chunks(1000) {
+        QueryBuilder::<Sqlite>::new(
+            "INSERT INTO mod_files (version_id, original_path, managed_path, normalized_key,
+                    content_hash, size, role) ",
+        )
+        .push_values(chunk, |mut row, (file, key, size)| {
+            row.push_bind(version.id)
+                .push_bind(&file.original_path)
+                .push_bind(&file.managed_path)
+                .push_bind(key)
+                .push_bind(file.content_hash.0.to_vec())
+                .push_bind(size)
+                .push_bind(file.role.as_str());
+        })
+        .build()
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    }
+    Ok(())
 }

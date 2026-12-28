@@ -24,7 +24,8 @@ use uuid::Uuid;
 
 use crate::{
     archive::{Archive, ArchiveEntry, ArchiveFormat, Limits, Progress, changed, write_error},
-    layout::{Layout, LayoutChoice, Roots},
+    layout::{FileHint, Layout, LayoutChoice, Roots, layout, optional_kind, role},
+    split::{self, Split},
 };
 
 const PREFIX: &str = "import-";
@@ -57,12 +58,24 @@ pub struct ImportPreview {
     pub recommended: Option<Layout>,
     /// Версии, уже установленные из этого архива.
     pub installed: Vec<ModVersion>,
+    /// Журналы, копии, дампы и другие загрузчики: по умолчанию не ставятся.
+    pub optional: Vec<FileHint>,
+    /// В папке несколько независимых модов.
+    pub split: Option<Split>,
 }
 
 impl ImportPreview {
     /// Файлы, роли и предупреждения для выбранных папок.
     pub fn layout(&self, choice: &LayoutChoice) -> Result<Layout> {
-        Roots::find(&self.entries).layout(&self.entries, choice)
+        layout(&self.entries, choice)
+    }
+
+    /// Раскладка одного мода из набора файлов, который собрал человек.
+    pub fn split_layout(&self, files: &[String]) -> Result<Layout> {
+        layout(
+            &self.entries,
+            &split::choice(files.iter().cloned().collect())?,
+        )
     }
 }
 
@@ -110,7 +123,14 @@ pub async fn preview(
         _ => path.file_stem(),
     };
     let name = name.unwrap_or_default().to_string_lossy();
+    let optional = archive.files.iter().map(|f| f.path.as_str());
+    let optional = optional.filter(|p| optional_kind(p).is_some());
     Ok(ImportPreview {
+        optional: optional.map(|p| FileHint::new(p, role(p))).collect(),
+        // Архив — это один мод со всеми своими DLL, папка может быть общей.
+        split: (archive.format == ArchiveFormat::Folder)
+            .then(|| split::suggest(&archive.files, &name))
+            .flatten(),
         format: archive.format,
         archive_hash: archive.hash,
         archive_size: archive.size,
@@ -169,7 +189,6 @@ pub async fn import(
         manifest: json!({
             "schema_version": 1,
             "source_file": source.to_string_lossy(),
-            "layout": request.layout,
         }),
         installed_at: now(),
         compatibility: Compatibility::Unknown,
@@ -181,6 +200,9 @@ pub async fn import(
         return Err(changed());
     }
     version.manifest["format"] = json!(archive.format);
+    let mut choice = request.layout;
+    choice.normalize(&archive.files);
+    version.manifest["layout"] = json!(choice);
     let same = db.versions_by_archive(archive.hash).await?;
     let repair = same
         .into_iter()
@@ -204,7 +226,7 @@ pub async fn import(
     if repair.is_none() && new_mod.is_none() {
         check_existing(db, &version).await?;
     }
-    let layout = Roots::find(&archive.files).layout(&archive.files, &request.layout)?;
+    let layout = layout(&archive.files, &choice)?;
 
     let staging = workspace.staging_dir();
     let job = staging.join(format!("{PREFIX}{mod_id}_{version_id}"));
@@ -218,26 +240,9 @@ pub async fn import(
         blocking(move || {
             let _lock = lock; // держим, даже если future сбросили
             ensure_space(&staging, layout.total_size.saturating_add(limits.min_free))?;
-            let content = job.join(CONTENT);
-            fs::create_dir_all(&content).map_err(|e| write_error(&content, &e))?;
-            sync_dir(&staging)?;
-            let hashes = archive.extract(&layout.files, &content, &mut progress)?;
-            let mut files: Vec<_> = layout
-                .files
-                .into_iter()
-                .zip(hashes)
-                .map(|(file, content_hash)| ModFile {
-                    original_path: file.original_path,
-                    managed_path: file.managed_path,
-                    content_hash,
-                    size: file.size,
-                    role: file.role,
-                })
-                .collect();
-            mark_recipe_proxies(&content, &mut files)?;
-            sync_tree(&content, &files)?;
+            let files = unpack(&mut archive, layout, &job, &mut progress)?;
             if !repairing {
-                publish(&content, &target)?;
+                publish(&job.join(CONTENT), &target)?;
             }
             Ok(files)
         })
@@ -262,6 +267,184 @@ pub async fn import(
         (Ok(()), _) | (Err(_), Ok(true)) => Ok(Outcome::Installed(version)),
         (Err(error), _) => Err(error),
     }
+}
+
+/// Один мод из общей папки: название и файлы, которые собрал человек.
+#[derive(Clone, Debug)]
+pub struct ImportedMod {
+    pub name: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModsRequest {
+    pub archive: PathBuf,
+    /// Из предпросмотра, как в `ImportRequest`.
+    pub archive_hash: Sha256,
+    pub version_label: String,
+    pub mods: Vec<ImportedMod>,
+}
+
+/// Ставит несколько новых модов из одного источника: либо все, либо ни одного.
+/// Каждый мод ведёт свой журнал в staging, а точка фиксации у всех одна — запись в БД.
+pub async fn import_mods(
+    workspace: &Workspace,
+    db: &Storage,
+    request: ModsRequest,
+    limits: Limits,
+    progress: impl FnMut(Progress) -> ControlFlow<()> + Send + 'static,
+) -> Result<Vec<Outcome>> {
+    let lock = Arc::new(lock(workspace)?);
+    clean_locked(workspace, db).await?;
+    let source_file = request.archive.file_name().unwrap_or_default().to_owned();
+    let (mut archive, mut progress) = open(request.archive, limits, progress).await?;
+    if archive.hash != request.archive_hash {
+        return Err(changed());
+    }
+
+    let same = db.versions_by_archive(archive.hash).await?;
+    let mut taken = BTreeSet::new();
+    let mut outcomes = Vec::new();
+    let mut parts = Vec::new();
+    for part in request.mods {
+        if let Some(twice) = part.files.iter().find(|f| !taken.insert((*f).clone())) {
+            return Err(Error::new(
+                "LAYOUT_FILE_TWICE",
+                "Один файл попал в два мода",
+                twice,
+                "Оставьте его в одном из модов",
+            ));
+        }
+        let choice = split::choice(part.files.into_iter().collect())?;
+        let layout = layout(&archive.files, &choice)?;
+        let choice = json!(choice);
+        if let Some(found) = same.iter().find(|v| v.manifest["layout"] == choice) {
+            if !verify_version(workspace, db, found.id).await?.intact() {
+                return Err(Error::new(
+                    "MOD_FILES_DAMAGED",
+                    "Этот мод уже установлен, но его файлы повреждены",
+                    &part.name,
+                    "Восстановите мод на его странице или уберите его из этой установки",
+                ));
+            }
+            outcomes.push(Outcome::AlreadyInstalled(found.clone()));
+            continue;
+        }
+        let item = Mod {
+            classification: Default::default(),
+            id: Uuid::new_v4(),
+            name: part.name,
+            author: None,
+            provider: Provider::Local,
+            provider_game: None,
+            provider_mod_id: None,
+            source_url: None,
+            created_at: now(),
+        };
+        item.validate()?;
+        let version = ModVersion {
+            id: Uuid::new_v4(),
+            mod_id: item.id,
+            version_label: request.version_label.clone(),
+            provider_file_id: None,
+            archive_hash: Some(archive.hash),
+            manifest: json!({
+                "schema_version": 1,
+                "source_file": source_file.to_string_lossy(),
+                "format": archive.format,
+                "layout": choice,
+            }),
+            installed_at: now(),
+            compatibility: Compatibility::Unknown,
+        };
+        version.validate()?;
+        let target = workspace.mod_version_dir(item.id, version.id);
+        check_library_parent(&target)?;
+        outcomes.push(Outcome::Installed(version.clone()));
+        parts.push((item, version, layout, target));
+    }
+    if parts.is_empty() {
+        return Ok(outcomes);
+    }
+
+    let jobs: Vec<_> = parts
+        .iter()
+        .map(|(_, version, ..)| (repair_job(workspace, version), version.mod_id, version.id))
+        .collect();
+    let staging = workspace.staging_dir();
+    let work = {
+        let (jobs, lock) = (jobs.clone(), lock.clone());
+        blocking(move || {
+            let _lock = lock; // держим, даже если future сбросили
+            let total: u64 = parts
+                .iter()
+                .map(|(_, _, layout, _)| layout.total_size)
+                .sum();
+            ensure_space(&staging, total.saturating_add(limits.min_free))?;
+            let mut before = 0;
+            let mut ready = Vec::new();
+            for ((item, version, layout, target), (job, ..)) in parts.into_iter().zip(&jobs) {
+                let size = layout.total_size;
+                let mut whole = |p: Progress| {
+                    progress(Progress {
+                        done: before + p.done,
+                        total,
+                        ..p
+                    })
+                };
+                let files = unpack(&mut archive, layout, job, &mut whole)?;
+                before += size;
+                ready.push(((item, version, files), target));
+            }
+            for ((_, target), (job, ..)) in ready.iter().zip(&jobs) {
+                publish(&job.join(CONTENT), target)?;
+            }
+            Ok(ready.into_iter().map(|(row, _)| row).collect::<Vec<_>>())
+        })
+        .await
+    };
+    let result = match work {
+        Ok(rows) => db.add_mods(&rows).await,
+        Err(error) => Err(error),
+    };
+    // Как и в `import`: результат решает запись в БД, оставшуюся уборку повторит `recover`.
+    let mut recorded = true;
+    for (job, mod_id, version_id) in &jobs {
+        let finished = finish(workspace, db, job, *mod_id, *version_id).await;
+        recorded &= matches!(finished, Ok(true));
+    }
+    match result {
+        Err(error) if !recorded => Err(error),
+        _ => Ok(outcomes),
+    }
+}
+
+/// Распаковывает файлы раскладки в `job/content` и возвращает их индекс.
+fn unpack(
+    archive: &mut Archive,
+    layout: Layout,
+    job: &Path,
+    progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Vec<ModFile>> {
+    let content = job.join(CONTENT);
+    fs::create_dir_all(&content).map_err(|e| write_error(&content, &e))?;
+    sync_dir(job.parent().expect("staging"))?;
+    let hashes = archive.extract(&layout.files, &content, progress)?;
+    let mut files: Vec<_> = layout
+        .files
+        .into_iter()
+        .zip(hashes)
+        .map(|(file, content_hash)| ModFile {
+            original_path: file.original_path,
+            managed_path: file.managed_path,
+            content_hash,
+            size: file.size,
+            role: file.role,
+        })
+        .collect();
+    mark_recipe_proxies(&content, &mut files)?;
+    sync_tree(&content, &files)?;
+    Ok(files)
 }
 
 pub async fn verify_version(ws: &Workspace, db: &Storage, id: Uuid) -> Result<Integrity> {

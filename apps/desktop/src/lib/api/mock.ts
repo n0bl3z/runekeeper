@@ -4,6 +4,9 @@ import { templateCover } from './covers';
 import {
   BackendError,
   type Archive,
+  type FileKind,
+  type PlanItem,
+  type Split,
   type Backend,
   type Base,
   type BuildManifest,
@@ -467,6 +470,56 @@ const sample: Archive = {
   nativeRoots: ['', 'Обычный', 'Крупные значки'],
   recommended: null,
   installed: [],
+  optional: [],
+  split: null,
+};
+const hints = (role: FileKind, ...paths: string[]) => paths.map((path) => ({ path, role }));
+const alone = (name: string, config: string) => ({
+  name,
+  loader: false,
+  files: [...hints('native', `${name}.dll`), ...hints('config', config)],
+});
+/** Папка демо: несколько независимых DLL, журналы и второй загрузчик. */
+const crowdSplit: Split = {
+  mods: [
+    alone('better_bosses', 'better_bosses.toml'),
+    {
+      name: 'grace_travel',
+      loader: false,
+      files: [
+        ...hints('native', 'grace_travel.dll'),
+        ...hints('backup', 'grace_travel.dll.bak-20261220'),
+        ...hints('config', 'grace_travel.toml'),
+        ...hints('log', 'grace_travel.log'),
+        ...hints('unknown', 'grace_maps/shadow.rgba', 'grace_maps/surface.rgba'),
+      ],
+    },
+    alone('minimap-2700', 'minimap.ini'),
+    alone('WideView', 'WideView/settings.ini'),
+    { name: 'lua', loader: true, files: hints('loader', 'lua.dll') },
+    { name: 'modengine2', loader: true, files: hints('loader', 'modengine2.dll') },
+  ],
+  loose: [
+    ...hints('config', 'MapPins.ini'),
+    ...hints('log', ...[15, 16, 18, 19, 20].map((day) => `logs/modengine_2026-12-${day}.log`)),
+  ],
+};
+const crowdFiles = [...crowdSplit.mods.flatMap((m) => m.files), ...crowdSplit.loose];
+const countKinds = (items: PlanItem[]) => {
+  const counts: InstallPlan['counts'] = {};
+  for (const { role } of items) counts[role] = (counts[role] ?? 0) + 1;
+  return counts;
+};
+const optionalRoles: FileKind[] = ['log', 'backup', 'dump', 'system', 'loader'];
+const crowd: Archive = {
+  ...sample,
+  suggestedName: 'mods',
+  format: 'folder',
+  packageRoots: [''],
+  nativeRoots: [''],
+  recommended: { package_root: null, native_root: '' },
+  optional: crowdFiles.filter((f) => optionalRoles.includes(f.role)),
+  split: crowdSplit,
 };
 const sampleFiles = ['menu/02_120_worldmap.gfx', 'menu/hi/01_common.tpf.dcx'];
 
@@ -1125,14 +1178,15 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
     ];
     return {
       items,
+      counts: countKinds(items),
       total: items.length,
       warnings: [],
       collisions: collisions([...others, mod]).filter((i) => i.modIds.includes(mod.id)),
     };
   };
   /** Файлы архива для выбранной папки. */
-  const picked = (id: Id, name: string, label: string, { package_root }: LayoutChoice): DemoMod => {
-    if (package_root === null)
+  const picked = (id: Id, name: string, label: string, layout: LayoutChoice): DemoMod => {
+    if (picksFolder ? layout.native_root === null : layout.package_root === null)
       throw new BackendError(
         'LAYOUT_EMPTY',
         'demo',
@@ -1164,7 +1218,11 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       categories: [],
       cover: 'wanderer',
       dependencies: [],
-      files: sampleFiles,
+      files: picksFolder
+        ? crowdFiles
+            .filter((f) => !crowd.optional.includes(f) || layout.service_files?.includes(f.path))
+            .map((f) => f.path)
+        : sampleFiles,
       sizeBytes: null,
       downloads: null,
       updatedAt: new Date().toISOString(),
@@ -1364,10 +1422,37 @@ export function createMockBackend(scenario: Scenario = 'default', delayMs = 120)
       }),
     async inspectArchive(_, onprogress) {
       await work('hashing', onprogress);
-      return reply(() => (picksFolder ? { ...sample, format: 'folder' } : sample));
+      return reply(() => (picksFolder ? crowd : sample));
     },
     previewInstall: (id, layout, modId, profileId) =>
-      reply(() => plan(picked(modId ?? id, '', '1.0', layout), profileId)),
+      reply(() => {
+        const found = plan(picked(modId ?? id, '', '1.0', layout), profileId);
+        if (!picksFolder) return found;
+        const items = crowdFiles
+          .filter((f) => !crowd.optional.includes(f) || layout.service_files?.includes(f.path))
+          .map((f) => ({ source: f.path, role: f.role, target: `natives/${f.path}` }));
+        return { ...found, items, counts: countKinds(items), total: items.length };
+      }),
+    previewMods: () => reply(() => []),
+    async installMods(_, request, onprogress) {
+      await work('extracting', onprogress);
+      return reply(() => {
+        const done = request.mods.map((m) => {
+          const layout = { package_root: null, native_root: '' };
+          const mod = { ...picked(`local-${nextId++}`, m.name, request.version, layout), ...m };
+          mods = [...mods, mod];
+          return { modId: mod.id, versionId: mod.versions[0].id, alreadyInstalled: false };
+        });
+        if (request.profileId) {
+          const profile = find(request.profileId);
+          profile.mods.push(
+            ...done.map(({ modId, versionId }) => ({ modId, versionId, enabled: true })),
+          );
+          touch(profile, 'mods-changed');
+        }
+        return { mods: done, profileError: null };
+      });
+    },
     async installMod(_, request, onprogress) {
       await work('extracting', onprogress);
       return reply(() => {

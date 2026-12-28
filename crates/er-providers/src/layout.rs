@@ -56,6 +56,10 @@ const READMES: &[&str] = &[
     "webp",
 ];
 const ARCHIVES: &[&str] = &["7z", "rar", "zip"];
+/// Другие загрузчики модов. Только подсказка: ME3 загружает моды сам, но выбор за человеком.
+const LOADERS: &[&str] = &["lua.dll", "modengine2.dll"];
+const LOG_DIRS: &[&str] = &["log", "logs"];
+const DUMP_DIRS: &[&str] = &["crash_dumps", "crashdumps", "dumps"];
 
 /// Какие папки архива использовать. `""` — корень архива, `None` — такой части нет.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +68,63 @@ pub struct LayoutChoice {
     pub package_root: Option<String>,
     /// Папка с DLL. Соседние файлы сохраняют положение относительно неё.
     pub native_root: Option<String>,
+    /// Какие необязательные файлы (`optional_kind`) взять. `None` — все: так установлены версии,
+    /// у которых отбора ещё не было, и их состав должен восстановиться прежним.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_files: Option<BTreeSet<String>>,
+    /// Ровно эти файлы: один мод из папки, где их несколько.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_files: Option<BTreeSet<String>>,
+}
+
+impl LayoutChoice {
+    fn leaves_out(&self, path: &str) -> bool {
+        match (&self.only_files, &self.service_files) {
+            (Some(_), _) => false,
+            (None, Some(taken)) => optional_kind(path).is_some() && !taken.contains(path),
+            (None, None) => is_junk(path),
+        }
+    }
+
+    /// Одинаковый состав записывается одинаково, иначе повторный импорт не узнает версию.
+    pub(crate) fn normalize(&mut self, files: &[ArchiveEntry]) {
+        let Some(taken) = &mut self.service_files else {
+            return;
+        };
+        let optional = files.iter().filter(|f| optional_kind(&f.path).is_some());
+        let optional: BTreeSet<_> = optional.map(|f| f.path.as_str()).collect();
+        taken.retain(|path| optional.contains(path.as_str()));
+        let all = optional.into_iter().filter(|path| !is_junk(path));
+        if all.eq(taken.iter().map(String::as_str)) {
+            self.service_files = None;
+        }
+    }
+}
+
+/// Раскладка по выбору пользователя.
+pub(crate) fn layout(files: &[ArchiveEntry], choice: &LayoutChoice) -> Result<Layout> {
+    let Some(only) = &choice.only_files else {
+        return Roots::find(files).layout(files, choice);
+    };
+    let picked = files.iter().filter(|f| only.contains(&f.path));
+    let picked: Vec<_> = picked.cloned().collect();
+    // Другие корни здесь не варианты: лишнее уже отобрано.
+    let roots = Roots {
+        package: choice.package_root.iter().cloned().collect(),
+        native: BTreeSet::new(),
+    };
+    let layout = roots.layout(&picked, choice)?;
+    if picked.len() != only.len() || !layout.skipped.is_empty() {
+        let lost = only.iter().find(|p| !files.iter().any(|f| f.path == **p));
+        let lost = lost.or(layout.skipped.first());
+        return Err(Error::new(
+            "LAYOUT_FILES_LEFT",
+            "Не все файлы мода удалось разместить",
+            lost.map_or("", |p| p),
+            "Перенесите этот файл к другому моду и повторите",
+        ));
+    }
+    Ok(layout)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -131,6 +192,8 @@ impl Roots {
         let choice = LayoutChoice {
             package_root: self.package.first().cloned(),
             native_root: self.native.first().cloned(),
+            service_files: Some(BTreeSet::new()),
+            only_files: None,
         };
         // Папка вроде `menu` рядом с DLL может быть ресурсами самой DLL.
         if choice.package_root == choice.native_root {
@@ -160,7 +223,7 @@ impl Roots {
         let mut skipped = Vec::new();
         for file in files {
             let path = file.path.as_str();
-            let Some((managed_path, role)) = self.place(path, package, native) else {
+            let Some((managed_path, role)) = self.place(path, choice) else {
                 skipped.push(file.path.clone());
                 continue;
             };
@@ -182,19 +245,16 @@ impl Roots {
         Ok(Layout {
             choice: choice.clone(),
             total_size: planned.iter().map(|f| f.size).sum(),
-            warnings: warnings(&planned, &skipped),
+            warnings: warnings(&planned, &skipped, choice),
             files: planned,
             skipped,
         })
     }
 
-    fn place(
-        &self,
-        path: &str,
-        package: Option<&str>,
-        native: Option<&str>,
-    ) -> Option<(String, FileRole)> {
-        if is_junk(path) || self.is_other_variant(path, package, native) {
+    fn place(&self, path: &str, choice: &LayoutChoice) -> Option<(String, FileRole)> {
+        let package = choice.package_root.as_deref();
+        let native = choice.native_root.as_deref();
+        if choice.leaves_out(path) || self.is_other_variant(path, package, native) {
             return None;
         }
         let role = role(path);
@@ -248,7 +308,7 @@ fn is_loaded(role: FileRole) -> bool {
     matches!(role, FileRole::Package | FileRole::Native | FileRole::Proxy)
 }
 
-fn warnings(planned: &[PlannedFile], skipped: &[String]) -> Vec<Notice> {
+fn warnings(planned: &[PlannedFile], skipped: &[String], choice: &LayoutChoice) -> Vec<Notice> {
     let mut list = Vec::new();
     let mut add = |code, message, paths: Vec<String>| {
         if !paths.is_empty() {
@@ -296,7 +356,7 @@ fn warnings(planned: &[PlannedFile], skipped: &[String]) -> Vec<Notice> {
     );
     let important = skipped
         .iter()
-        .filter(|p| !is_junk(p) && role(p) != FileRole::Readme);
+        .filter(|p| !choice.leaves_out(p) && !is_junk(p) && role(p) != FileRole::Readme);
     add(
         "FILES_SKIPPED",
         "Часть файлов не будет установлена",
@@ -306,7 +366,7 @@ fn warnings(planned: &[PlannedFile], skipped: &[String]) -> Vec<Notice> {
 }
 
 /// Папка, относительно которой путь выглядит как данные игры.
-fn content_root(path: &str) -> Option<&str> {
+pub(crate) fn content_root(path: &str) -> Option<&str> {
     let dir = parent(path);
     let mut start = 0;
     for part in dir.split('/').filter(|p| !p.is_empty()) {
@@ -332,6 +392,59 @@ pub fn role(path: &str) -> FileRole {
     }
 }
 
+/// Файл, без которого мод работает: по умолчанию он не ставится, но человек может его вернуть.
+/// Судим только по имени.
+pub fn optional_kind(path: &str) -> Option<&'static str> {
+    if is_junk(path) {
+        return Some("system");
+    }
+    let name = file_name(path).to_ascii_lowercase();
+    let ext = extension(path);
+    // `.log.1`, `.dll.bak-2026`: после метки не буква, иначе это часть слова.
+    let marked = |mark: &str| {
+        let mut found = name.match_indices(mark);
+        found.any(|(at, _)| !name[at + mark.len()..].starts_with(char::is_alphabetic))
+    };
+    if LOADERS.contains(&name.as_str()) {
+        Some("loader")
+    } else if marked(".bak") || name.ends_with('~') || ["backup", "old", "orig"].contains(&&*ext) {
+        Some("backup")
+    } else if ["dmp", "mdmp"].contains(&&*ext) {
+        Some("dump")
+    } else if marked(".log") {
+        Some("log")
+    } else if ext == "dll" || content_root(path).is_some() {
+        None
+    } else {
+        let dir = parent(path).to_ascii_lowercase();
+        let inside = |names: &[&str]| dir.split('/').any(|part| names.contains(&part));
+        let log = inside(LOG_DIRS).then_some("log");
+        log.or(inside(DUMP_DIRS).then_some("dump"))
+    }
+}
+
+/// Файл для показа человеку: роль, а для незнакомых файлов — что это по имени.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FileHint {
+    pub path: String,
+    pub role: &'static str,
+}
+
+impl FileHint {
+    pub fn new(path: &str, role: FileRole) -> Self {
+        let ext = extension(path);
+        let role = optional_kind(path).unwrap_or(match role {
+            FileRole::Unknown if ext == "dll" => "idle_dll",
+            FileRole::Unknown if EXECUTABLES.contains(&&*ext) => "program",
+            known => known.as_str(),
+        });
+        Self {
+            path: path.into(),
+            role,
+        }
+    }
+}
+
 fn is_junk(path: &str) -> bool {
     path.starts_with("__MACOSX/")
         || [".DS_Store", "Thumbs.db", "desktop.ini"]
@@ -339,11 +452,11 @@ fn is_junk(path: &str) -> bool {
             .any(|junk| file_name(path).eq_ignore_ascii_case(junk))
 }
 
-fn parent(path: &str) -> &str {
+pub(crate) fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
@@ -352,7 +465,7 @@ pub(crate) fn extension(path: &str) -> String {
     ext.to_ascii_lowercase()
 }
 
-fn relative<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+pub(crate) fn relative<'a>(path: &'a str, root: &str) -> Option<&'a str> {
     if root.is_empty() {
         return Some(path);
     }
@@ -360,6 +473,6 @@ fn relative<'a>(path: &'a str, root: &str) -> Option<&'a str> {
 }
 
 /// `dir` совпадает с `root` или лежит внутри.
-fn within(dir: &str, root: &str) -> bool {
+pub(crate) fn within(dir: &str, root: &str) -> bool {
     dir == root || relative(dir, root).is_some()
 }

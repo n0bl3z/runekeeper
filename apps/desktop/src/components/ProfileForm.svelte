@@ -132,7 +132,7 @@
   }
   .templates {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
     gap: var(--s2);
   }
   .template {

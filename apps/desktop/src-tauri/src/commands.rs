@@ -17,7 +17,7 @@ use tokio::sync::{OnceCell, oneshot};
 use uuid::Uuid;
 
 use crate::{
-    core::{Core, InstallRequest, NewProfile, ProfilePatch},
+    core::{Core, InstallModsRequest, InstallRequest, NewProfile, ProfilePatch, SplitMod},
     overhaul::*,
     own_proxy::*,
     play::Emit,
@@ -108,6 +108,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         inspect_archive,
         preview_install,
         install_mod,
+        preview_mods,
+        install_mods,
         cancel_task,
         discard_archive,
         update_settings,
@@ -557,6 +559,28 @@ async fn install_mod<R: Runtime>(
 ) -> Result<ImportedView> {
     let core = app.core().await?;
     core.install_mod(id, request, stages(reporter(handle, id)))
+        .await
+}
+
+#[tauri::command]
+async fn preview_mods(
+    app: State<'_, App>,
+    id: Uuid,
+    mods: Vec<SplitMod>,
+    profile_id: Option<Uuid>,
+) -> Result<Vec<IssueView>> {
+    app.core().await?.preview_mods(id, &mods, profile_id).await
+}
+
+#[tauri::command]
+async fn install_mods<R: Runtime>(
+    handle: AppHandle<R>,
+    app: State<'_, App>,
+    id: Uuid,
+    request: InstallModsRequest,
+) -> Result<ImportedModsView> {
+    let core = app.core().await?;
+    core.install_mods(id, request, stages(reporter(handle, id)))
         .await
 }
 

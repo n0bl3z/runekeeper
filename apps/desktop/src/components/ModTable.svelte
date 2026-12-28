@@ -331,4 +331,20 @@
   .name .conflict {
     flex: none;
   }
+  /* Узкое окно: название важнее обложки, отметка о конфликте уходит под него. */
+  @media (max-width: 1250px) {
+    .thumb {
+      display: none;
+    }
+    .name {
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .name .grow {
+      flex-basis: 100%;
+    }
+    .deps {
+      width: 98px;
+    }
+  }
 </style>

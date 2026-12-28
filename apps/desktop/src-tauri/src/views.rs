@@ -199,6 +199,10 @@ pub struct ArchiveView {
     pub recommended: Option<er_providers::LayoutChoice>,
     /// Моды, уже установленные из этого архива.
     pub installed: Vec<InstalledView>,
+    /// Файлы, которые по умолчанию не ставятся: журналы, копии, дампы, чужие загрузчики.
+    pub optional: Vec<er_providers::FileHint>,
+    /// Как разделить папку на отдельные моды.
+    pub split: Option<er_providers::Split>,
 }
 
 #[derive(Debug, Serialize)]
@@ -219,7 +223,9 @@ pub struct PlanItemView {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanView {
+    /// Не больше `MAX_FILES` каждого вида, всего их `counts`.
     pub items: Vec<PlanItemView>,
+    pub counts: std::collections::BTreeMap<&'static str, usize>,
     pub total: usize,
     pub size_bytes: u64,
     pub warnings: Vec<IssueView>,
@@ -233,6 +239,14 @@ pub struct ImportedView {
     pub mod_id: Uuid,
     pub version_id: Uuid,
     pub already_installed: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedModsView {
+    pub mods: Vec<ImportedView>,
+    /// Моды в библиотеке, но профиль не изменился: он меняется одной записью.
+    pub profile_error: Option<er_core::Error>,
 }
 
 #[derive(Serialize)]

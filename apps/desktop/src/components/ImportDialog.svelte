@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { backend } from '../lib/api';
   import type { Archive, BackendError, Id, LayoutChoice, TaskProgress } from '../lib/api/types';
   import { app, toBackendError } from '../lib/app.svelte';
@@ -7,14 +8,18 @@
   import { t } from '../lib/i18n';
   import { Folder } from '../lib/icons';
   import { go } from '../lib/router.svelte';
+  import { SplitDraft } from '../lib/split.svelte';
+  import { errorText } from '../lib/text';
   import Badge from './Badge.svelte';
   import Button from './Button.svelte';
   import Dialog from './Dialog.svelte';
   import ErrorState from './ErrorState.svelte';
   import Loader from './Loader.svelte';
   import Notice from './Notice.svelte';
+  import OptionalFiles from './OptionalFiles.svelte';
   import PlanView from './PlanView.svelte';
   import Select from './Select.svelte';
+  import SplitEditor from './SplitEditor.svelte';
 
   /** Архив или папка уже выбраны в системном диалоге: проверка, выбор папок и установка. */
   let {
@@ -47,14 +52,22 @@
   let packageRoot = $state(NONE);
   let nativeRoot = $state(NONE);
 
+  /** Необязательные файлы, которые человек вернул в «один мод». */
+  const taken = new SvelteSet<string>();
+  /** Разделение папки на моды. null — делить нечего. */
+  let draft = $state.raw<SplitDraft | null>(null);
+  let splitting = $state(false);
+
   const root = (value: string) => (value === NONE ? null : value);
   const layout = $derived<LayoutChoice>({
     package_root: root(packageRoot),
     native_root: root(nativeRoot),
+    service_files: [...taken].sort(),
   });
   const chosen = $derived(packageRoot !== NONE || nativeRoot !== NONE);
   const modId = $derived(target === NEW ? null : target);
-  const filled = $derived(!!version.trim() && (!!modId || !!name.trim()));
+  const filled = $derived(!!version.trim() && (splitting || !!modId || !!name.trim()));
+  const ready = $derived(filled && (splitting ? !!draft?.ready : chosen));
   const folders = (list: string[]) => [
     { value: NONE, label: t.import.none },
     ...list.map((value) => ({
@@ -71,6 +84,11 @@
       name = found.suggestedName;
       packageRoot = found.recommended?.package_root ?? NONE;
       nativeRoot = found.recommended?.native_root ?? NONE;
+      if (found.split) {
+        draft = new SplitDraft(found);
+        // Рядом с файлами игры DLL чаще части одного мода.
+        splitting = !found.split.mods.some((m) => m.files.some((f) => f.role === 'package'));
+      }
       archive = found;
     } catch (e) {
       error = toBackendError(e);
@@ -87,9 +105,10 @@
 
   async function install(e: SubmitEvent) {
     e.preventDefault();
-    if (installing || !filled || !chosen) return;
+    if (installing || !ready) return;
     installing = true;
     progress = null;
+    if (splitting) return installMany();
     const title = (modId && app.mod(modId)?.name) || name.trim();
     const profile = app.profiles.find((p) => p.id === profileId);
     const result = await app.act(() =>
@@ -112,6 +131,26 @@
     );
     if (!added) app.notify(t.import.notAdded(title), 'error');
     go('profiles', profile.id);
+  }
+
+  async function installMany() {
+    const profile = app.profiles.find((p) => p.id === profileId);
+    const mods = draft!.request;
+    const request = { mods, version, profileId: profile?.id ?? null };
+    const result = await app.act(() => backend.installMods(id, request, (p) => (progress = p)));
+    installing = false;
+    if (!result) return;
+    onclose();
+    const { profileError } = result.value;
+    if (profileError) {
+      const { title, body } = errorText(profileError);
+      app.notify(t.import.split.notAdded(mods.length, `${title}. ${body}`), 'error');
+    } else {
+      const { added, done } = t.import.split;
+      app.notify(profile ? added(mods.length, profile.name) : done(mods.length));
+    }
+    if (profile && !profileError) go('profiles', profile.id);
+    else go('mods');
   }
   const formId = $props.id();
 </script>
@@ -155,17 +194,37 @@
           {t.import.known(app.mod(known.modId)?.name ?? t.common.unknown, known.version)}
         </Notice>
       {/each}
+      {#if draft}
+        <fieldset class="two">
+          <legend class="sr-only">{t.import.split.mode}</legend>
+          {#each [true, false] as many (many)}
+            <label class="mode">
+              <input type="radio" name="{formId}-mode" value={many} bind:group={splitting} />
+              <span>
+                <strong>{many ? t.import.split.many : t.import.split.one}</strong>
+                <span class="small muted">
+                  {many
+                    ? t.import.split.manyHint(archive.split!.mods.filter((m) => !m.loader).length)
+                    : t.import.split.oneHint}
+                </span>
+              </span>
+            </label>
+          {/each}
+        </fieldset>
+      {/if}
       <div class="two">
-        <Select
-          label={t.import.target}
-          bind:value={target}
-          options={[
-            { value: NEW, label: t.import.newMod },
-            ...app.mods
-              .filter((m) => m.installed && m.source === 'local')
-              .map((m) => ({ value: m.id, label: t.import.newVersion(m.name) })),
-          ]}
-        />
+        {#if !splitting}
+          <Select
+            label={t.import.target}
+            bind:value={target}
+            options={[
+              { value: NEW, label: t.import.newMod },
+              ...app.mods
+                .filter((m) => m.installed && m.source === 'local')
+                .map((m) => ({ value: m.id, label: t.import.newVersion(m.name) })),
+            ]}
+          />
+        {/if}
         <Select
           label={t.import.profile}
           bind:value={profileId}
@@ -177,7 +236,7 @@
             { value: LIBRARY, label: t.import.libraryOnly },
           ]}
         />
-        {#if !modId}
+        {#if !modId && !splitting}
           <label>
             <span class="small muted">{t.import.name}</span>
             <input class="input" bind:value={name} maxlength="120" aria-invalid={!name.trim()} />
@@ -193,36 +252,61 @@
             aria-describedby="{formId}-hint"
           />
         </label>
-        <Select
-          label={t.import.packageRoot}
-          bind:value={packageRoot}
-          options={folders(archive.packageRoots)}
-        />
-        <Select
-          label={t.import.nativeRoot}
-          bind:value={nativeRoot}
-          options={folders(archive.nativeRoots)}
-        />
+        {#if !splitting}
+          <Select
+            label={t.import.packageRoot}
+            bind:value={packageRoot}
+            options={folders(archive.packageRoots)}
+          />
+          <Select
+            label={t.import.nativeRoot}
+            bind:value={nativeRoot}
+            options={folders(archive.nativeRoots)}
+          />
+        {/if}
       </div>
       <p id="{formId}-hint" class="small {filled ? 'muted' : 'blocker'}">
         {filled ? t.import.versionHint : t.import.required}
       </p>
-      {#if !archive.recommended}<Notice tone="warning">{t.import.choose}</Notice>{/if}
-      {#if chosen}
-        {#key [packageRoot, nativeRoot, target, profileId].join('\n')}
-          <Loader
-            load={() =>
-              backend.previewInstall(id, layout, modId, profileId === LIBRARY ? null : profileId)}
-            rows={2}
-          >
-            {#snippet children(plan)}
-              <PlanView {plan} modId={modId ?? id} />
-              {#if plan.collisions.length}
-                <p class="small muted">{t.import.collisionsHint}</p>
-              {/if}
-            {/snippet}
-          </Loader>
-        {/key}
+      {#if draft && splitting}
+        <SplitEditor {draft} />
+        {#if draft.ready}
+          {const mods = $derived(draft.request)}
+          {#key JSON.stringify([mods.map((m) => m.files), profileId])}
+            <Loader
+              load={() => backend.previewMods(id, mods, profileId === LIBRARY ? null : profileId)}
+              rows={1}
+            >
+              {#snippet children(collisions)}
+                <PlanView
+                  plan={{ items: [], counts: {}, total: 0, warnings: [], collisions }}
+                  modId={id}
+                />
+              {/snippet}
+            </Loader>
+          {/key}
+        {:else if !draft.chosen.length}
+          <p class="small blocker" role="alert">{t.import.split.nothing}</p>
+        {/if}
+      {:else}
+        {#if !archive.recommended}<Notice tone="warning">{t.import.choose}</Notice>{/if}
+        <OptionalFiles files={archive.optional} {taken} />
+        {#if chosen}
+          {#key [packageRoot, nativeRoot, target, profileId, ...taken].join('\n')}
+            <Loader
+              load={() =>
+                backend.previewInstall(id, layout, modId, profileId === LIBRARY ? null : profileId)}
+              rows={2}
+            >
+              {#snippet children(plan)}
+                <PlanView {plan} modId={modId ?? id} />
+                {#if plan.collisions.length}
+                  <p class="small muted">{t.import.collisionsHint}</p>
+                {/if}
+              {/snippet}
+            </Loader>
+          {/key}
+        {/if}
       {/if}
     </form>
   {/if}
@@ -231,10 +315,10 @@
     {#if archive && !installing}
       <Button
         variant="primary"
-        disabled={!filled || !chosen}
+        disabled={!ready}
         onclick={() => (document.getElementById(formId) as HTMLFormElement).requestSubmit()}
       >
-        {t.import.confirm}
+        {splitting && draft ? t.import.split.confirm(draft.chosen.length) : t.import.confirm}
       </Button>
     {/if}
   {/snippet}
@@ -249,6 +333,32 @@
   label {
     display: grid;
     gap: var(--s1);
+  }
+  fieldset {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .mode {
+    grid-template-columns: auto 1fr;
+    gap: var(--s3);
+    align-items: start;
+    padding: var(--s3);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-control);
+    cursor: pointer;
+  }
+  .mode:has(:checked) {
+    border-color: var(--gold);
+    background: var(--gold-wash);
+  }
+  .mode input {
+    width: 20px;
+    height: 20px;
+    accent-color: var(--gold);
+  }
+  .mode .small {
+    display: block;
   }
   progress {
     width: 100%;
