@@ -39,13 +39,14 @@ test('демо-режим виден всегда, а «Играть» не за
   await vi.waitFor(() => expect(button(t.home.play)).toBeDefined());
   button(t.home.play).click();
   flushSync();
-  await vi.waitFor(() => expect(document.querySelector('dialog select')).not.toBeNull());
+  await vi.waitFor(() => expect(document.querySelector('dialog [role="combobox"]')).not.toBeNull());
   // Аккаунт, согласие на копию и предупреждения: без каждого ответа кнопка закрыта.
   const run = () => button(t.launch.run);
   expect(run().disabled).toBe(true);
-  const account = document.querySelector<HTMLSelectElement>('dialog select')!;
-  account.value = 'a';
-  account.dispatchEvent(new Event('change', { bubbles: true }));
+  document.querySelector<HTMLButtonElement>('dialog [role="combobox"]')!.click();
+  flushSync();
+  document.querySelector<HTMLLIElement>('dialog [role="option"][data-value="a"]')!.click();
+  flushSync();
   for (const label of [t.launch.firstCopy, t.launch.accept]) {
     const box = () => document.querySelector<HTMLInputElement>(`dialog [aria-label="${label}"]`);
     await vi.waitFor(() => expect(box()).not.toBeNull());

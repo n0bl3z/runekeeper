@@ -330,9 +330,22 @@ test('папка с несколькими модами: перенос, заг�
   await see(t.import.split.loose(1));
   expect(text()).toContain(t.import.loader);
 
-  const place = document.querySelector<HTMLSelectElement>('dialog .loose select')!;
-  place.value = [...place.options].find((o) => o.text === 'two')!.value;
-  place.dispatchEvent(new Event('change', { bubbles: true }));
+  const pickOption = (combo: HTMLElement, match: { value?: string; text?: string }) => {
+    combo.click();
+    svelte.flushSync();
+    const list = document.getElementById(combo.getAttribute('aria-controls') ?? '');
+    const items = [...(list?.querySelectorAll<HTMLElement>('[role="option"]') ?? [])];
+    const target = items.find((o) =>
+      match.value !== undefined
+        ? o.dataset.value === match.value
+        : o.textContent?.includes(match.text ?? ''),
+    );
+    expect(target).toBeDefined();
+    target!.click();
+    svelte.flushSync();
+  };
+  const place = document.querySelector<HTMLElement>('dialog .loose [role="combobox"]')!;
+  pickOption(place, { text: 'two' });
   await vi.waitFor(() => expect(text()).not.toContain(t.import.split.loose(1)));
 
   const optional = [...document.querySelectorAll('dialog details')].at(-1) as HTMLDetailsElement;
@@ -594,11 +607,12 @@ test('запуск: аккаунт, согласие, отказ ядра, за�
   open();
   await see(t.home.ready);
   button(t.home.play).click();
-  await vi.waitFor(() => expect(document.querySelector('dialog select')).not.toBeNull());
+  await vi.waitFor(() => expect(document.querySelector('dialog [role="combobox"]')).not.toBeNull());
   expect(text()).not.toContain('acct-1');
-  const select = document.querySelector<HTMLSelectElement>('dialog select')!;
-  select.value = 'acct-1';
-  select.dispatchEvent(new Event('change', { bubbles: true }));
+  document.querySelector<HTMLButtonElement>('dialog [role="combobox"]')!.click();
+  svelte.flushSync();
+  document.querySelector<HTMLElement>('dialog [role="option"][data-value="acct-1"]')!.click();
+  svelte.flushSync();
   await vi.waitFor(() => expect(box(t.launch.firstCopy)).not.toBeNull());
   expect(button(t.launch.run).disabled).toBe(true);
   box(t.launch.firstCopy)!.click();
@@ -799,11 +813,12 @@ test('копии: сверка, закрепление, лишние удаля�
   expect(calls).toContainEqual(['remove_backups', { ids: ['b1'] }]);
 
   button(t.saves.restore).click();
-  await vi.waitFor(() => expect(document.querySelector('dialog select')).not.toBeNull());
+  await vi.waitFor(() => expect(document.querySelector('dialog [role="combobox"]')).not.toBeNull());
   expect(button(t.saves.restoreAction).disabled).toBe(true);
-  const select = document.querySelector<HTMLSelectElement>('dialog select')!;
-  select.value = 'p1';
-  select.dispatchEvent(new Event('change', { bubbles: true }));
+  document.querySelector<HTMLButtonElement>('dialog [role="combobox"]')!.click();
+  svelte.flushSync();
+  document.querySelector<HTMLElement>('dialog [role="option"][data-value="p1"]')!.click();
+  svelte.flushSync();
   await vi.waitFor(() => expect(button(t.saves.restoreAction).disabled).toBe(false));
   button(t.saves.restoreAction).click();
   await see(t.saves.restored);
@@ -1021,7 +1036,18 @@ test('RAR не принят: окно предлагает папку, и она
   button(t.errors.pickUnpacked).click();
   await see(t.import.formats.folder);
   expect(picks).toEqual([false, true]);
+  const pkgCombo = [
+    ...document.querySelectorAll<HTMLButtonElement>('dialog [role="combobox"]'),
+  ].find(
+    (b) =>
+      document.getElementById(b.getAttribute('aria-labelledby') ?? '')?.textContent?.trim() ===
+      t.import.packageRoot,
+  )!;
+  pkgCombo.click();
+  svelte.flushSync();
   expect(text()).toContain(t.import.rootFolder);
+  pkgCombo.click();
+  svelte.flushSync();
   expect(calls).toContainEqual(['discard_archive', { id: 'rar' }]);
   button(t.common.cancel).click();
   await vi.waitFor(() => expect(document.querySelector('dialog')).toBeNull());
@@ -1079,14 +1105,17 @@ test('готовая сборка: правки уходят вместе, об�
   expect(check(t.overhaul.valueOf('ui.net'))).toBeNull();
   expect(button(t.overhaul.settingsSave)).toBeUndefined();
 
-  const hints = document.querySelector<HTMLSelectElement>('td select')!;
-  hints.value = '1';
-  hints.dispatchEvent(new Event('change', { bubbles: true }));
+  const pickHints = (val: string) => {
+    document.querySelector<HTMLButtonElement>('td [role="combobox"]')!.click();
+    svelte.flushSync();
+    document.querySelector<HTMLElement>(`[role="option"][data-value="${val}"]`)!.click();
+    svelte.flushSync();
+  };
+  pickHints('1');
   await see(t.overhaul.settingsUnsaved);
   button(t.overhaul.settingsUndo).click();
   await vi.waitFor(() => expect(text()).not.toContain(t.overhaul.settingsUnsaved));
-  hints.value = '1';
-  hints.dispatchEvent(new Event('change', { bubbles: true }));
+  pickHints('1');
   await see(t.overhaul.settingsUnsaved);
 
   // Отказ ядра правку не теряет.
@@ -1531,4 +1560,174 @@ test('история профиля: текущий снимок закрыт, �
   await see(t.profiles.snapshotFreedHint);
   expect(calls).toContainEqual(['remove_snapshot', { planId: 'sp-old' }]);
   expect(document.querySelector('.freed a')?.getAttribute('href')).toBe('#/mods/m1');
+});
+
+test('ручная установка: 3 версии Proton × 2 префикса и системный Wine в одном списке с подготовкой', async () => {
+  const manualInstall = {
+    id: 'g-manual',
+    name: 'ELDEN RING (вручную)',
+    source: 'manual',
+    path: '/games/EldenRing/Game',
+    exeVersion: '2.7.0.1',
+    status: 'experimental',
+  };
+  const proton = (
+    id: string,
+    name: string,
+    version: string,
+    prefix: string,
+    label: string,
+    hasSaves: boolean,
+    preferred: boolean,
+  ) => ({
+    id,
+    kind: 'steam_proton',
+    name,
+    version,
+    prefix,
+    status: 'supported',
+    proton: { label, hasSaves, preferred, problem: null },
+    unavailable: { 'g-manual': 'Для игры вне Steam выберите Proton с Windows ME3' },
+  });
+  const list = [
+    proton(
+      'p9-empty',
+      'Proton 9.0',
+      '9.0-4',
+      '/steam/compatdata/3000000001/pfx',
+      'Префикс Elden Ring',
+      false,
+      false,
+    ),
+    proton(
+      'p10-empty',
+      'Proton 10.0',
+      '10.0-2',
+      '/steam/compatdata/3000000001/pfx',
+      'Префикс Elden Ring',
+      false,
+      false,
+    ),
+    proton(
+      'p11-empty',
+      'Proton 11.0',
+      '11.0-3',
+      '/steam/compatdata/3000000001/pfx',
+      'Префикс Elden Ring',
+      false,
+      false,
+    ),
+    proton(
+      'p9-save',
+      'Proton 9.0',
+      '9.0-4',
+      '/steam/compatdata/1245620/pfx',
+      'Elden Ring · Steam',
+      true,
+      false,
+    ),
+    proton(
+      'p10-save',
+      'Proton 10.0',
+      '10.0-2',
+      '/steam/compatdata/1245620/pfx',
+      'Elden Ring · Steam',
+      true,
+      false,
+    ),
+    proton(
+      'p11-save',
+      'Proton 11.0',
+      '11.0-3',
+      '/steam/compatdata/1245620/pfx',
+      'Elden Ring · Steam',
+      true,
+      true,
+    ),
+    {
+      id: 'wine-sys',
+      kind: 'wine_custom',
+      name: 'Wine · usr · .wine',
+      version: '11.23',
+      runner: '/usr/bin/wine',
+      prefix: '/home/u/.wine',
+      plainWine: true,
+      status: 'experimental',
+      unavailable: {},
+    },
+  ];
+  commands.list_installations = () => [manualInstall];
+  commands.list_runtimes = () => list;
+  commands.list_profiles = () => ({
+    profiles: [{ ...profile, installationId: 'g-manual', runtimeId: 'wine-sys' }],
+    activeId: 'p1',
+  });
+  commands.proton_space = () => ({ bytes: 420 * 1024 * 1024, free: 40 * 1024 * 1024 * 1024 });
+  commands.configure_proton = ({ runtimeId, copy }) => {
+    const id = 'p11-ready';
+    list.push({
+      id,
+      kind: 'wine_custom',
+      name: `Proton 11.0 · Windows ME3 · ${copy ? 'копия' : 'исходный префикс'}`,
+      version: '11.0-3',
+      runner: '/steam/proton',
+      prefix: '/data/proton-1/pfx',
+      plainWine: false,
+      status: 'experimental',
+      unavailable: {},
+    });
+    expect(runtimeId).toBe('p11-save');
+    return id;
+  };
+  commands.update_profile = () => null;
+
+  location.hash = '#/profiles/p1';
+  open();
+  await see('Первый мод');
+  button(t.profiles.tabs.settings).click();
+  await see(t.welcome.wineWarning);
+
+  // В профиле выбран системный Wine — имя понятное, без «usr · .wine».
+  const runtimeCombo = () =>
+    [...document.querySelectorAll<HTMLButtonElement>('[role="combobox"]')].find(
+      (b) =>
+        document.getElementById(b.getAttribute('aria-labelledby') ?? '')?.textContent?.trim() ===
+        t.profiles.runtime,
+    )!;
+  expect(runtimeCombo().textContent).toContain(t.welcome.systemWine);
+  expect(runtimeCombo().textContent).toContain(t.welcome.plainWineTag);
+  expect(runtimeCombo().textContent).not.toContain('usr · .wine');
+
+  // Открываем список: все 6 пар Proton сверху (рекомендуемая первая), Wine внизу.
+  runtimeCombo().click();
+  svelte.flushSync();
+  const options = [...document.querySelectorAll<HTMLElement>('[role="option"]')];
+  expect(options).toHaveLength(7);
+  expect(options[0].dataset.value).toBe('p11-save');
+  expect(options[0].textContent).toContain('Proton 11.0');
+  expect(options[0].textContent).toContain(t.welcome.prefixWithSaves);
+  expect(options[0].textContent).toContain(t.welcome.recommended);
+  expect(options[0].textContent).not.toContain('1245620');
+  expect(options[6].dataset.value).toBe('wine-sys');
+  expect(options[6].textContent).toContain(t.welcome.plainWineTag);
+
+  // Выбираем неподготовленный Proton: подготовка открывается тут же, «Сохранить» закрыто с причиной.
+  options[0].click();
+  svelte.flushSync();
+  await see(t.welcome.useCopy);
+  expect(text()).toContain(t.welcome.prepareToSave);
+  expect(button(t.profiles.save).disabled).toBe(true);
+
+  // Подготавливаем копию префикса: среда готова, «Сохранить» открывается.
+  button(t.welcome.useCopy).click();
+  await see('Proton 11.0 · Windows ME3 · копия');
+  await vi.waitFor(() => expect(button(t.profiles.save).disabled).toBe(false));
+  expect(text()).not.toContain(t.welcome.prepareToSave);
+  button(t.profiles.save).click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      'update_profile',
+      { id: 'p1', patch: { name: 'Основной', installationId: 'g-manual', runtimeId: 'p11-ready' } },
+    ]),
+  );
 });

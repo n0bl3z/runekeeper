@@ -14,11 +14,13 @@
     onsubmit,
     brief = false,
     defaults = {},
+    runtimeReady = $bindable(true),
   }: {
     id: string;
     onsubmit: (input: NewProfile) => void;
     brief?: boolean;
     defaults?: Partial<NewProfile>;
+    runtimeReady?: boolean;
   } = $props();
 
   let form = $state<NewProfile>(
@@ -42,6 +44,9 @@
     return null;
   });
   const shown = $derived(submitted ? problem : null);
+  $effect(() => {
+    runtimeReady = brief || !!form.runtimeId;
+  });
 
   function submit(e: SubmitEvent) {
     e.preventDefault();
@@ -84,14 +89,12 @@
   </fieldset>
 
   {#if !brief}
-    <div class="two">
-      <Select
-        label={t.profiles.installation}
-        bind:value={form.installationId}
-        options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
-      />
-      <RuntimeSelect installationId={form.installationId} bind:value={form.runtimeId} />
-    </div>
+    <Select
+      label={t.profiles.installation}
+      bind:value={form.installationId}
+      options={app.installations.map((i) => ({ value: i.id, label: i.name }))}
+    />
+    <RuntimeSelect installationId={form.installationId} bind:value={form.runtimeId} />
   {/if}
 
   <div class="row">
@@ -157,10 +160,5 @@
   .template:has(:focus-visible) {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
-  }
-  .two {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: var(--s4);
   }
 </style>

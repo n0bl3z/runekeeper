@@ -1,6 +1,5 @@
 <script lang="ts">
-  import ProtonSetup from '../components/ProtonSetup.svelte';
-  import WineSetup from '../components/WineSetup.svelte';
+  import RuntimeSelect from '../components/RuntimeSelect.svelte';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
@@ -132,8 +131,11 @@
 
           {#if installation?.source === 'manual' && !session && (runtime?.kind !== 'wine_custom' || runtime.status !== 'experimental') && app.can('wine') && app.info?.platform === 'Linux'}
             <div class="card wine stack">
-              <ProtonSetup profileId={profile.id} />
-              <WineSetup profileId={profile.id} />
+              <RuntimeSelect
+                installationId={profile.installationId}
+                value={profile.runtimeId}
+                profileId={profile.id}
+              />
             </div>
           {/if}
           {#if !session && state.exit}

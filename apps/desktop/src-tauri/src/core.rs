@@ -202,19 +202,27 @@ fn runtime(item: &Runtime, status: InstallationStatus) -> RuntimeView {
                 " · исходный префикс"
             }
         ),
-        RuntimeKind::WineCustom => format!(
-            "Wine · {} · {}",
-            item.runner_path
-                .as_ref()
-                .and_then(|p| p.parent()?.parent()?.file_name())
-                .unwrap_or_default()
-                .to_string_lossy(),
-            item.prefix_path
+        RuntimeKind::WineCustom => {
+            let system = item
+                .runner_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/usr/") || p.starts_with("/bin/"));
+            let prefix = item
+                .prefix_path
                 .as_ref()
                 .and_then(|p| p.file_name())
-                .unwrap_or_default()
-                .to_string_lossy()
-        ),
+                .map(|n| n.to_string_lossy())
+                .filter(|n| !n.is_empty() && n != ".wine");
+            let base = if system {
+                "Системный Wine"
+            } else {
+                "Wine"
+            };
+            match prefix {
+                Some(name) => format!("{base} · {name}"),
+                None => base.into(),
+            }
+        }
         _ => (item.runner_path.as_ref().and_then(folder)).unwrap_or_else(|| "Proton".into()),
     };
     let status = if item.kind == RuntimeKind::WineCustom && status != InstallationStatus::Missing {

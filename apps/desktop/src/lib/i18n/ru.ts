@@ -1660,6 +1660,14 @@ export const ru = {
       'В обычном Wine могут отсутствовать DXVK и VKD3D-Proton. Игра может не запуститься. Рекомендуем Proton.',
     wineHint:
       'Для отдельного Wine выберите доверенный файл wine или wine64 и готовый 64-битный префикс. Wine может обновить его при запуске.',
+    systemWine: 'Системный Wine',
+    plainWineTag: 'без DXVK и VKD3D-Proton',
+    prefixWithSaves: 'префикс с сейвом Elden Ring',
+    prefixEmpty: 'префикс без сейва',
+    recommended: 'рекомендуется',
+    needsPrep: 'нужна подготовка',
+    prepareToSave:
+      'Сначала подготовьте выбранный Proton кнопкой выше — сохранить профиль с неподготовленной средой нельзя.',
     proton: 'Proton и Windows ME3 · экспериментально',
     native: 'ME3 для Linux. Версию Proton выбирает Steam в свойствах игры.',
     prefixChoice: 'Префикс игры',
