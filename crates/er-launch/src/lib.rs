@@ -1,7 +1,8 @@
-//! A03. Модель Linux Steam + Proton без обращения к игровым файлам и процессам.
+//! Запуск Elden Ring: план ME3 (A03), сохранения и сессии (B05).
 //! Виртуальные пути в протоколе всегда POSIX, в том числе при запуске тестов на Windows.
 mod input;
 pub mod saves;
+mod session;
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -10,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use input::{Preparation, prepare_launch};
+pub use session::{
+    Action, Check, GameGuard, LaunchRequest, Launcher, Observer, Preflight, Recovered, Session,
+    SessionPlan, Timing,
+};
 
 pub const ME3_VERSION: &str = "0.14.0";
 

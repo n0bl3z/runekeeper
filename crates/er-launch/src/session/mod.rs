@@ -1,0 +1,801 @@
+//! B05, часть 2: запуск игры, жизненный цикл сессии и восстановление (раздел 6.2 SPEC).
+//!
+//! Правило журнала: состояние записывается в БД до действия. Поэтому после падения лаунчера
+//! `Preparing` означает «игра точно не запускалась», а `Starting` — «могла запуститься».
+mod log;
+mod preflight;
+mod process;
+
+use std::{
+    fs::{self, File, TryLockError},
+    io::{self, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use er_core::{Error, GameInstallation, Profile, Result, Runtime, Snapshot, now};
+use er_platform::Discovery;
+use er_storage::{SaveOrigin, SessionRecord, SessionStatus as Status, Storage, Workspace};
+use uuid::Uuid;
+
+pub use preflight::{Action, Check, LaunchRequest, Preflight, SessionPlan};
+pub use process::GameGuard;
+
+use crate::saves::{
+    GameProcessChecker, GameProcessState, SaveAccountCandidate, SaveLocation, SaveManager,
+    VANILLA_SAVE_NAME,
+};
+use preflight::Target;
+use process::{ProcessChecker, Scan, find_launcher, is_alive, scan, stamp};
+
+/// Получает каждое записанное состояние сессии. Для события `session/state`.
+pub type Observer<'a> = &'a mut (dyn FnMut(&SessionRecord) + Send);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// Как часто смотреть на процессы.
+    pub poll: Duration,
+    /// Сколько процесса игры не должно быть, чтобы считать её закрытой: Steam и загрузчик
+    /// античита иногда перезапускают игру.
+    pub settle: Duration,
+    /// Сколько ждать появления игры. Первый запуск Proton создаёт prefix и бывает долгим.
+    pub start_timeout: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_millis(500),
+            settle: Duration::from_secs(5),
+            start_timeout: Duration::from_secs(180),
+        }
+    }
+}
+
+/// Запускает игру и ведёт сессии. Держать один на приложение.
+#[derive(Clone, Debug)]
+pub struct Launcher {
+    workspace: Workspace,
+    db: Storage,
+    timing: Timing,
+}
+
+/// Что стало с незавершённой сессией при старте приложения.
+#[derive(Debug)]
+pub enum Recovered {
+    /// Игра закрыта, сессия завершена.
+    Finished(SessionRecord),
+    /// Игра ещё работает или запускается: наблюдение продолжает `Session::wait`.
+    Active(Box<Session>),
+    /// Состояние неоднозначно. Ничего не изменено, вызвать `recover` ещё раз позже.
+    Unresolved(SessionRecord, Error),
+    /// Сессию ведёт другая копия лаунчера.
+    Busy(SessionRecord),
+}
+
+/// Живая сессия. Владеет блокировкой установки. Если значение отбросить, игра продолжит работать,
+/// а сессию подхватит `Launcher::recover`.
+#[derive(Debug)]
+pub struct Session {
+    launcher: Launcher,
+    record: SessionRecord,
+    game: GameInstallation,
+    child: Option<Child>,
+    _lock: File,
+}
+
+impl Launcher {
+    pub fn new(workspace: Workspace, db: Storage) -> Self {
+        Self::with_timing(workspace, db, Timing::default())
+    }
+
+    pub fn with_timing(workspace: Workspace, db: Storage, timing: Timing) -> Self {
+        Self {
+            workspace,
+            db,
+            timing,
+        }
+    }
+
+    /// Проверка процесса для `SaveManager` в остальном приложении.
+    pub fn game_guard(&self) -> GameGuard {
+        GameGuard {
+            workspace: self.workspace.clone(),
+        }
+    }
+
+    /// Проверяет, делает копию сейва и запускает. Возвращается сразу после старта процесса;
+    /// дальше нужен `Session::wait`. При отказе возвращает первую блокирующую причину, полный
+    /// список даёт `preflight`.
+    pub async fn start(
+        &self,
+        discovery: &Discovery,
+        request: &LaunchRequest,
+        observe: Observer<'_>,
+    ) -> Result<Session> {
+        let profile = self.db.profile(request.profile_id).await?;
+        let lock = lock_session(&self.workspace, profile.installation_id)?
+            .ok_or_else(|| session_active(profile.installation_id))?;
+        if let Some(old) = self
+            .db
+            .unfinished_sessions()
+            .await?
+            .iter()
+            .find(|s| s.installation_id == profile.installation_id)
+        {
+            return Err(session_unfinished(old));
+        }
+        let mut record = SessionRecord {
+            id: Uuid::new_v4(),
+            profile_id: profile.id,
+            installation_id: profile.installation_id,
+            snapshot_id: None,
+            account_ref: None,
+            status: Status::Preflight,
+            started_at: now(),
+            launched_at: None,
+            ended_at: None,
+            error_code: None,
+            exit_code: None,
+            launcher: None,
+            game: None,
+            backup_before: None,
+            backup_after: None,
+        };
+        // С этой записи профиль нельзя изменить: проверяется и запускается одно и то же.
+        self.db.add_session(&record).await?;
+        log::rotate(&self.workspace);
+        log::state(&self.workspace, &record);
+        observe(&record);
+
+        let ready = match self.prepare(discovery, request, &mut record, observe).await {
+            Ok(ready) => ready,
+            Err(e) => {
+                self.finish(&mut record, Status::Failed, Some(e.code), observe)
+                    .await?;
+                return Err(e);
+            }
+        };
+        let (game, child) = ready;
+        let mut session = Session {
+            launcher: self.clone(),
+            record,
+            game,
+            child: Some(child),
+            _lock: lock,
+        };
+        session.record.launcher = session.child.as_ref().and_then(|c| stamp(c.id()));
+        // Процесс уже работает: ошибка записи здесь не делает сессию неудачной, её разберёт recover.
+        self.save(&session.record, observe).await?;
+        Ok(session)
+    }
+
+    async fn prepare(
+        &self,
+        discovery: &Discovery,
+        request: &LaunchRequest,
+        record: &mut SessionRecord,
+        observe: Observer<'_>,
+    ) -> Result<(GameInstallation, Child)> {
+        let (preflight, target) = self.check(discovery, request).await?;
+        if let Some(e) = preflight.blocker() {
+            return Err(e.clone());
+        }
+        let (Some(plan), Some(target)) = (preflight.plan, target) else {
+            return Err(Error::new(
+                "PLAN_UNAVAILABLE",
+                "План запуска не построен",
+                request.profile_id,
+                "Повторите проверку профиля",
+            ));
+        };
+        let Target {
+            profile,
+            game,
+            account,
+        } = target;
+        record.snapshot_id = Some(self.snapshot(&profile).await?);
+        record.account_ref = account.as_ref().map(|a| a.account_ref.as_str().to_owned());
+        record.status = Status::PlanReady;
+        self.save(record, observe).await?;
+
+        record.status = Status::Preparing;
+        self.save(record, observe).await?;
+        if let Some(account) = &account {
+            let saves = SaveManager::new(&self.workspace, &self.db, ProcessChecker);
+            record.backup_before = saves
+                .backup_if_changed(&game, &profile, account, plan.copies_vanilla_save)
+                .await?
+                .map(|b| b.id);
+            self.save(record, observe).await?;
+            if plan.copies_vanilla_save {
+                // Копируем сами, с проверкой: ME3 нашёл бы готовый файл и исходник не тронул.
+                saves
+                    .copy_save_to_profile(
+                        &game,
+                        &profile,
+                        account,
+                        SaveOrigin::Vanilla,
+                        VANILLA_SAVE_NAME,
+                    )
+                    .await?;
+            }
+        }
+        if let Some((path, text)) = &plan.generated_profile {
+            write_atomic(path, text)?;
+        }
+        if ProcessChecker.check_game_process(&game)? != GameProcessState::NotRunning {
+            return Err(Error::new(
+                "GAME_RUNNING",
+                "Игра запустилась во время подготовки",
+                game.id,
+                "Закройте Elden Ring и повторите",
+            ));
+        }
+
+        record.status = Status::Starting;
+        record.launched_at = Some(now());
+        self.save(record, observe).await?;
+        let child = spawn(&plan, &log::raw_path(&self.workspace, record))?;
+        Ok((game, child))
+    }
+
+    /// Разбирает незавершённые сессии. Вызывать при старте приложения и по кнопке восстановления.
+    /// Повторный вызов безопасен: завершённые сессии он не трогает.
+    pub async fn recover(&self, observe: Observer<'_>) -> Result<Vec<Recovered>> {
+        let mut results = Vec::new();
+        for old in self.db.unfinished_sessions().await? {
+            let Some(lock) = lock_session(&self.workspace, old.installation_id)? else {
+                results.push(Recovered::Busy(old));
+                continue;
+            };
+            // Пока ждали блокировку, другая копия лаунчера могла закончить работу.
+            let record = self.db.session(old.id).await?;
+            if record.status.is_finished() {
+                results.push(Recovered::Finished(record));
+                continue;
+            }
+            results.push(self.recover_one(record, lock, observe).await?);
+        }
+        Ok(results)
+    }
+
+    /// Закрывает сессию без копии сейва по явному решению пользователя, например когда prefix удалён
+    /// и `recover` завершить её не может. Отказывает, если игра или ME3 ещё могут работать.
+    pub async fn dismiss(&self, id: Uuid, observe: Observer<'_>) -> Result<SessionRecord> {
+        let installation_id = self.db.session(id).await?.installation_id;
+        let lock = lock_session(&self.workspace, installation_id)?
+            .ok_or_else(|| session_active(installation_id))?;
+        let record = self.db.session(id).await?;
+        if record.status.is_finished() {
+            return Ok(record);
+        }
+        let game = self.installation(&record).await?;
+        let seen = scan_game(&game).await?;
+        let known = [&record.game, &record.launcher];
+        if !seen.owned.is_empty() || seen.uncertain || known.into_iter().flatten().any(is_alive) {
+            return Err(Error::new(
+                "GAME_RUNNING",
+                "Сессию нельзя закрыть, пока работают игра или ME3",
+                id,
+                "Закройте Elden Ring и ME3 и повторите",
+            ));
+        }
+        let mut session = Session {
+            launcher: self.clone(),
+            record,
+            game,
+            child: None,
+            _lock: lock,
+        };
+        session
+            .end(Status::Failed, Some("DISMISSED"), observe)
+            .await?;
+        Ok(session.record)
+    }
+
+    async fn installation(&self, record: &SessionRecord) -> Result<GameInstallation> {
+        self.db
+            .installations()
+            .await?
+            .into_iter()
+            .find(|g| g.id == record.installation_id)
+            .ok_or_else(|| {
+                Error::new(
+                    "GAME_NOT_FOUND",
+                    "Установка незавершённой сессии не найдена",
+                    record.installation_id,
+                    "Обновите список установок",
+                )
+            })
+    }
+
+    async fn recover_one(
+        &self,
+        mut record: SessionRecord,
+        lock: File,
+        observe: Observer<'_>,
+    ) -> Result<Recovered> {
+        if matches!(
+            record.status,
+            Status::Preflight | Status::PlanReady | Status::Preparing
+        ) {
+            self.finish(&mut record, Status::Failed, Some("INTERRUPTED"), observe)
+                .await?;
+            return Ok(Recovered::Finished(record));
+        }
+        let game = self.installation(&record).await?;
+        let seen = scan_game(&game).await?;
+        let same_game = record.game.as_ref().is_some_and(is_alive);
+        let mut session = Session {
+            launcher: self.clone(),
+            record,
+            game,
+            child: None,
+            _lock: lock,
+        };
+        let record = &mut session.record;
+        let unclear = if same_game {
+            None
+        } else if record.game.is_none() && !seen.owned.is_empty() {
+            // Лаунчер упал, пока игра загружалась.
+            record.game = seen.owned.first().cloned();
+            None
+        } else if !seen.owned.is_empty() {
+            Some(Error::new(
+                "GAME_RUNNING_UNCONFIRMED",
+                "Игра запущена, но не той сессией, которую вёл лаунчер",
+                record.id,
+                "Закройте Elden Ring и повторите восстановление",
+            ))
+        } else if seen.uncertain {
+            Some(Error::new(
+                "GAME_STATE_UNKNOWN",
+                "Не удалось подтвердить, что игра закрыта",
+                record.id,
+                "Закройте Elden Ring и повторите восстановление",
+            ))
+        } else if record.game.is_some() {
+            // Игра этой сессии закрыта: остаётся завершение.
+            session.clean(observe).await?;
+            return Ok(session.recovered());
+        } else {
+            let profile_dir = self.workspace.profile_dir(record.profile_id);
+            let alive = match record.launcher.clone().filter(is_alive) {
+                Some(launcher) => Some(launcher),
+                None => {
+                    blocking(move || Ok(find_launcher(&profile_dir.join("generated/profile.me3"))))
+                        .await?
+                }
+            };
+            let expired = record.launch_age() > self.timing.start_timeout;
+            match alive {
+                Some(launcher) if !expired => {
+                    record.launcher = Some(launcher);
+                    record.status = Status::Starting;
+                    record.error_code = None;
+                    self.save(record, observe).await?;
+                    return Ok(Recovered::Active(Box::new(session)));
+                }
+                Some(_) => Some(start_timeout_error(record.id)),
+                None if expired => {
+                    let code = record.error_code.clone();
+                    let code = code.as_deref().unwrap_or("INTERRUPTED");
+                    session.end(Status::Failed, Some(code), observe).await?;
+                    return Ok(session.recovered());
+                }
+                // Steam или Proton могли принять запуск и ещё не показать процесс.
+                None => Some(Error::new(
+                    "LAUNCH_UNCONFIRMED",
+                    "Неизвестно, успела ли запуститься игра",
+                    record.id,
+                    "Подождите несколько минут и повторите восстановление",
+                )),
+            }
+        };
+        if let Some(e) = unclear {
+            record.status = Status::RecoveryRequired;
+            record.error_code = Some(e.code.to_owned());
+            self.save(record, observe).await?;
+            return Ok(Recovered::Unresolved(session.record, e));
+        }
+        record.status = Status::Running;
+        record.error_code = None;
+        self.save(record, observe).await?;
+        Ok(Recovered::Active(Box::new(session)))
+    }
+
+    /// Снапшот точных версий. Неизменённый профиль использует прежний, чтобы не копить записи.
+    async fn snapshot(&self, profile: &Profile) -> Result<Uuid> {
+        let current = Snapshot::new(profile)?.manifest_hash;
+        let last = self.db.snapshots(profile.id).await?.pop();
+        if let Some(last) = last.filter(|s| s.manifest_hash == current) {
+            return Ok(last.id);
+        }
+        let new = self.db.create_snapshot(profile.id).await?;
+        if new.manifest_hash != current {
+            return Err(Error::new(
+                "PROFILE_CHANGED",
+                "Профиль изменился во время проверки",
+                profile.id,
+                "Повторите запуск",
+            ));
+        }
+        Ok(new.id)
+    }
+
+    async fn save(&self, record: &SessionRecord, observe: Observer<'_>) -> Result<()> {
+        self.db.update_session(record).await?;
+        log::state(&self.workspace, record);
+        observe(record);
+        Ok(())
+    }
+
+    async fn finish(
+        &self,
+        record: &mut SessionRecord,
+        status: Status,
+        code: Option<&str>,
+        observe: Observer<'_>,
+    ) -> Result<()> {
+        record.status = status;
+        record.error_code = code.map(str::to_owned);
+        record.ended_at = status.is_finished().then(now);
+        self.save(record, observe).await
+    }
+}
+
+/// Возраст запуска по часам системы: монотонные часы не переживают падение лаунчера.
+trait LaunchAge {
+    fn launch_age(&self) -> Duration;
+}
+
+impl LaunchAge for SessionRecord {
+    fn launch_age(&self) -> Duration {
+        let since = self.launched_at.unwrap_or(self.started_at);
+        Duration::from_secs(now().saturating_sub(since).max(0) as u64)
+    }
+}
+
+impl Session {
+    pub fn record(&self) -> &SessionRecord {
+        &self.record
+    }
+
+    /// Ждёт появления игры, её закрытия и завершает сессию. Итог — `Completed`, `Failed` или
+    /// `RecoveryRequired`. Процессы никогда не убивает.
+    pub async fn wait(mut self, observe: Observer<'_>) -> Result<SessionRecord> {
+        let timing = self.launcher.timing;
+        let began = Instant::now();
+        let before = self.record.launch_age();
+        let mut launcher_gone: Option<Instant> = None;
+        let mut game_gone: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(timing.poll).await;
+            if launcher_gone.is_none() && !self.launcher_alive() {
+                launcher_gone = Some(Instant::now());
+            }
+            let seen = scan_game(&self.game).await?;
+            if self.record.status == Status::Starting {
+                if let Some(game) = seen.owned.first() {
+                    self.record.game = Some(game.clone());
+                    self.record.status = Status::Running;
+                    self.launcher.save(&self.record, observe).await?;
+                    continue;
+                }
+                let failed = self.record.exit_code.is_some_and(|code| code != 0)
+                    && launcher_gone.is_some_and(|at| at.elapsed() >= timing.settle);
+                let expired = before + began.elapsed() >= timing.start_timeout;
+                let (status, code) = match (failed, expired) {
+                    (false, false) => continue,
+                    _ if seen.uncertain => (Status::RecoveryRequired, "GAME_STATE_UNKNOWN"),
+                    (true, _) => (Status::Failed, "LAUNCHER_FAILED"),
+                    (false, true) if launcher_gone.is_none() => {
+                        (Status::RecoveryRequired, "GAME_START_TIMEOUT")
+                    }
+                    (false, true) => (Status::Failed, "GAME_NOT_STARTED"),
+                };
+                self.end(status, Some(code), observe).await?;
+                return Ok(self.record);
+            }
+            let alive = !seen.owned.is_empty()
+                || seen.uncertain
+                || self.record.game.as_ref().is_some_and(is_alive);
+            if alive {
+                game_gone = None;
+                continue;
+            }
+            if game_gone.get_or_insert_with(Instant::now).elapsed() >= timing.settle {
+                self.clean(observe).await?;
+                return Ok(self.record);
+            }
+        }
+    }
+
+    /// Запоминает код выхода. Выход лаунчера ME3 сам по себе ничего не говорит об игре.
+    fn launcher_alive(&mut self) -> bool {
+        let Some(child) = &mut self.child else {
+            return self.record.launcher.as_ref().is_some_and(is_alive);
+        };
+        match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                // Убитый сигналом процесс кода не имеет. Записываем как оболочка: 128 + номер.
+                #[cfg(unix)]
+                let signal =
+                    std::os::unix::process::ExitStatusExt::signal(&status).map(|s| 128 + s);
+                #[cfg(not(unix))]
+                let signal = None;
+                self.record.exit_code = status.code().or(signal);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Игра закрыта: копия сейва, журнал, итог. Повторяется с начала после любого сбоя.
+    async fn clean(&mut self, observe: Observer<'_>) -> Result<()> {
+        self.record.status = Status::Cleaning;
+        self.record.error_code = None;
+        self.launcher.save(&self.record, observe).await?;
+        match self.backup_after().await {
+            Ok(id) => self.record.backup_after = id,
+            Err(e) => {
+                return self
+                    .end(Status::RecoveryRequired, Some(e.code), observe)
+                    .await;
+            }
+        }
+        let crashed = self.record.exit_code.is_some_and(|code| code != 0);
+        let (status, code) = if crashed {
+            (Status::Failed, Some("GAME_CRASHED"))
+        } else {
+            (Status::Completed, None)
+        };
+        self.end(status, code, observe).await
+    }
+
+    async fn end(
+        &mut self,
+        status: Status,
+        code: Option<&str>,
+        observe: Observer<'_>,
+    ) -> Result<()> {
+        // Пока лаунчер ME3 может писать в файл, вывод остаётся на месте.
+        if status.is_finished() {
+            let redactor = self.redactor().await?;
+            log::harvest(&self.launcher.workspace, &self.record, &redactor);
+        }
+        self.launcher
+            .finish(&mut self.record, status, code, observe)
+            .await
+    }
+
+    async fn backup_after(&self) -> Result<Option<Uuid>> {
+        let Some(wanted) = &self.record.account_ref else {
+            return Ok(None);
+        };
+        let launcher = &self.launcher;
+        let profile = launcher.db.profile(self.record.profile_id).await?;
+        let account = self
+            .accounts(&profile)
+            .await?
+            .into_iter()
+            .find(|a| a.account_ref.as_str() == wanted)
+            .ok_or_else(|| {
+                Error::new(
+                    "ACCOUNT_NOT_FOUND",
+                    "Папка аккаунта этой сессии не найдена",
+                    wanted,
+                    "Подключите диск с prefix игры и повторите восстановление",
+                )
+            })?;
+        let saves = SaveManager::new(&launcher.workspace, &launcher.db, ProcessChecker);
+        Ok(saves
+            .backup_if_changed(&self.game, &profile, &account, false)
+            .await?
+            .map(|b| b.id))
+    }
+
+    async fn runtime(&self, profile: &Profile) -> Result<Option<Runtime>> {
+        let runtimes = self.launcher.db.runtimes().await?;
+        Ok(runtimes.into_iter().find(|r| r.id == profile.runtime_id))
+    }
+
+    async fn accounts(&self, profile: &Profile) -> Result<Vec<SaveAccountCandidate>> {
+        let Some(runtime) = self.runtime(profile).await? else {
+            return Ok(vec![]);
+        };
+        let launcher = &self.launcher;
+        let place = SaveLocation::from_runtime(&runtime, None)?;
+        Ok(
+            SaveManager::new(&launcher.workspace, &launcher.db, ProcessChecker)
+                .discover(&place)?
+                .candidates,
+        )
+    }
+
+    async fn redactor(&self) -> Result<log::Redactor> {
+        let mut hide = log::Redactor::default();
+        let profile = self.launcher.db.profile(self.record.profile_id).await?;
+        // Без списка аккаунтов остаётся общее правило для SteamID.
+        for account in self.accounts(&profile).await.unwrap_or_default() {
+            if let Some(name) = account.save_dir().file_name() {
+                hide.hide(&name.to_string_lossy(), account.account_ref.as_str());
+            }
+        }
+        let mut hide_path = |path: &Path, label| hide.hide(&path.to_string_lossy(), label);
+        hide_path(&self.game.game_root, "<game>");
+        hide_path(&self.launcher.workspace.locations().data, "<data>");
+        hide_path(&self.launcher.workspace.locations().library, "<library>");
+        if let Some(runtime) = self.runtime(&profile).await? {
+            if let Some(path) = &runtime.prefix_path {
+                hide_path(path, "<prefix>");
+            }
+            if let Some(path) = &runtime.steam_dir {
+                hide_path(path, "<steam>");
+            }
+        }
+        if let Some(home) = std::env::home_dir() {
+            hide_path(&home, "<home>");
+            if let Some(name) = home.file_name() {
+                hide_path(Path::new(name), "<user>");
+            }
+        }
+        Ok(hide)
+    }
+
+    fn recovered(self) -> Recovered {
+        if self.record.status.is_finished() {
+            return Recovered::Finished(self.record);
+        }
+        let code = self.record.error_code.clone().unwrap_or_default();
+        Recovered::Unresolved(
+            self.record,
+            Error::new(
+                "RECOVERY_REQUIRED",
+                "Игра закрыта, но завершить сессию не удалось",
+                code,
+                "Устраните причину и повторите восстановление",
+            ),
+        )
+    }
+}
+
+fn session_lock_file(workspace: &Workspace, installation_id: Uuid) -> Result<File> {
+    let dir = workspace.locations().data.join("locks");
+    let path = dir.join(format!("session-{installation_id}.lock"));
+    fs::create_dir_all(dir)
+        .and_then(|()| File::create(path))
+        .map_err(|e| session_io("Не удалось открыть блокировку сессии", &e))
+}
+
+/// `None`, если сессию этой установки ведёт другой процесс или другое значение `Session`.
+fn lock_session(workspace: &Workspace, installation_id: Uuid) -> Result<Option<File>> {
+    let file = session_lock_file(workspace, installation_id)?;
+    // `session_is_locked` берёт общую блокировку на мгновение, поэтому одна неудача ничего не значит.
+    for _ in 0..10 {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryLockError::Error(e)) => {
+                return Err(session_io("Ошибка блокировки сессии", &e));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn session_is_locked(workspace: &Workspace, installation_id: Uuid) -> Result<bool> {
+    match session_lock_file(workspace, installation_id)?.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(session_io("Ошибка блокировки сессии", &e)),
+    }
+}
+
+fn session_active(installation_id: Uuid) -> Error {
+    Error::new(
+        "SESSION_ACTIVE",
+        "Игра уже запускается или работает",
+        installation_id,
+        "Дождитесь завершения текущей сессии",
+    )
+}
+
+fn session_unfinished(old: &SessionRecord) -> Error {
+    Error::new(
+        "SESSION_UNFINISHED",
+        "Прошлая сессия не завершена",
+        format!("{}: {}", old.id, old.status.as_str()),
+        "Выполните восстановление сессии",
+    )
+}
+
+fn start_timeout_error(id: Uuid) -> Error {
+    Error::new(
+        "GAME_START_TIMEOUT",
+        "ME3 работает, но игра не появилась",
+        id,
+        "Закройте окна ME3 и Proton, затем повторите восстановление",
+    )
+}
+
+fn session_io(message: &'static str, error: &io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::new(
+            "DISK_FULL",
+            "Недостаточно места на диске",
+            error.kind(),
+            "Освободите место и повторите",
+        ),
+        _ => Error::new(
+            "SESSION_IO_ERROR",
+            message,
+            error.kind(),
+            "Проверьте права доступа к папке приложения и повторите",
+        ),
+    }
+}
+
+/// Профиль ME3 никогда не бывает записан наполовину.
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let temp = path.with_extension("me3.tmp");
+    let write = || -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut file = File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temp, path)
+    };
+    write().map_err(|e| session_io("Не удалось записать профиль ME3", &e))
+}
+
+/// Без оболочки: аргументы передаются списком. Своя группа процессов, чтобы Ctrl+C в терминале
+/// лаунчера не закрыл игру. Переменные Steam и Wine не задаём (ADR 0001).
+fn spawn(plan: &SessionPlan, output: &Path) -> Result<Child> {
+    let start = || -> io::Result<Child> {
+        let out = log::create_raw(output)?;
+        let mut command = Command::new(&plan.program);
+        command
+            .args(&plan.argv)
+            .current_dir(&plan.cwd)
+            .stdin(Stdio::null())
+            .stderr(out.try_clone()?)
+            .stdout(out);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.spawn()
+    };
+    start().map_err(|e| {
+        let _ = fs::remove_file(output);
+        let _ = output.parent().map(fs::remove_dir);
+        Error::new(
+            "LAUNCHER_SPAWN_FAILED",
+            "Не удалось запустить программу запуска",
+            e.kind(),
+            "Проверьте установку ME3 и Steam",
+        )
+    })
+}
+
+async fn scan_game(game: &GameInstallation) -> Result<Scan> {
+    let (root, exe) = (game.game_root.clone(), game.exe_path.clone());
+    blocking(move || Ok(scan(&root, &exe))).await
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| {
+        Err(Error::new(
+            "SESSION_TASK_FAILED",
+            "Проверка сессии прервана внутренней ошибкой",
+            e,
+            "Повторите действие",
+        ))
+    })
+}

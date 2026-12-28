@@ -1,0 +1,985 @@
+//! B05, часть 2: запуск, наблюдение и восстановление. Настоящих игры, Steam и ME3 здесь нет:
+//! их заменяет скрипт во временной папке, который показывает в /proc имя `eldenring.exe`.
+#![cfg(target_os = "linux")]
+
+#[path = "../../er-platform/tests/common/mod.rs"]
+mod platform;
+
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+use er_core::*;
+use er_launch::{
+    Action, LaunchRequest, Launcher, Preflight, Recovered, SessionPlan, Timing,
+    saves::{GameProcessChecker, GameProcessState, SaveLocation, SaveManager},
+};
+use er_platform::{Discovery, refresh};
+use er_storage::{
+    Locations, ProcessStamp, SaveOrigin, SessionRecord, SessionStatus as Status, Storage, Workspace,
+};
+use serde_json::json;
+use tokio::sync::{Mutex, MutexGuard};
+use uuid::Uuid;
+
+const STEAM_ID: &str = "76561198000012345";
+const ARCHIVE: &str = "0284fe3e7b223f3f8d7cfbd6011915f3916375e94f417dc266613a10adcfba17";
+const TIMING: Timing = Timing {
+    poll: Duration::from_millis(20),
+    settle: Duration::from_millis(150),
+    start_timeout: Duration::from_secs(2),
+};
+
+/// Поддельная игра другого теста видна в /proc и сделала бы ответ «неизвестно». Тесты идут по одному.
+static ONE_GAME: Mutex<()> = Mutex::const_new(());
+
+/// Играет роль `me3` и `steam.sh`. Поведение задают файлы в папке `ctl`.
+const FAKE: &str = r#"#!/bin/bash
+dir="$(dirname "$0")"
+ctl="$dir/../ctl"; [ -d "$ctl" ] || ctl="$dir/ctl"
+if [ "$1" = --version ]; then cat "$ctl/version"; exit 0; fi
+printf '%s\n' "$@" > "$ctl/argv"
+echo "папка $PWD, аккаунт 76561198000012345"
+mode="$(cat "$ctl/mode")"
+case "$mode" in
+  fail) echo "ошибка" >&2; exit 3 ;;
+  silent) exit 0 ;;
+  hang) for ((i = 0; i < 1500; i++)); do [ -e "$ctl/stop" ] && exit 0; sleep 0.02; done; exit 0 ;;
+esac
+exe="$(cat "$ctl/exe")"
+( cd "$(dirname "$exe")" && exec -a "Z:${exe//\//\\}" /bin/bash "$ctl/game.sh" "$ctl" ) &
+[ "$mode" = detach ] && exit 0
+wait $!
+"#;
+const GAME: &str = r#"
+for ((i = 0; i < 1500; i++)); do [ -e "$1/stop" ] && break; sleep 0.02; done
+[ -s "$1/save" ] && printf 'PROGRESS' > "$(cat "$1/save")"
+exit "$(cat "$1/code")"
+"#;
+
+/// Скрипт пишется один раз до первого запуска: иначе параллельный fork дал бы ETXTBSY.
+fn fake() -> &'static Path {
+    static FILE: OnceLock<PathBuf> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-me3");
+        fs::write(&path, FAKE).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    })
+}
+
+struct Env {
+    fx: platform::Fixture,
+    workspace: Workspace,
+    db: Storage,
+    found: Discovery,
+    launcher: Launcher,
+    game: GameInstallation,
+    runtime: Runtime,
+    profile: Profile,
+    vanilla: Profile,
+    account: String,
+    saves: PathBuf,
+    ctl: PathBuf,
+    _one: MutexGuard<'static, ()>,
+}
+
+fn workspace(root: &Path) -> Workspace {
+    Workspace::open(Locations {
+        data: root.join("Данные"),
+        config: root.join("config"),
+        cache: root.join("cache"),
+        library: root.join("Данные"),
+    })
+    .unwrap()
+}
+
+impl Env {
+    async fn new() -> Self {
+        let one = ONE_GAME.lock().await;
+        let fx = platform::Fixture::new();
+        let steam = fx.steam();
+        platform::steam(&steam, &[&steam]);
+        let root = platform::game(&steam);
+        platform::proton(&steam.join("steamapps/common/Proton 11.0"), "proton-11.0-3");
+        let prefix = platform::prefix(&steam, "1245620", true);
+        let saves = prefix
+            .join("drive_c/users/steamuser/AppData/Roaming/EldenRing")
+            .join(STEAM_ID);
+        platform::write(saves.join("ER0000.sl2"), "VANILLA");
+
+        let workspace = workspace(&fx.root);
+        let db = Storage::open(&workspace.db_path()).await.unwrap();
+        let engine = EngineVersion {
+            id: Uuid::new_v4(),
+            engine: "me3".into(),
+            version: "0.14.0".into(),
+            target: "linux-amd64".into(),
+            artifact_hash: ARCHIVE.parse().unwrap(),
+            path: workspace.tools_dir().join("me3"),
+            status: EngineStatus::Installed,
+        };
+        for name in ["me3.exe", "me3-launcher.exe", "me3_mod_host.dll"] {
+            platform::write(engine.path.join("bin/win64").join(name), "");
+        }
+        symlink(fake(), engine.path.join("bin/me3")).unwrap();
+        symlink(fake(), steam.join("steam.sh")).unwrap();
+        let ctl = engine.path.join("ctl");
+        for (name, text) in [
+            ("version", "me3 0.14.0"),
+            ("mode", "normal"),
+            ("code", "0"),
+            ("exe", root.join("eldenring.exe").to_str().unwrap()),
+            ("game.sh", GAME),
+        ] {
+            platform::write(ctl.join(name), text);
+        }
+        symlink(&ctl, steam.join("ctl")).unwrap();
+
+        let found = refresh(&db, fx.sources()).await.unwrap();
+        let game = found.installations[0].installation.clone();
+        let runtime = found.runners[0].runtime(Some(&found.prefixes[0])).unwrap();
+        db.save_runtime(&runtime).await.unwrap();
+        db.save_engine_version(&engine).await.unwrap();
+        let mut profile = Profile::new("Сборка", game.id, runtime.id, ProfileMode::Modded);
+        profile.engine_version_id = Some(engine.id);
+        db.save_profile(&profile).await.unwrap();
+        let vanilla = Profile::new("Ваниль", game.id, runtime.id, ProfileMode::Vanilla);
+        db.save_profile(&vanilla).await.unwrap();
+        let launcher = Launcher::with_timing(workspace.clone(), db.clone(), TIMING);
+        let account = SaveManager::new(&workspace, &db, launcher.game_guard())
+            .discover(&SaveLocation::Prefix(prefix))
+            .unwrap()
+            .candidates[0]
+            .account_ref
+            .to_string();
+        Self {
+            fx,
+            workspace,
+            db,
+            found,
+            launcher,
+            game,
+            runtime,
+            profile,
+            vanilla,
+            account,
+            saves,
+            ctl,
+            _one: one,
+        }
+    }
+
+    fn request(&self, profile: &Profile) -> LaunchRequest {
+        LaunchRequest {
+            profile_id: profile.id,
+            account_ref: Some(self.account.clone()),
+            confirm_first_copy: true,
+        }
+    }
+
+    fn set(&self, name: &str, text: &str) {
+        fs::write(self.ctl.join(name), text).unwrap();
+    }
+
+    fn own_save(&self) -> PathBuf {
+        self.saves
+            .join(format!("rk-{}.sl2", self.profile.id.simple()))
+    }
+
+    async fn check(&self, profile: &Profile) -> Preflight {
+        self.launcher
+            .preflight(&self.found, &self.request(profile))
+            .await
+            .unwrap()
+    }
+
+    async fn plan(&self, profile: &Profile) -> SessionPlan {
+        let result = self.check(profile).await;
+        result.plan.unwrap_or_else(|| panic!("{:?}", result.checks))
+    }
+
+    async fn blockers(&self, request: &LaunchRequest) -> Vec<&'static str> {
+        let result = self.launcher.preflight(&self.found, request).await.unwrap();
+        assert!(result.plan.is_none());
+        result
+            .checks
+            .iter()
+            .filter(|c| c.issue.error.severity == Severity::Blocker)
+            .inspect(|c| assert!(!c.actions.is_empty(), "{:?}", c.issue.error.code))
+            .map(|c| c.issue.error.code)
+            .collect()
+    }
+
+    async fn start(&self, profile: &Profile) -> Result<er_launch::Session> {
+        self.launcher
+            .start(&self.found, &self.request(profile), &mut |_| {})
+            .await
+    }
+
+    /// Ждёт, пока сессия увидит игру, закрывает её и возвращает итог и пройденные состояния.
+    async fn play(&self, session: er_launch::Session) -> (SessionRecord, Vec<Status>) {
+        let _ = fs::remove_file(self.ctl.join("stop"));
+        let task = tokio::spawn(async move {
+            let mut states = Vec::new();
+            let end = session.wait(&mut |s| states.push(s.status)).await.unwrap();
+            (end, states)
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.db.unfinished_sessions().await.unwrap()[0].status != Status::Running {
+            assert!(Instant::now() < deadline, "сессия не увидела игру");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.stop();
+        task.await.unwrap()
+    }
+
+    /// Закрывает поддельную игру.
+    fn stop(&self) {
+        self.set("stop", "");
+    }
+
+    fn restart(&self) {
+        fs::remove_file(self.ctl.join("stop")).unwrap();
+    }
+
+    fn game_state(&self) -> GameProcessState {
+        // Пока жив `Session`, ответ `Running` относится к сессии, а не к процессу.
+        self.launcher
+            .game_guard()
+            .check_game_process(&self.game)
+            .unwrap()
+    }
+
+    fn wait_for(&self, state: GameProcessState) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.game_state() != state {
+            assert!(Instant::now() < deadline, "не дождались {state:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    async fn recover(&self) -> Recovered {
+        let mut all = self.launcher.recover(&mut |_| {}).await.unwrap();
+        assert_eq!(all.len(), 1);
+        all.pop().unwrap()
+    }
+
+    /// Восстановление ничего не нашло, обе кнопки запуска снова доступны.
+    async fn assert_clean(&self) {
+        assert!(self.launcher.recover(&mut |_| {}).await.unwrap().is_empty());
+        self.plan(&self.profile).await;
+        self.plan(&self.vanilla).await;
+        assert_eq!(fs::read(self.saves.join("ER0000.sl2")).unwrap(), b"VANILLA");
+        let journal = self.workspace.locations().data.join("transactions");
+        assert_eq!(fs::read_dir(journal).unwrap().count(), 0);
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // Не оставляем поддельную игру, даже если тест упал.
+        let _ = fs::write(self.ctl.join("stop"), "");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.launcher.game_guard().check_game_process(&self.game)
+            == Ok(GameProcessState::Running)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn finished(result: Recovered) -> SessionRecord {
+    match result {
+        Recovered::Finished(record) => record,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn unresolved(result: Recovered) -> &'static str {
+    match result {
+        Recovered::Unresolved(record, e) => {
+            assert_eq!(record.status, Status::RecoveryRequired);
+            e.code
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn normal_cycle_keeps_the_vanilla_save() {
+    let env = Env::new().await;
+    let plan = env.plan(&env.profile).await;
+    assert!(plan.copies_vanilla_save && plan.backs_up_save);
+    // Проверка ничего не пишет.
+    assert!(!env.own_save().exists());
+    assert!(!plan.cwd.exists());
+
+    env.set("save", env.own_save().to_str().unwrap());
+    let mut states = Vec::new();
+    let session = env
+        .launcher
+        .start(&env.found, &env.request(&env.profile), &mut |s| {
+            states.push(s.status)
+        })
+        .await
+        .unwrap();
+    let (first, rest) = env.play(session).await;
+    states.extend(rest);
+    states.dedup();
+    assert_eq!(
+        states,
+        [
+            Status::Preflight,
+            Status::PlanReady,
+            Status::Preparing,
+            Status::Starting,
+            Status::Running,
+            Status::Cleaning,
+            Status::Completed
+        ]
+    );
+    assert_eq!(
+        (first.error_code.as_deref(), first.exit_code),
+        (None, Some(0))
+    );
+    assert_eq!(env.db.session(first.id).await.unwrap(), first);
+
+    // ME3 получил ровно показанный план.
+    let argv = fs::read_to_string(env.ctl.join("argv")).unwrap();
+    assert_eq!(argv.lines().collect::<Vec<_>>(), plan.argv);
+    let (path, text) = plan.generated_profile.unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+
+    // До игры — копия обычного сейва, после — отдельного с новым прогрессом.
+    let before = env
+        .db
+        .save_backup_by_id(first.backup_before.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(before.source_kind, SaveOrigin::Vanilla);
+    assert_eq!(fs::read(before.path).unwrap(), b"VANILLA");
+    let after = env
+        .db
+        .save_backup_by_id(first.backup_after.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(after.path).unwrap(), b"PROGRESS");
+    assert_eq!(fs::read(env.own_save()).unwrap(), b"PROGRESS");
+    env.assert_clean().await;
+
+    // Журнал есть, личных данных в нём нет.
+    let log = env.workspace.locations().data.join("logs");
+    let log = fs::read_to_string(log.join(format!("session-{}.jsonl", first.id))).unwrap();
+    assert!(
+        log.contains("<data>") && log.contains(&env.account),
+        "{log}"
+    );
+    assert!(!log.contains(STEAM_ID) && !log.contains(env.fx.root.to_str().unwrap()));
+
+    // Второй запуск без изменений не плодит копии и снапшоты.
+    env.set("save", "");
+    env.restart();
+    let (second, _) = env.play(env.start(&env.profile).await.unwrap()).await;
+    assert_eq!(second.status, Status::Completed);
+    assert_eq!(second.backup_before, first.backup_after);
+    assert_eq!(second.backup_after, first.backup_after);
+    assert_eq!(second.snapshot_id, first.snapshot_id);
+}
+
+/// Выход лаунчера ME3 — это ещё не выход игры.
+#[tokio::test]
+async fn launcher_exit_is_not_game_exit() {
+    let env = Env::new().await;
+    env.set("mode", "detach");
+    let session = env.start(&env.profile).await.unwrap();
+    let task = tokio::spawn(async move {
+        let mut last = None;
+        let result = session.wait(&mut |s| last = Some(s.status)).await;
+        (result, last)
+    });
+    env.wait_for(GameProcessState::Running);
+    tokio::time::sleep(TIMING.settle * 6).await;
+    assert!(!task.is_finished());
+    assert_eq!(
+        env.db.unfinished_sessions().await.unwrap()[0].status,
+        Status::Running
+    );
+    env.stop();
+    let (result, last) = task.await.unwrap();
+    assert_eq!(result.unwrap().status, Status::Completed);
+    assert_eq!(last, Some(Status::Completed));
+    env.assert_clean().await;
+}
+
+#[tokio::test]
+async fn start_failures_are_explained() {
+    let env = Env::new().await;
+    for (mode, code, exit) in [
+        ("fail", "LAUNCHER_FAILED", 3),
+        ("silent", "GAME_NOT_STARTED", 0),
+    ] {
+        env.set("mode", mode);
+        let session = env.start(&env.profile).await.unwrap();
+        let end = session.wait(&mut |_| {}).await.unwrap();
+        assert_eq!(end.status, Status::Failed);
+        assert_eq!(end.error_code.as_deref(), Some(code));
+        assert_eq!(end.exit_code, Some(exit));
+        env.assert_clean().await;
+    }
+
+    // ME3 завис: неизвестно, появится ли игра. До выяснения не запускается ничего.
+    env.set("mode", "hang");
+    let session = env.start(&env.profile).await.unwrap();
+    let end = session.wait(&mut |_| {}).await.unwrap();
+    assert_eq!(end.status, Status::RecoveryRequired);
+    assert_eq!(end.error_code.as_deref(), Some("GAME_START_TIMEOUT"));
+    for profile in [&env.profile, &env.vanilla] {
+        assert_eq!(
+            env.start(profile).await.unwrap_err().code,
+            "SESSION_UNFINISHED"
+        );
+        assert_eq!(
+            env.blockers(&env.request(profile)).await,
+            ["SESSION_UNFINISHED"]
+        );
+    }
+    // Возраст запуска хранится в целых секундах.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(unresolved(env.recover().await), "GAME_START_TIMEOUT");
+    env.stop();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let end = finished(env.recover().await);
+    assert_eq!(end.status, Status::Failed);
+    env.assert_clean().await;
+}
+
+#[tokio::test]
+async fn crashed_game_still_gets_a_backup() {
+    let env = Env::new().await;
+    env.set("code", "139");
+    env.set("save", env.own_save().to_str().unwrap());
+    let (end, _) = env.play(env.start(&env.profile).await.unwrap()).await;
+    assert_eq!(end.status, Status::Failed);
+    assert_eq!(end.error_code.as_deref(), Some("GAME_CRASHED"));
+    assert_eq!(end.exit_code, Some(139));
+    let copy = env
+        .db
+        .save_backup_by_id(end.backup_after.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(copy.path).unwrap(), b"PROGRESS");
+    env.assert_clean().await;
+}
+
+#[tokio::test]
+async fn second_launch_and_save_changes_are_refused() {
+    let env = Env::new().await;
+    let session = env.start(&env.profile).await.unwrap();
+    // Процесса игры может ещё не быть, но подменять сейв уже нельзя.
+    assert_eq!(env.game_state(), GameProcessState::Running);
+    for profile in [&env.profile, &env.vanilla] {
+        assert_eq!(env.start(profile).await.unwrap_err().code, "SESSION_ACTIVE");
+        assert_eq!(
+            env.blockers(&env.request(profile)).await[0],
+            "SESSION_ACTIVE"
+        );
+    }
+    assert!(matches!(env.recover().await, Recovered::Busy(_)));
+    let saves = SaveManager::new(&env.workspace, &env.db, env.launcher.game_guard());
+    let account = saves
+        .discover(&SaveLocation::from_runtime(&env.runtime, None).unwrap())
+        .unwrap()
+        .candidates
+        .remove(0);
+    let refused = saves
+        .backup(&env.game, &env.profile, &account, false, None)
+        .await;
+    assert_eq!(refused.unwrap_err().code, "GAME_RUNNING");
+    assert_eq!(
+        env.db
+            .edit_profile(env.profile.id, |p| {
+                p.name = "Новое".into();
+                Ok(())
+            })
+            .await
+            .unwrap_err()
+            .code,
+        "PROFILE_IN_SESSION"
+    );
+
+    // Лаунчер бросил сессию, игра работает: обычная проверка видит процесс.
+    drop(session);
+    env.wait_for(GameProcessState::Running);
+    let blockers = env.blockers(&env.request(&env.vanilla)).await;
+    assert_eq!(blockers[0], "SESSION_UNFINISHED");
+    let Recovered::Active(session) = env.recover().await else {
+        panic!("игра работает");
+    };
+    assert_eq!(env.play(*session).await.0.status, Status::Completed);
+    env.assert_clean().await;
+}
+
+/// Игру запустили не через лаунчер.
+#[tokio::test]
+async fn game_started_elsewhere_blocks_launch() {
+    let env = Env::new().await;
+    let mut outside = outside_game(&env);
+    env.wait_for(GameProcessState::Running);
+    assert_eq!(
+        env.blockers(&env.request(&env.profile)).await,
+        ["GAME_RUNNING"]
+    );
+    assert_eq!(
+        env.start(&env.profile).await.unwrap_err().code,
+        "GAME_RUNNING"
+    );
+    env.stop();
+    outside.wait().unwrap();
+    // Неудачная проверка не оставила незавершённой сессии.
+    env.assert_clean().await;
+}
+
+fn outside_game(env: &Env) -> Child {
+    Command::new(env.ctl.join("../bin/me3"))
+        .args(["launch"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// Настоящее падение: отдельный процесс вызывает `abort` сразу после записи состояния.
+#[tokio::test]
+#[ignore = "вспомогательный процесс для crash_at_every_state"]
+async fn crash_helper() {
+    let Ok(root) = std::env::var("RK_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let (point, count) = (
+        std::env::var("RK_POINT").unwrap(),
+        std::env::var("RK_COUNT").unwrap().parse::<u32>().unwrap(),
+    );
+    let request: LaunchRequest =
+        serde_json::from_str(&std::env::var("RK_REQUEST").unwrap()).unwrap();
+    let workspace = workspace(&root);
+    let db = Storage::open(&workspace.db_path()).await.unwrap();
+    let home = root.join("Дом игрока");
+    let sources = er_platform::Sources::linux(&home, &home.join(".local/share"));
+    let found = refresh(&db, sources).await.unwrap();
+    let launcher = Launcher::with_timing(workspace, db, TIMING);
+    let mut seen = 0;
+    let mut observe = |s: &SessionRecord| {
+        if s.status.as_str() == point {
+            seen += 1;
+            if seen == count {
+                std::process::abort();
+            }
+        }
+    };
+    let session = launcher
+        .start(&found, &request, &mut observe)
+        .await
+        .unwrap();
+    let _ = session.wait(&mut observe).await;
+    unreachable!("лаунчер должен был упасть");
+}
+
+fn crash(env: &Env, point: &str, count: u32) {
+    let request = json!({
+        "profileId": env.profile.id, "accountRef": env.account, "confirmFirstCopy": true,
+    });
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_helper", "--ignored"])
+        .env("RK_ROOT", &env.fx.root)
+        .env("RK_POINT", point)
+        .env("RK_COUNT", count.to_string())
+        .env("RK_REQUEST", request.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(6),
+        "{point}: лаунчер не упал"
+    );
+}
+
+#[tokio::test]
+async fn crash_before_the_process_starts() {
+    for (point, count) in [
+        ("preflight", 1),
+        ("plan_ready", 1),
+        ("preparing", 1),
+        // Копия сейва уже сделана, отдельного сейва ещё нет.
+        ("preparing", 2),
+    ] {
+        let env = Env::new().await;
+        crash(&env, point, count);
+        assert_eq!(
+            env.start(&env.vanilla).await.unwrap_err().code,
+            "SESSION_UNFINISHED",
+            "{point}"
+        );
+        let end = finished(env.recover().await);
+        assert_eq!(end.status, Status::Failed);
+        assert_eq!(end.error_code.as_deref(), Some("INTERRUPTED"));
+        assert!(!env.ctl.join("argv").exists(), "{point}: запуска не было");
+        env.assert_clean().await;
+    }
+}
+
+#[tokio::test]
+async fn crash_around_the_process_start() {
+    // Состояние записано, процесс ещё не создан: снаружи это не отличить от запуска через Steam.
+    let env = Env::new().await;
+    crash(&env, "starting", 1);
+    assert_eq!(unresolved(env.recover().await), "LAUNCH_UNCONFIRMED");
+    assert_eq!(
+        env.blockers(&env.request(&env.vanilla)).await,
+        ["SESSION_UNFINISHED"]
+    );
+    tokio::time::sleep(TIMING.start_timeout + Duration::from_millis(1100)).await;
+    let end = finished(env.recover().await);
+    assert_eq!(end.status, Status::Failed);
+    env.assert_clean().await;
+    drop(env);
+
+    // Процесс создан, игра появляется уже без лаунчера.
+    let env = Env::new().await;
+    crash(&env, "starting", 2);
+    env.wait_for(GameProcessState::Running);
+    resume_and_close(&env).await;
+}
+
+async fn resume_and_close(env: &Env) {
+    env.set("save", env.own_save().to_str().unwrap());
+    let Recovered::Active(session) = env.recover().await else {
+        panic!("игра работает");
+    };
+    assert_eq!(session.record().status, Status::Running);
+    // Пока игра работает, повторное восстановление ничего не трогает.
+    assert!(matches!(env.recover().await, Recovered::Busy(_)));
+    env.stop();
+    let end = session.wait(&mut |_| {}).await.unwrap();
+    assert_eq!(end.status, Status::Completed);
+    let copy = env
+        .db
+        .save_backup_by_id(end.backup_after.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(copy.path).unwrap(), b"PROGRESS");
+    env.assert_clean().await;
+}
+
+#[tokio::test]
+async fn crash_while_the_game_runs() {
+    let env = Env::new().await;
+    crash(&env, "running", 1);
+    env.wait_for(GameProcessState::Running);
+    resume_and_close(&env).await;
+    drop(env);
+
+    // Игру закрыли до перезапуска лаунчера.
+    let env = Env::new().await;
+    crash(&env, "running", 1);
+    env.stop();
+    env.wait_for(GameProcessState::NotRunning);
+    let end = finished(env.recover().await);
+    assert_eq!(end.status, Status::Completed);
+    assert!(end.backup_after.is_some());
+    env.assert_clean().await;
+}
+
+#[tokio::test]
+async fn crash_while_cleaning_and_repeated_recovery() {
+    let env = Env::new().await;
+    env.set("save", env.own_save().to_str().unwrap());
+    // Игра закроется сама, как только лаунчер её увидит.
+    let ctl = env.ctl.clone();
+    let closer = std::thread::spawn(move || {
+        while !ctl.join("argv").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        fs::write(ctl.join("stop"), "").unwrap();
+    });
+    crash(&env, "cleaning", 1);
+    closer.join().unwrap();
+
+    // Завершить нельзя: рядом с сейвом файл незаконченной синхронизации.
+    let marker = env.saves.join("upload.tmp");
+    fs::write(&marker, "").unwrap();
+    for _ in 0..2 {
+        assert_eq!(unresolved(env.recover().await), "RECOVERY_REQUIRED");
+        let left = &env.db.unfinished_sessions().await.unwrap()[0];
+        assert_eq!(left.error_code.as_deref(), Some("EXTERNAL_SYNC_CONFLICT"));
+    }
+    assert_eq!(
+        env.start(&env.vanilla).await.unwrap_err().code,
+        "SESSION_UNFINISHED"
+    );
+    fs::remove_file(marker).unwrap();
+    let end = finished(env.recover().await);
+    assert_eq!(end.status, Status::Completed);
+    let copy = env
+        .db
+        .save_backup_by_id(end.backup_after.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(copy.path).unwrap(), b"PROGRESS");
+    env.assert_clean().await;
+}
+
+/// Prefix удалён, поэтому обычное восстановление невозможно. Выйти можно только явно.
+#[tokio::test]
+async fn hopeless_session_can_be_dismissed() {
+    let env = Env::new().await;
+    crash(&env, "running", 1);
+    let id = env.db.unfinished_sessions().await.unwrap()[0].id;
+    let running = env.launcher.dismiss(id, &mut |_| {}).await;
+    assert_eq!(running.unwrap_err().code, "GAME_RUNNING");
+    env.stop();
+    env.wait_for(GameProcessState::NotRunning);
+    let hidden = env.saves.with_file_name("унесён");
+    fs::rename(&env.saves, &hidden).unwrap();
+    assert_eq!(unresolved(env.recover().await), "RECOVERY_REQUIRED");
+    // Поддельный ME3 завершается сразу вслед за игрой, но не мгновенно.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for _ in 0..2 {
+        let end = env.launcher.dismiss(id, &mut |_| {}).await.unwrap();
+        assert_eq!(end.error_code.as_deref(), Some("DISMISSED"));
+    }
+    fs::rename(hidden, &env.saves).unwrap();
+    env.assert_clean().await;
+}
+
+/// PID из журнала мёртв, но игра работает: это другая игра, её сейв трогать нельзя.
+#[tokio::test]
+async fn another_game_after_a_crash_is_ambiguous() {
+    let env = Env::new().await;
+    crash(&env, "running", 1);
+    let mut left = env.db.unfinished_sessions().await.unwrap().remove(0);
+    left.game = Some(ProcessStamp {
+        start: 1,
+        ..left.game.unwrap()
+    });
+    env.db.update_session(&left).await.unwrap();
+    assert_eq!(unresolved(env.recover().await), "GAME_RUNNING_UNCONFIRMED");
+    env.stop();
+    env.wait_for(GameProcessState::NotRunning);
+    assert_eq!(finished(env.recover().await).status, Status::Completed);
+    env.assert_clean().await;
+}
+
+/// Сценарий, который ME3 не поддерживает, отклоняется до любых записей и запусков.
+#[tokio::test]
+async fn unsupported_installation_is_refused() {
+    let env = Env::new().await;
+    let root = env.fx.root.join("Копия");
+    platform::game_files(&root);
+    let manual = er_platform::add_manual(&env.db, &root).await.unwrap();
+    let mut profile = env.profile.clone();
+    profile.id = Uuid::new_v4();
+    profile.name = "Ручная".into();
+    profile.installation_id = manual.installation.id;
+    env.db.save_profile(&profile).await.unwrap();
+    let mut vanilla = Profile::new(
+        "Ручная ваниль",
+        manual.installation.id,
+        env.runtime.id,
+        ProfileMode::Vanilla,
+    );
+    vanilla.engine_version_id = None;
+    env.db.save_profile(&vanilla).await.unwrap();
+
+    // Игра в Steam зарегистрирована, но запускать предлагают другую копию.
+    let found = refresh(&env.db, env.fx.sources()).await.unwrap();
+    let refused = |found: Discovery, profile: Profile| {
+        let (launcher, request) = (env.launcher.clone(), env.request(&profile));
+        async move {
+            let error = launcher
+                .start(&found, &request, &mut |_| {})
+                .await
+                .unwrap_err();
+            error.code
+        }
+    };
+    assert_eq!(
+        refused(found.clone(), profile.clone()).await,
+        "LAUNCH_NOT_SUPPORTED"
+    );
+    assert_eq!(
+        refused(found, vanilla.clone()).await,
+        "LAUNCH_NOT_SUPPORTED"
+    );
+
+    // Steam не знает игру вовсе.
+    fs::remove_file(env.fx.steam().join("steamapps/appmanifest_1245620.acf")).unwrap();
+    fs::remove_dir_all(env.game.game_root.parent().unwrap()).unwrap();
+    let found = refresh(&env.db, env.fx.sources()).await.unwrap();
+    assert_eq!(
+        refused(found.clone(), profile.clone()).await,
+        "STEAM_GAME_REQUIRED"
+    );
+    assert_eq!(refused(found, vanilla).await, "STEAM_GAME_REQUIRED");
+    assert!(!env.ctl.join("argv").exists());
+    assert!(!env.workspace.profile_dir(profile.id).exists());
+    assert!(env.db.save_backups(profile.id).await.unwrap().is_empty());
+    assert!(env.db.unfinished_sessions().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn preflight_reports_every_problem_with_actions() {
+    let env = Env::new().await;
+    let ok = env.request(&env.profile);
+    assert_eq!(
+        env.blockers(&LaunchRequest {
+            account_ref: None,
+            ..ok.clone()
+        })
+        .await,
+        ["ACCOUNT_NOT_SELECTED"]
+    );
+    assert_eq!(
+        env.blockers(&LaunchRequest {
+            account_ref: Some("acct-0".into()),
+            ..ok.clone()
+        })
+        .await,
+        ["ACCOUNT_NOT_FOUND"]
+    );
+    let unconfirmed = LaunchRequest {
+        confirm_first_copy: false,
+        ..ok.clone()
+    };
+    assert_eq!(
+        env.blockers(&unconfirmed).await,
+        ["FIRST_COPY_CONFIRMATION"]
+    );
+    let checks = env
+        .launcher
+        .preflight(&env.found, &unconfirmed)
+        .await
+        .unwrap();
+    let text = serde_json::to_value(&checks).unwrap();
+    assert!(text["checks"].as_array().unwrap().iter().any(|c| {
+        c["code"] == "FIRST_COPY_CONFIRMATION" && c["actions"] == json!(["confirm_first_copy"])
+    }));
+
+    // Сразу несколько причин: другая версия ME3 и одинокий .bak.
+    env.set("version", "me3 0.15.0");
+    let lone = env.own_save().with_extension("sl2.bak");
+    fs::write(&lone, "ONLY").unwrap();
+    assert_eq!(
+        env.blockers(&ok).await,
+        ["ENGINE_VERSION_MISMATCH", "SAVE_ONLY_BAK"]
+    );
+    fs::remove_file(lone).unwrap();
+    env.set("version", "me3 0.14.0");
+
+    // Мод испорчен после установки.
+    let item = Mod {
+        id: Uuid::new_v4(),
+        name: "Мод".into(),
+        author: None,
+        provider: Provider::Local,
+        provider_game: None,
+        provider_mod_id: None,
+        source_url: None,
+        created_at: now(),
+    };
+    let version = ModVersion {
+        id: Uuid::new_v4(),
+        mod_id: item.id,
+        version_label: "1".into(),
+        provider_file_id: None,
+        archive_hash: None,
+        manifest: json!({}),
+        installed_at: now(),
+        compatibility: Compatibility::Unknown,
+    };
+    let file = ModFile {
+        original_path: "a".into(),
+        managed_path: "package/a".into(),
+        content_hash: Sha256::of(b"full"),
+        size: 4,
+        role: FileRole::Package,
+    };
+    env.db
+        .add_mod_version(Some(&item), &version, &[file])
+        .await
+        .unwrap();
+    let on_disk = env
+        .workspace
+        .mod_version_dir(item.id, version.id)
+        .join("package/a");
+    platform::write(&on_disk, "ful");
+    env.db
+        .edit_profile(env.profile.id, |p| p.add_mod(item.id, version.id, true))
+        .await
+        .unwrap();
+    assert_eq!(env.blockers(&ok).await, ["MOD_FILES_DAMAGED"]);
+    platform::write(&on_disk, "full");
+    env.plan(&env.profile).await;
+
+    // Посторонняя DLL опасна и для Vanilla.
+    let dll = env.game.game_root.join("DInput8.dll");
+    fs::write(&dll, "").unwrap();
+    for profile in [&env.profile, &env.vanilla] {
+        let result = env.check(profile).await;
+        let check = result
+            .checks
+            .iter()
+            .find(|c| c.issue.error.code == "GAME_DIR_MODIFIED")
+            .unwrap();
+        assert_eq!(check.actions, [Action::CleanGameFolder, Action::Retry]);
+        assert!(result.plan.is_none());
+    }
+    // Чужой файл не удаляется.
+    assert!(dll.exists());
+
+    let mut coop = Profile::new(
+        "Кооп",
+        env.game.id,
+        env.runtime.id,
+        ProfileMode::SeamlessCoop,
+    );
+    coop.engine_version_id = env.profile.engine_version_id;
+    fs::remove_file(dll).unwrap();
+    env.db.save_profile(&coop).await.unwrap();
+    assert_eq!(
+        env.blockers(&env.request(&coop)).await[0],
+        "COOP_LAUNCH_UNSUPPORTED"
+    );
+}
+
+#[tokio::test]
+async fn vanilla_goes_through_steam_with_a_backup() {
+    let env = Env::new().await;
+    env.set("mode", "detach");
+    let plan = env.plan(&env.vanilla).await;
+    assert_eq!(plan.program, env.fx.steam().join("steam.sh"));
+    assert!(plan.generated_profile.is_none() && !plan.copies_vanilla_save);
+    let (end, _) = env.play(env.start(&env.vanilla).await.unwrap()).await;
+    assert_eq!(end.status, Status::Completed);
+    assert_eq!(
+        fs::read_to_string(env.ctl.join("argv")).unwrap(),
+        "-applaunch\n1245620\n"
+    );
+    let copy = env
+        .db
+        .save_backup_by_id(end.backup_before.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(copy.save_name, "ER0000.sl2");
+    // Сейв не изменился, вторая копия не нужна.
+    assert_eq!(end.backup_after, end.backup_before);
+    env.assert_clean().await;
+}

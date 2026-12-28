@@ -727,6 +727,15 @@ pub(crate) fn db_error(error: sqlx::Error) -> Error {
             "Повторите действие или перезапустите приложение",
         );
     };
+    // Текст триггеров миграции 0004.
+    if db.message().contains("PROFILE_IN_SESSION") {
+        return Error::new(
+            "PROFILE_IN_SESSION",
+            "Профиль занят незавершённой сессией игры",
+            db,
+            "Закройте игру и дождитесь завершения сессии, затем повторите",
+        );
+    }
     match db.kind() {
         ErrorKind::UniqueViolation => {
             return Error::new(

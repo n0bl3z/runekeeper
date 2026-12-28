@@ -59,6 +59,7 @@ fn record(root: &Path, profile: &Profile, created_at: i64) -> SaveBackupRecord {
     SaveBackupRecord {
         id,
         profile_id: profile.id,
+        profile_name: profile.name.clone(),
         installation_id: profile.installation_id,
         account_ref: "acct-0123456789abcdef".into(),
         save_name: format!("rk-{}.sl2", profile.id.simple()),
@@ -77,7 +78,7 @@ fn record(root: &Path, profile: &Profile, created_at: i64) -> SaveBackupRecord {
 }
 
 #[tokio::test]
-async fn round_trip_ordering_pin_and_cascade() {
+async fn round_trip_ordering_pin_and_profile_removal() {
     let (dir, db, _game, profile) = setup().await;
     let first = record(dir.path(), &profile, 100);
     let second = record(dir.path(), &profile, 100);
@@ -113,9 +114,16 @@ async fn round_trip_ordering_pin_and_cascade() {
         "NOT_FOUND"
     );
 
-    // Удаление профиля убирает записи save_backups каскадно.
+    // Закреплённую копию ротация не удаляет, даже если план построен до закрепления.
+    assert!(!db.delete_unpinned_save_backup(first.id).await.unwrap());
+    assert!(db.orphaned_save_backups().await.unwrap().is_empty());
+
+    // Удаление профиля не стирает сведения о его копиях.
     db.delete_profile(profile.id).await.unwrap();
-    assert!(db.save_backups(profile.id).await.unwrap().is_empty());
+    let left = db.orphaned_save_backups().await.unwrap();
+    assert_eq!(left, [third.clone(), pinned]);
+    assert_eq!(db.save_backups(profile.id).await.unwrap(), left);
+    assert!(db.delete_unpinned_save_backup(third.id).await.unwrap());
 }
 
 #[tokio::test]

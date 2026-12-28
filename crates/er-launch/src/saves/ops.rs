@@ -1,5 +1,6 @@
 //! Операции `SaveManager`: бэкап, проверка, ротация, атомарное восстановление и изоляция.
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -25,6 +26,7 @@ const COPY_BUF_SIZE: usize = 64 * 1024;
 /// Запас свободного места сверх размера копируемых файлов (8 МиБ).
 const SPACE_RESERVE: u64 = 8 * 1024 * 1024;
 const PRE_RESTORE_LABEL: &str = "Автокопия перед восстановлением";
+const LONE_BAK_LABEL: &str = "Копия .bak: основного файла не было";
 
 /// Шаги восстановления для внутренней проверки отказов на каждом этапе.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub(crate) enum RestoreStep {
     StageReplacement,
     PreReplaceCheck,
     AtomicReplace,
+    SyncAfterReplace,
     ReplaceCompanionBak,
     PostReplaceVerify,
 }
@@ -176,10 +179,12 @@ where
         if let Some(label) = label {
             validate_label(label)?;
         }
+        ensure_own_installation(installation, profile)?;
         ensure_game_not_running(&self.game_checker, installation)?;
         ensure_account_dir(account)?;
 
         let _lock = lock_profile_saves(self.workspace, profile.id)?;
+        let _account_lock = lock_account(self.workspace, account)?;
         let record = self
             .create_backup_locked(
                 installation,
@@ -194,11 +199,83 @@ where
         Ok(BackupSummary::from(record))
     }
 
+    /// Копия до и после игры. Если последняя копия совпадает с текущим сейвом и цела, возвращает её,
+    /// чтобы каждый запуск не вытеснял старые копии одинаковыми. `None`, если сейва ещё нет.
+    /// `vanilla` — копировать `ER0000.sl2` перед первым переносом в отдельный сейв профиля.
+    pub(crate) async fn backup_if_changed(
+        &self,
+        installation: &GameInstallation,
+        profile: &Profile,
+        account: &SaveAccountCandidate,
+        vanilla: bool,
+    ) -> Result<Option<BackupSummary>> {
+        let (save_name, origin) = if vanilla {
+            (VANILLA_SAVE_NAME.to_owned(), SaveOrigin::Vanilla)
+        } else {
+            (profile_save_name(profile)?, SaveOrigin::from(profile.mode))
+        };
+        ensure_own_installation(installation, profile)?;
+        ensure_game_not_running(&self.game_checker, installation)?;
+        ensure_account_dir(account)?;
+        let _lock = lock_profile_saves(self.workspace, profile.id)?;
+        let _account_lock = lock_account(self.workspace, account)?;
+
+        let dir = account.save_dir();
+        let now = snapshot_target(
+            &dir.join(&save_name),
+            &dir.join(companion_bak_name(&save_name)),
+            account,
+        )?;
+        // Одинокий `.bak` копируется как основной файл.
+        let (save, bak) = match (now.primary, now.bak) {
+            (Some(save), bak) => (save.hash, bak.map(|b| b.hash)),
+            (None, Some(bak)) => (bak.hash, None),
+            (None, None) => return Ok(None),
+        };
+        let last = self
+            .db
+            .save_backups(profile.id)
+            .await?
+            .into_iter()
+            .find(|b| b.account_ref == account.account_ref.as_str() && b.save_name == save_name);
+        if let Some(last) = last.filter(|b| b.save_hash == save && b.bak_hash == bak) {
+            let copy = last.clone();
+            if blocking(move || verify_backup_record_sync(&copy))
+                .await
+                .is_ok()
+            {
+                return Ok(Some(last.into()));
+            }
+        }
+        self.create_backup_locked(
+            installation,
+            profile,
+            account,
+            &save_name,
+            origin,
+            false,
+            None,
+        )
+        .await
+        .map(|record| Some(record.into()))
+    }
+
     /// Список резервных копий профиля от новых к старым.
     pub async fn list_backups(&self, profile_id: Uuid) -> Result<Vec<BackupSummary>> {
         Ok(self
             .db
             .save_backups(profile_id)
+            .await?
+            .into_iter()
+            .map(BackupSummary::from)
+            .collect())
+    }
+
+    /// Копии удалённых профилей. Их можно восстановить в другой профиль того же аккаунта.
+    pub async fn orphaned_backups(&self) -> Result<Vec<BackupSummary>> {
+        Ok(self
+            .db
+            .orphaned_save_backups()
             .await?
             .into_iter()
             .map(BackupSummary::from)
@@ -227,7 +304,8 @@ where
     }
 
     /// Строит план удаления лишних незакреплённых копий без изменения диска и БД.
-    /// Закреплённые копии никогда не включаются в `to_delete`.
+    /// Закреплённые копии никогда не включаются в `to_delete`. Лимит действует отдельно для каждого
+    /// файла каждого аккаунта, чтобы один аккаунт не вытеснял копии другого.
     pub async fn plan_retention(
         &self,
         profile_id: Uuid,
@@ -236,7 +314,7 @@ where
         let records = self.db.save_backups(profile_id).await?;
         let mut keep = Vec::new();
         let mut to_delete = Vec::new();
-        let mut unpinned_seen = 0usize;
+        let mut unpinned_seen: HashMap<(String, String), usize> = HashMap::new();
         let mut reclaimable_bytes = 0u64;
 
         for record in records {
@@ -244,8 +322,11 @@ where
                 keep.push(BackupSummary::from(record));
                 continue;
             }
-            if unpinned_seen < keep_unpinned_limit {
-                unpinned_seen += 1;
+            let seen = unpinned_seen
+                .entry((record.account_ref.clone(), record.save_name.clone()))
+                .or_default();
+            if *seen < keep_unpinned_limit {
+                *seen += 1;
                 keep.push(BackupSummary::from(record));
             } else {
                 let bak_bytes = record
@@ -269,7 +350,7 @@ where
     }
 
     /// Применяет ранее показанный пользователю план удаления.
-    /// Перед удалением повторно проверяет в БД, что копия не была закреплена.
+    /// Закрепление проверяется тем же запросом, что удаляет запись: успевшая закрепиться копия остаётся.
     pub async fn apply_retention(&self, plan: &RetentionPlan) -> Result<RetentionOutcome> {
         let _lock = lock_profile_saves(self.workspace, plan.profile_id)?;
         let backups_dir = profile_backups_dir(self.workspace, plan.profile_id);
@@ -286,17 +367,15 @@ where
             if current.profile_id != plan.profile_id {
                 continue;
             }
-            if current.pinned {
-                skipped_pinned_ids.push(current.id);
-                continue;
-            }
-
             let bak_bytes = current
                 .bak_hash
                 .and_then(|_| fs::metadata(companion_path(&current.path)).ok())
                 .map_or(0, |m| m.len());
 
-            self.db.delete_save_backup(current.id).await?;
+            if !self.db.delete_unpinned_save_backup(current.id).await? {
+                skipped_pinned_ids.push(current.id);
+                continue;
+            }
 
             let entry_dir = backups_dir.join(current.id.to_string());
             if entry_dir.starts_with(&backups_dir) && entry_dir.exists() {
@@ -379,10 +458,24 @@ where
                 "Для Vanilla используйте только штатное восстановление проверенной ванильной резервной копии ER0000.sl2",
             ));
         }
+        // Имя приходит снаружи: `..` увёл бы в чужой аккаунт, а чужое имя выдало бы модовый сейв за чистый.
+        if Path::new(source_save_name).file_name() != Some(source_save_name.as_ref())
+            || source_save_name.contains('\\')
+            || (source_origin == SaveOrigin::Vanilla && source_save_name != VANILLA_SAVE_NAME)
+        {
+            return Err(Error::new(
+                "SAVE_SOURCE_INVALID",
+                "Этот файл нельзя использовать как источник копирования",
+                account.redact_text(source_save_name),
+                "Выберите ER0000.sl2 из папки выбранного аккаунта",
+            ));
+        }
+        ensure_own_installation(installation, target_profile)?;
 
         ensure_game_not_running(&self.game_checker, installation)?;
         ensure_account_dir(account)?;
         let _lock = lock_profile_saves(self.workspace, target_profile.id)?;
+        let _account_lock = lock_account(self.workspace, account)?;
 
         let src_path = account.save_dir().join(source_save_name);
         if !check_optional_regular_file(&src_path, account)? {
@@ -429,8 +522,11 @@ where
         let op_id = Uuid::new_v4();
         let save_dir = account.save_dir().to_path_buf();
         let account_clone = account.clone();
-        let target_save_name_clone = target_save_name.clone();
+        let staged_primary = save_dir.join(format!("{STAGE_PREFIX}{op_id}"));
+        let staged_bak = save_dir.join(format!("{STAGE_PREFIX}{op_id}.bak"));
+        let stage = (staged_primary.clone(), staged_bak.clone());
         let (size, save_hash, bak_hash) = blocking(move || {
+            let (staged_primary, staged_bak) = stage;
             let src_len = fs::metadata(&src_path)
                 .map_err(|e| {
                     save_io_error(
@@ -458,57 +554,49 @@ where
                 e
             })?;
 
-            let staged_primary = save_dir.join(format!("{STAGE_PREFIX}{op_id}"));
-            let staged_bak = save_dir.join(format!("{STAGE_PREFIX}{op_id}.bak"));
-
-            let copy_res = (|| -> Result<(u64, Sha256, Option<Sha256>)> {
+            let staged = (|| {
                 let (size, hash) =
                     copy_stable_and_verify(&src_path, &staged_primary, &account_clone)?;
                 let bak_hash = if has_src_bak {
-                    let (_, h) = copy_stable_and_verify(&src_bak, &staged_bak, &account_clone)?;
-                    Some(h)
+                    Some(copy_stable_and_verify(&src_bak, &staged_bak, &account_clone)?.1)
                 } else {
                     None
                 };
-                fs::rename(&staged_primary, &target_path).map_err(|e| {
-                    save_io_error(
-                        "SAVE_WRITE_FAILED",
-                        "Не удалось записать отдельный файл сохранения профиля",
-                        &target_path,
-                        &account_clone,
-                        &e,
-                    )
-                })?;
-                if bak_hash.is_some() {
-                    fs::rename(&staged_bak, &target_bak).map_err(|e| {
-                        save_io_error(
-                            "SAVE_WRITE_FAILED",
-                            "Не удалось записать сопутствующий .bak профиля",
-                            &target_bak,
-                            &account_clone,
-                            &e,
-                        )
-                    })?;
-                }
-                sync_dir(&save_dir, &account_clone.account_ref)?;
-                let (v_size, v_hash) = hash_file(&target_path, &account_clone)?;
-                if v_size != size || v_hash != hash {
-                    return Err(Error::new(
-                        "SAVE_VERIFY_FAILED",
-                        "Проверка скопированного сохранения после записи не пройдена",
-                        format!("{}: {target_save_name_clone}", account_clone.account_ref),
-                        "Проверьте диск и повторите операцию",
-                    ));
-                }
                 Ok((size, hash, bak_hash))
             })();
-            if copy_res.is_err() {
-                let _ = fs::remove_file(&staged_primary);
-                let _ = fs::remove_file(&staged_bak);
+            if staged.is_err() {
+                cleanup_stage(&staged_primary, &staged_bak);
             }
-            copy_res
+            staged
         })
         .await?;
+
+        let installed = (|| {
+            ensure_game_not_running(&self.game_checker, installation)?;
+            install_new(&staged_primary, &target_path, account)?;
+            let rest = if bak_hash.is_some() {
+                install_new(&staged_bak, &target_bak, account)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = rest.and_then(|()| sync_dir(account.save_dir(), &account.account_ref)) {
+                // Иначе половина копии навсегда заняла бы имя сейва профиля. Исходник цел.
+                let _ = fs::remove_file(&target_path);
+                return Err(e);
+            }
+            let (written_size, written_hash) = hash_file(&target_path, account)?;
+            if written_size != size || written_hash != save_hash {
+                return Err(Error::new(
+                    "SAVE_VERIFY_FAILED",
+                    "Проверка скопированного сохранения после записи не пройдена",
+                    format!("{}: {target_save_name}", account.account_ref),
+                    "Проверьте диск и повторите операцию",
+                ));
+            }
+            Ok(())
+        })();
+        cleanup_stage(&staged_primary, &staged_bak);
+        installed?;
 
         tracing::info!(
             target_profile_id = %target_profile.id,
@@ -544,10 +632,12 @@ where
     {
         installation.validate()?;
         let target_save_name = profile_save_name(target_profile)?;
+        ensure_own_installation(installation, target_profile)?;
         ensure_game_not_running(&self.game_checker, installation)?;
         ensure_account_dir(account)?;
 
         let _lock = lock_profile_saves(self.workspace, target_profile.id)?;
+        let _account_lock = lock_account(self.workspace, account)?;
 
         // 1. Загружаем запись копии и проверяем совместимость (блокируем modded/.co2 -> Vanilla).
         let backup = self.db.save_backup_by_id(backup_id).await?;
@@ -557,6 +647,15 @@ where
             Some(backup.profile_id),
             target_profile,
         )?;
+        // Сейв Elden Ring привязан к аккаунту Steam: в чужом аккаунте игра его не примет.
+        if backup.account_ref != account.account_ref.as_str() {
+            return Err(Error::new(
+                "ACCOUNT_MISMATCH",
+                "Резервная копия сделана для другого аккаунта",
+                format!("{} -> {}", backup.account_ref, account.account_ref),
+                "Выберите аккаунт, для которого создана эта копия",
+            ));
+        }
 
         // 2. Проверяем целостность самой резервной копии до любых изменений.
         let backup_for_verify = backup.clone();
@@ -586,9 +685,9 @@ where
         // 4. Снимаем снимок текущего состояния цели до бэкапа и замены.
         let target_snap = snapshot_target(&target_primary, &target_bak, account)?;
 
-        // 5. Шаг 1: резервная копия текущего состояния (если целевой файл уже существует).
+        // 5. Шаг 1: резервная копия текущего состояния (основной файл или одинокий `.bak`).
         hook(RestoreStep::PreRestoreBackup)?;
-        let pre_backup = if target_exists {
+        let pre_backup = if target_exists || target_bak_exists {
             Some(
                 self.create_backup_locked(
                     installation,
@@ -699,7 +798,9 @@ where
             return Err(err);
         }
 
-        // 8. Шаг 4: атомарная замена основного файла на том же разделе.
+        // 8. Шаг 4: атомарная замена основного файла на том же разделе. После `rename` любая ошибка
+        // требует отката: файл уже подменён.
+        let mut replaced = false;
         if let Err(err) = (|| -> Result<()> {
             hook(RestoreStep::AtomicReplace)?;
             fs::rename(&staged_primary, &target_primary).map_err(|e| {
@@ -711,11 +812,24 @@ where
                     &e,
                 )
             })?;
+            replaced = true;
+            hook(RestoreStep::SyncAfterReplace)?;
             sync_dir(account.save_dir(), &account.account_ref)?;
             Ok(())
         })() {
             cleanup_stage(&staged_primary, &staged_bak);
-            return Err(err);
+            return Err(if replaced {
+                rollback_after_failure(
+                    err,
+                    pre_backup.as_ref(),
+                    target_exists,
+                    &target_primary,
+                    &target_bak,
+                    account,
+                )
+            } else {
+                err
+            });
         }
 
         // 9. Шаг 4b: обновление или удаление сопутствующего .bak. При сбое — откат к pre_backup.
@@ -752,6 +866,7 @@ where
             return Err(rollback_after_failure(
                 err,
                 pre_backup.as_ref(),
+                target_exists,
                 &target_primary,
                 &target_bak,
                 account,
@@ -797,6 +912,7 @@ where
                 return Err(rollback_after_failure(
                     err,
                     pre_backup.as_ref(),
+                    target_exists,
                     &target_primary,
                     &target_bak,
                     account,
@@ -836,8 +952,16 @@ where
         pinned: bool,
         label: Option<&str>,
     ) -> Result<SaveBackupRecord> {
-        let src_primary = account.save_dir().join(save_name);
-        if !check_optional_regular_file(&src_primary, account)? {
+        let mut src_primary = account.save_dir().join(save_name);
+        let src_bak = account.save_dir().join(companion_bak_name(save_name));
+        let mut has_bak = check_optional_regular_file(&src_bak, account)?;
+        let mut label = label;
+        if !check_optional_regular_file(&src_primary, account)? && has_bak {
+            // `.bak` — полный сейв. Без основного файла он и есть единственный прогресс игрока.
+            src_primary.clone_from(&src_bak);
+            has_bak = false;
+            label = Some(LONE_BAK_LABEL);
+        } else if !check_optional_regular_file(&src_primary, account)? {
             return Err(Error::new(
                 "SAVE_NOT_FOUND",
                 "Файл сохранения для резервной копии не найден",
@@ -846,8 +970,6 @@ where
             ));
         }
         let bak_name = companion_bak_name(save_name);
-        let src_bak = account.save_dir().join(&bak_name);
-        let has_bak = check_optional_regular_file(&src_bak, account)?;
 
         self.sync_checker.check_sync(
             account.save_dir(),
@@ -949,6 +1071,7 @@ where
         let record = SaveBackupRecord {
             id: backup_id,
             profile_id: profile.id,
+            profile_name: profile.name.clone(),
             installation_id: installation.id,
             account_ref: account.account_ref.as_str().to_owned(),
             save_name: save_name.to_owned(),
@@ -1070,6 +1193,19 @@ fn ensure_game_not_running(
             "Проверьте, что Elden Ring не запущена, и повторите",
         )),
     }
+}
+
+/// Проверка процесса относится к установке, поэтому установка должна быть именно от этого профиля.
+fn ensure_own_installation(installation: &GameInstallation, profile: &Profile) -> Result<()> {
+    if installation.id == profile.installation_id {
+        return Ok(());
+    }
+    Err(Error::new(
+        "INSTALLATION_MISMATCH",
+        "Профиль привязан к другой установке игры",
+        format!("{} != {}", installation.id, profile.installation_id),
+        "Используйте установку, выбранную в профиле",
+    ))
 }
 
 fn ensure_account_dir(account: &SaveAccountCandidate) -> Result<()> {
@@ -1308,6 +1444,7 @@ fn verify_backup_record_sync(record: &SaveBackupRecord) -> Result<BackupVerifica
 fn rollback_after_failure(
     original_error: Error,
     pre_backup: Option<&SaveBackupRecord>,
+    had_primary: bool,
     target_primary: &Path,
     target_bak: &Path,
     account: &SaveAccountCandidate,
@@ -1319,7 +1456,7 @@ fn rollback_after_failure(
         .join(format!("{STAGE_PREFIX}rb-{rb_id}.bak"));
 
     let rollback_outcome: Result<()> = match pre_backup {
-        Some(pre) => (|| {
+        Some(pre) if had_primary => (|| {
             copy_and_verify_exact(&pre.path, &rb_primary, pre.size, pre.save_hash, account)?;
             fs::rename(&rb_primary, target_primary).map_err(|e| {
                 save_io_error(
@@ -1353,8 +1490,8 @@ fn rollback_after_failure(
                         &e,
                     )
                 })?;
-            } else if target_bak.exists() {
-                let _ = fs::remove_file(target_bak);
+            } else {
+                remove_if_exists(target_bak, account)?;
             }
             sync_dir(account.save_dir(), &account.account_ref)?;
             let (sz, h) = hash_file(target_primary, account)?;
@@ -1368,20 +1505,22 @@ fn rollback_after_failure(
             }
             Ok(())
         })(),
-        None => (|| {
-            if target_primary.exists() {
-                fs::remove_file(target_primary).map_err(|e| {
+        // Основного файла не было. Если был одинокий `.bak`, автокопия хранит именно его.
+        lone_bak => (|| {
+            remove_if_exists(target_primary, account)?;
+            if let Some(pre) = lone_bak {
+                copy_and_verify_exact(&pre.path, &rb_bak, pre.size, pre.save_hash, account)?;
+                fs::rename(&rb_bak, target_bak).map_err(|e| {
                     save_io_error(
                         "RECOVERY_REQUIRED",
-                        "Не удалось убрать частично восстановленный файл",
-                        target_primary,
+                        "Не удалось откатить .bak сохранения",
+                        target_bak,
                         account,
                         &e,
                     )
                 })?;
-            }
-            if target_bak.exists() {
-                let _ = fs::remove_file(target_bak);
+            } else {
+                remove_if_exists(target_bak, account)?;
             }
             sync_dir(account.save_dir(), &account.account_ref)?;
             Ok(())
@@ -1421,6 +1560,55 @@ fn rollback_after_failure(
                 "Не запускайте игру. Проверьте диск и восстановите сохранение из созданной автокопии",
             )
         }
+    }
+}
+
+fn remove_if_exists(path: &Path, account: &SaveAccountCandidate) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(save_io_error(
+            "RECOVERY_REQUIRED",
+            "Не удалось убрать частично записанный файл",
+            path,
+            account,
+            &e,
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Переносит готовый файл на свободное имя. Существующий файл не заменяет.
+fn install_new(staged: &Path, target: &Path, account: &SaveAccountCandidate) -> Result<()> {
+    let error = |e: io::Error| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            return Error::new(
+                "TARGET_SAVE_EXISTS",
+                "Файл сохранения профиля появился во время копирования",
+                account.redact_path(target),
+                "Проверьте этот файл и используйте восстановление из резервной копии",
+            );
+        }
+        save_io_error(
+            "SAVE_WRITE_FAILED",
+            "Не удалось записать отдельный файл сохранения профиля",
+            target,
+            account,
+            &e,
+        )
+    };
+    match fs::hard_link(staged, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(staged);
+            Ok(())
+        }
+        // shortcut: на ФС без жёстких ссылок между проверкой и rename остаётся крошечное окно;
+        // заменить на renameat2(NOREPLACE), если такие папки сейвов встретятся.
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(target).is_ok() {
+                return Err(error(io::ErrorKind::AlreadyExists.into()));
+            }
+            fs::rename(staged, target).map_err(error)
+        }
+        Err(e) => Err(error(e)),
     }
 }
 
@@ -1622,6 +1810,49 @@ fn lock_profile_saves(workspace: &Workspace, profile_id: Uuid) -> Result<File> {
             "Повторите операцию",
         )),
     }
+}
+
+/// Одна операция на папку аккаунта: `ER0000.sl2` общий для всех профилей Vanilla.
+/// Под блокировкой любой файл подготовки — остаток прерванной операции, его данные есть в копии.
+fn lock_account(workspace: &Workspace, account: &SaveAccountCandidate) -> Result<File> {
+    let failed = |e: &io::Error| {
+        Error::new(
+            "BACKUP_IO_ERROR",
+            "Не удалось заблокировать папку сохранений аккаунта",
+            format!("{}: {}", account.account_ref, e.kind()),
+            "Проверьте права доступа к папке приложения",
+        )
+    };
+    let dir = workspace.locations().data.join("locks");
+    fs::create_dir_all(&dir).map_err(|e| failed(&e))?;
+    let file = File::create(dir.join(format!("saves-{}.lock", account.account_ref)))
+        .map_err(|e| failed(&e))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(Error::new(
+                "SAVES_BUSY",
+                "Другая операция с сохранениями этого аккаунта ещё не завершена",
+                &account.account_ref,
+                "Дождитесь окончания текущей операции и повторите",
+            ));
+        }
+        Err(TryLockError::Error(e)) => return Err(failed(&e)),
+    }
+    for entry in fs::read_dir(account.save_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(STAGE_PREFIX)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(file)
 }
 
 fn cleanup_stage(primary: &Path, bak: &Path) {

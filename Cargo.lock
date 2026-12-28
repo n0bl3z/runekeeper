@@ -804,7 +804,9 @@ dependencies = [
 name = "er-launch"
 version = "0.1.0"
 dependencies = [
+ "dunce",
  "er-core",
+ "er-platform",
  "er-storage",
  "serde",
  "serde_json",

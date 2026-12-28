@@ -61,6 +61,7 @@ async fn migrates_from_scratch_and_reopens_with_data() {
             "dependencies",
             "engine_versions",
             "installations",
+            "launch_sessions",
             "mod_files",
             "mod_versions",
             "mods",

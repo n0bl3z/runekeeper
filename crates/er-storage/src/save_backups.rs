@@ -62,6 +62,8 @@ impl FromStr for SaveOrigin {
 pub struct SaveBackupRecord {
     pub id: Uuid,
     pub profile_id: Uuid,
+    /// Имя профиля на момент копирования: запись переживает удаление профиля.
+    pub profile_name: String,
     pub installation_id: Uuid,
     /// Обезличенная стабильная ссылка на аккаунт (не сырой SteamID/имя папки).
     pub account_ref: String,
@@ -83,6 +85,7 @@ impl SaveBackupRecord {
     pub fn validate(&self) -> Result<()> {
         check_id(self.id, "id")?;
         check_id(self.profile_id, "profile_id")?;
+        check_text(&self.profile_name, "profile_name")?;
         check_id(self.installation_id, "installation_id")?;
         check_text(&self.account_ref, "account_ref")?;
         check_save_name(&self.save_name)?;
@@ -96,15 +99,32 @@ impl SaveBackupRecord {
 
 impl Storage {
     /// Добавляет запись о резервной копии или обновляет существующую по `id`.
+    /// Профиль должен существовать, но его последующее удаление запись не затронет.
     pub async fn save_backup(&self, item: &SaveBackupRecord) -> Result<()> {
         item.validate()?;
         let size = i64::try_from(item.size)
             .map_err(|_| bad_data("size", format!("{}: {}", item.id, item.size)))?;
+        let mut tx = self.write().await?;
+        // Внешнего ключа нет намеренно, поэтому связь при записи проверяется здесь.
+        let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM profiles WHERE id = ?")
+            .bind(item.profile_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        if known.is_none() {
+            return Err(Error::new(
+                "REFERENCE_VIOLATION",
+                "Нарушена связь между записями",
+                format!("profile_id: {}", item.profile_id),
+                "Проверьте, что профиль резервной копии существует",
+            ));
+        }
         sqlx::query(
-            "INSERT INTO save_backups (id, profile_id, installation_id, account_ref, save_name,
+            "INSERT INTO save_backups (id, profile_id, profile_name, installation_id, account_ref, save_name,
                 source_kind, save_hash, bak_hash, path, size, created_at, pinned, label)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET profile_id = excluded.profile_id,
+                profile_name = excluded.profile_name,
                 installation_id = excluded.installation_id, account_ref = excluded.account_ref,
                 save_name = excluded.save_name, source_kind = excluded.source_kind,
                 save_hash = excluded.save_hash, bak_hash = excluded.bak_hash,
@@ -113,6 +133,7 @@ impl Storage {
         )
         .bind(item.id)
         .bind(item.profile_id)
+        .bind(&item.profile_name)
         .bind(item.installation_id)
         .bind(&item.account_ref)
         .bind(&item.save_name)
@@ -124,10 +145,10 @@ impl Storage {
         .bind(item.created_at)
         .bind(item.pinned)
         .bind(&item.label)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-        Ok(())
+        tx.commit().await.map_err(db_error)
     }
 
     pub async fn save_backup_by_id(&self, id: Uuid) -> Result<SaveBackupRecord> {
@@ -146,6 +167,20 @@ impl Storage {
             "SELECT * FROM save_backups WHERE profile_id = ? ORDER BY created_at DESC, rowid DESC",
         )
         .bind(profile_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?
+        .iter()
+        .map(decode_backup)
+        .collect()
+    }
+
+    /// Копии, профиль которых удалён, от новых к старым.
+    pub async fn orphaned_save_backups(&self) -> Result<Vec<SaveBackupRecord>> {
+        sqlx::query(
+            "SELECT * FROM save_backups WHERE profile_id NOT IN (SELECT id FROM profiles)
+             ORDER BY created_at DESC, rowid DESC",
+        )
         .fetch_all(&self.pool)
         .await
         .map_err(db_error)?
@@ -177,6 +212,16 @@ impl Storage {
         self.save_backup_by_id(id).await
     }
 
+    /// Удаляет запись, если копия не закреплена. `false` — закреплена или записи уже нет.
+    pub async fn delete_unpinned_save_backup(&self, id: Uuid) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM save_backups WHERE id = ? AND pinned = 0")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+        Ok(done.rows_affected() == 1)
+    }
+
     /// Удаляет запись из БД. Файлы копии на диске не трогает.
     pub async fn delete_save_backup(&self, id: Uuid) -> Result<()> {
         let done = sqlx::query("DELETE FROM save_backups WHERE id = ?")
@@ -197,6 +242,7 @@ fn decode_backup(row: &SqliteRow) -> Result<SaveBackupRecord> {
     Ok(SaveBackupRecord {
         id: get(row, "id")?,
         profile_id: get(row, "profile_id")?,
+        profile_name: get(row, "profile_name")?,
         installation_id: get(row, "installation_id")?,
         account_ref: get(row, "account_ref")?,
         save_name: get(row, "save_name")?,
