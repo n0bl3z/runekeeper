@@ -56,6 +56,7 @@ interface RawMod {
     installedAt: number;
     compatibility: Compatibility;
     managed: boolean;
+    folder: boolean;
     addonTarget: AddonTarget | null;
     dependencies: { name: string; mod_id: Id | null; relation: Dependency['relation'] }[];
   }[];
@@ -110,17 +111,22 @@ const toProfile = (raw: RawProfile): Profile => {
 
 function toMod({ versions, ...raw }: RawMod): Mod {
   const [latest] = versions;
-  const from = latest.sourceFile ? t.mod.fromArchive(latest.sourceFile) : t.mod.fromFolder;
+  const from = !latest.sourceFile
+    ? t.mod.fromFolder
+    : latest.folder
+      ? t.mod.fromFolderNamed(latest.sourceFile)
+      : t.mod.fromArchive(latest.sourceFile);
   return {
     ...raw,
     summary: from,
     description: from,
     version: latest.label,
-    versions: versions.map(({ id, label, installedAt, managed, addonTarget }) => ({
+    versions: versions.map(({ id, label, installedAt, managed, folder, addonTarget }) => ({
       id,
       label,
       installedAt: toIso(installedAt),
       managed,
+      folder,
       addonTarget,
     })),
     gameVersion: null,
@@ -185,7 +191,7 @@ export const createTauriBackend = (): Backend => ({
   listModFiles: (versionId) => call('list_mod_files', { versionId }),
   // Каталогов пока нет, поэтому и открыть предпросмотр неоткуда.
   previewCatalogMod: () => Promise.reject(new BackendError('NOT_AVAILABLE', 'catalog')),
-  pickArchive: () => call('pick_archive'),
+  pickArchive: (folder) => call('pick_archive', { folder }),
   inspectArchive: (id, onprogress) =>
     withProgress(id, onprogress, () => call('inspect_archive', { id })),
   previewInstall: (id, layout, modId, profileId) =>
@@ -270,6 +276,9 @@ export const createTauriBackend = (): Backend => ({
   discardOverhaul: (id) => call('discard_overhaul', { id }),
   createOverhaulProfile: (input) => call('create_overhaul_profile', { input }),
   getOverhaul: (profileId) => call('get_overhaul', { profileId }),
+  configureOverhaul: (profileId, overrides) => call('configure_overhaul', { profileId, overrides }),
+  pickRecipe: () => call('pick_recipe'),
+  saveRecipe: (id) => call('save_recipe', { id }),
   compareBases: (profileId, versionId) => call('compare_bases', { profileId, versionId }),
   classifyMod: (modId, kind) => call('classify_mod', { modId, kind }),
   setAddonTarget: (versionId, target) => call('set_addon_target', { versionId, target }),

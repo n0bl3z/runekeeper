@@ -53,7 +53,7 @@
   };
 
   async function restore({ id, managed }: ModVersion, folder: boolean) {
-    const source = managed ? await backend.pickOverhaul(folder) : await backend.pickArchive();
+    const source = await (managed ? backend.pickOverhaul : backend.pickArchive)(folder);
     if (!source) return;
     try {
       await (managed ? backend.inspectOverhaul : backend.inspectArchive)(source, onprogress);
@@ -111,9 +111,9 @@
                 small
                 variant="primary"
                 disabled={!!busy}
-                onclick={() => run(version.id, 'hashing', () => restore(version, false))}
+                onclick={() => run(version.id, 'hashing', () => restore(version, version.folder))}
               >
-                {version.managed ? t.integrity.repairZip : t.integrity.repair}
+                {version.folder ? t.integrity.repairFolder : t.integrity.repair}
               </Button>
               {#if version.managed}
                 <Button

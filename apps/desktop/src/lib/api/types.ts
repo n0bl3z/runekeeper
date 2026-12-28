@@ -91,6 +91,8 @@ export interface ModVersion {
   installedAt: string;
   /** Установлена мастером большого мода. */
   managed: boolean;
+  /** Обычный мод установлен из папки. */
+  folder: boolean;
   addonTarget: AddonTarget | null;
 }
 
@@ -234,6 +236,7 @@ export interface Archive {
   id: Id;
   suggestedName: string;
   sizeBytes: number;
+  format: 'zip' | 'seven_z' | 'folder';
   packageRoots: string[];
   nativeRoots: string[];
   /** null — папки выбирает пользователь. */
@@ -474,8 +477,35 @@ export interface BuildManifest {
   excluded: string[];
   excludedCount: number;
   settings: BuildSetting[];
+  /** Файлы настроек готовой сборки, которые изменили вручную или удалили. */
+  drift: string[];
   needs: Needs;
   saveHint: SaveHint | null;
+}
+
+export type SavedRecipe = SourceInventory['recipes'][number];
+
+/** Рецепт из чужого файла. Содержимое уже проверено, но слова автора — нет. */
+export interface RecipePreview {
+  /** Одноразовый номер для saveRecipe. */
+  id: Id;
+  /** Хеш источника, для которого он написан. */
+  hash: string;
+  provider: string;
+  modId: string;
+  /** null — такого мода в библиотеке нет. */
+  name: string | null;
+  version: string;
+  recipeVersion: number;
+  components: BuildComponent[];
+  needs: Needs;
+  /** Обязательное значение или список разрешённых. */
+  rules: { file: string; key: string; values: SettingValue[]; mandatory: boolean }[];
+  /** Сколько испытаний заявляет автор рецепта. */
+  claims: number;
+  /** Старшая сохранённая редакция того же релиза. */
+  current: number | null;
+  saved: boolean;
 }
 
 export interface BuildCreated {
@@ -642,8 +672,8 @@ export interface Backend {
   listModFiles(versionId: Id): Promise<ModFiles>;
   /** Предпросмотр мода из каталога. Локальные архивы — previewInstall. */
   previewCatalogMod(modId: Id, profileId: Id): Promise<InstallPlan>;
-  /** Номер выбранного архива; путь остаётся в ядре. null — пользователь передумал. */
-  pickArchive(): Promise<Id | null>;
+  /** Номер выбранного архива или папки; путь остаётся в ядре. null — пользователь передумал. */
+  pickArchive(folder: boolean): Promise<Id | null>;
   inspectArchive(id: Id, onprogress: (p: TaskProgress) => void): Promise<Archive>;
   previewInstall(
     id: Id,
@@ -707,7 +737,7 @@ export interface Backend {
   planRetention(): Promise<Retention>;
   /** Удаляет показанные копии, закреплённые пропускает. Возвращает число удалённых. */
   removeBackups(ids: Id[]): Promise<number>;
-  /** Номер выбранного ZIP или папки. null — пользователь передумал. */
+  /** Номер выбранного архива или папки. null — пользователь передумал. */
   pickOverhaul(folder: boolean): Promise<Id | null>;
   inspectOverhaul(id: Id, onprogress: (p: TaskProgress) => void): Promise<SourceInventory>;
   listOverhaulFolder(id: Id, folder: string): Promise<SourceFolder>;
@@ -728,6 +758,14 @@ export interface Backend {
   }): Promise<Id>;
   /** null — основу назначили вручную, манифеста у неё нет. */
   getOverhaul(profileId: Id): Promise<BuildManifest | null>;
+  /** Заменяет все ваши значения готовой сборки. Прежняя сборка остаётся в истории. */
+  configureOverhaul(
+    profileId: Id,
+    overrides: Overrides,
+  ): Promise<{ changed: boolean; kept: boolean }>;
+  /** Выбор файла и предпросмотр. null — пользователь передумал. */
+  pickRecipe(): Promise<RecipePreview | null>;
+  saveRecipe(id: Id): Promise<SavedRecipe>;
   /** Файлы, которые пересеклись бы у основы профиля и другой основы. */
   compareBases(profileId: Id, versionId: Id): Promise<Issue[]>;
   classifyMod(modId: Id, kind: ContentKind): Promise<void>;

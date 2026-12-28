@@ -28,6 +28,7 @@ const version = {
   id: 'v1',
   label: '1.0',
   managed: false,
+  folder: false,
   addonTarget: null,
   sourceFile: 'mod.zip',
   installedAt: 1_766_880_000,
@@ -74,7 +75,7 @@ beforeEach(async () => {
     get_app_info: () => ({
       version: '0.1.0',
       platform: 'Linux',
-      features: ['install', 'filePicker', 'launch', 'saves', 'engine', 'logs'],
+      features: ['install', 'filePicker', 'launch', 'saves', 'engine', 'logs', 'folderImport'],
       recovered: 0,
       notices: [],
       finished: [],
@@ -238,6 +239,7 @@ test('импорт: ход проверки, пересечения, отказ 
     id: 'a1',
     suggestedName: 'Второй мод',
     sizeBytes: 10,
+    format: 'zip',
     packageRoots: [''],
     nativeRoots: [''],
     recommended: { package_root: '', native_root: null },
@@ -600,6 +602,7 @@ test('мастер ведёт незнакомый мод до сборки и �
         { ...row, allowed: null },
         { ...lock, allowed: null },
       ],
+      drift: [],
       needs,
       saveHint: null,
     }),
@@ -658,6 +661,182 @@ test('мастер ведёт незнакомый мод до сборки и �
     { id: 's1', request: { modName: 'Пустошь', profileName: 'Пустошь', saveRecipe: true } },
   ]);
   await vi.waitFor(() => expect(calls).toContainEqual(['discard_overhaul', { id: 's1' }]));
+});
+
+test('RAR не принят: окно предлагает папку, и она проходит тот же путь', async () => {
+  const picks: unknown[] = [];
+  commands.pick_archive = ({ folder }) => {
+    picks.push(folder);
+    return folder ? 'папка' : 'rar';
+  };
+  commands.inspect_archive = ({ id }) => {
+    if (id === 'rar') throw failure('RAR_UNSUPPORTED');
+    return {
+      id: 'папка',
+      suggestedName: 'Распакованный',
+      sizeBytes: 2048,
+      format: 'folder',
+      packageRoots: [''],
+      nativeRoots: [''],
+      recommended: null,
+      installed: [],
+    };
+  };
+  location.hash = '#/browse';
+  open();
+  await see(t.browse.localTitle);
+  button(t.browse.pick).click();
+  await see(t.errors.known.RAR_UNSUPPORTED.body);
+  button(t.errors.pickUnpacked).click();
+  await see(t.import.formats.folder);
+  expect(picks).toEqual([false, true]);
+  expect(text()).toContain(t.import.rootFolder);
+  expect(calls).toContainEqual(['discard_archive', { id: 'rar' }]);
+  button(t.common.cancel).click();
+  await vi.waitFor(() => expect(document.querySelector('dialog')).toBeNull());
+  button(t.browse.pickFolder).click();
+  await see(t.import.formats.folder);
+  expect(picks).toEqual([false, true, true]);
+});
+
+const noNeeds = {
+  gameVersions: [],
+  gamePatches: [],
+  dlc: [],
+  me3Versions: [],
+  runtimes: [],
+  unsupportedStep: null,
+  savePolicy: 'unknown',
+  sourceUrl: null,
+};
+
+test('готовая сборка: правки уходят вместе, обязательное закрыто, ручные файлы названы', async () => {
+  const base = { file: 'a.ini', allowed: null };
+  const rows: Record<string, unknown>[] = [
+    { ...base, key: 'ui.scale', author: 1.5, effective: 2, layer: 'user' },
+    { ...base, key: 'ui.hints', author: true, effective: true, layer: 'author' },
+    { ...base, key: 'ui.net', author: 1, effective: 0, layer: 'mandatory' },
+  ];
+  const manifest = {
+    version: '1',
+    hash: 'ab',
+    recipeVersion: 1,
+    launch: 'import_only',
+    support: [],
+    issues: [],
+    components: [],
+    collisions: [],
+    collisionCount: 0,
+    excluded: [],
+    excludedCount: 0,
+    settings: rows,
+    drift: [] as string[],
+    needs: noNeeds,
+    saveHint: null,
+  };
+  const overhaul = { modId: 'm1', versionId: 'v1', launchStrategy: 'import_only' };
+  commands.list_profiles = () => ({
+    profiles: [{ ...profile, overhaul, mods: [] }],
+    activeId: 'p1',
+  });
+  commands.get_overhaul = () => manifest;
+  location.hash = '#/profiles/p1';
+  open();
+  await see(t.profiles.addons);
+  button(t.profiles.tabs.settings).click();
+  await see(t.overhaul.settingsHint);
+  expect(check(t.overhaul.valueOf('ui.net'))).toBeNull();
+  expect(button(t.overhaul.settingsSave)).toBeUndefined();
+
+  const hints = document.querySelector<HTMLSelectElement>('td select')!;
+  hints.value = '1';
+  hints.dispatchEvent(new Event('change', { bubbles: true }));
+  await see(t.overhaul.settingsUnsaved);
+  button(t.overhaul.settingsUndo).click();
+  await vi.waitFor(() => expect(text()).not.toContain(t.overhaul.settingsUnsaved));
+  hints.value = '1';
+  hints.dispatchEvent(new Event('change', { bubbles: true }));
+  await see(t.overhaul.settingsUnsaved);
+
+  // Отказ ядра правку не теряет.
+  commands.configure_overhaul = fail('OVERHAUL_SETTING_CONFLICT', 'Противоречит релизу', 'Снимите');
+  button(t.overhaul.settingsSave).click();
+  await see('Противоречит релизу. Снимите');
+  expect(text()).toContain(t.overhaul.settingsUnsaved);
+
+  commands.configure_overhaul = () => {
+    manifest.settings = rows.map((r) =>
+      r.key === 'ui.hints' ? { ...r, effective: false, layer: 'user' } : r,
+    );
+    manifest.drift = ['a.ini'];
+    return { changed: true, kept: false };
+  };
+  button(t.overhaul.settingsSave).click();
+  await see(t.overhaul.settingsSaved);
+  expect(calls.filter(([cmd]) => cmd === 'configure_overhaul').at(-1)?.[1]).toEqual({
+    profileId: 'p1',
+    overrides: { 'a.ini': { 'ui.scale': 2, 'ui.hints': false } },
+  });
+  await see(t.overhaul.driftBody);
+  expect(text()).not.toContain(t.overhaul.settingsUnsaved);
+
+  commands.configure_overhaul = () => {
+    manifest.drift = [];
+    return { changed: true, kept: true };
+  };
+  button(t.overhaul.driftFix).click();
+  await see(t.overhaul.settingsSavedKept);
+  await vi.waitFor(() => expect(text()).not.toContain(t.overhaul.driftBody));
+});
+
+test('чужой рецепт: опасный отклонён с причиной, проверенный сохраняется по номеру', async () => {
+  commands.list_leftovers = () => [];
+  commands.pick_recipe = fail('RECIPE_REJECTED', 'Рецепт отклонён', 'Ничего не сохранено');
+  location.hash = '#/mods';
+  open();
+  await see('Первый мод');
+  const pick = async () => {
+    button(t.overhaul.open).click();
+    await see(t.overhaul.recipe.open);
+    button(t.overhaul.recipe.open).click();
+  };
+  await pick();
+  await see('Ничего не сохранено');
+  expect(text()).toContain('подробность RECIPE_REJECTED');
+  expect(button(t.overhaul.recipe.save)).toBeUndefined();
+  button(t.common.close).click();
+  await vi.waitFor(() => expect(document.querySelector('dialog')).toBeNull());
+
+  const recipe = {
+    id: 'r1',
+    hash: 'cd',
+    provider: 'local',
+    modId: 'x',
+    name: null,
+    version: '2.1',
+    recipeVersion: 3,
+    components: [{ path: 'core', role: 'package', required: true, evidence: '', locked: true }],
+    needs: noNeeds,
+    rules: [{ file: 'a.ini', key: 'ui.net', values: [0], mandatory: true }],
+    claims: 2,
+    current: 4,
+    saved: false,
+  };
+  commands.pick_recipe = () => recipe;
+  commands.save_recipe = () => ({
+    id: 'k',
+    name: null,
+    version: '2.1',
+    recipeVersion: 3,
+    origin: 'user',
+  });
+  await pick();
+  await see(t.overhaul.recipe.claims(2));
+  for (const part of [t.overhaul.recipe.untested, t.overhaul.recipe.older(4), 'ui.net', 'core'])
+    expect(text()).toContain(part);
+  button(t.overhaul.recipe.save).click();
+  await see(t.overhaul.recipe.done);
+  expect(calls).toContainEqual(['save_recipe', { id: 'r1' }]);
 });
 
 const none = { total: 0, paths: [] };

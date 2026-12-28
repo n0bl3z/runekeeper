@@ -11,16 +11,17 @@
     Needs,
     Overrides,
     ReviewChoice,
+    SavedRecipe,
     Runtime,
     SettingValue,
     SourceInventory,
     SourceReview,
     TaskProgress,
   } from '../lib/api/types';
-  import { app, toBackendError } from '../lib/app.svelte';
+  import { app, toBackendError, type PickedRecipe } from '../lib/app.svelte';
   import { formatSize } from '../lib/format';
   import { t } from '../lib/i18n';
-  import { ArrowDown, ArrowUp, X } from '../lib/icons';
+  import { ArrowDown, ArrowUp, FileText, Folder, X } from '../lib/icons';
   import { go } from '../lib/router.svelte';
   import { errorText } from '../lib/text';
   import Badge from './Badge.svelte';
@@ -29,6 +30,7 @@
   import ErrorState from './ErrorState.svelte';
   import ManifestView from './ManifestView.svelte';
   import Notice from './Notice.svelte';
+  import RecipeDialog from './RecipeDialog.svelte';
   import Select from './Select.svelte';
   import SourceTree from './SourceTree.svelte';
   import Toggle from './Toggle.svelte';
@@ -86,6 +88,16 @@
     variant: variant || null,
   });
   let reviewed = '';
+  /** Чужой рецепт, открытый из мастера. */
+  let foreign = $state.raw<PickedRecipe | null>(null);
+
+  /** Сохранённый рецепт этого источника сразу становится выбором: распаковывать заново не нужно. */
+  function useRecipe(saved: SavedRecipe) {
+    if (!source || foreign?.found?.hash !== source.hash) return;
+    source = { ...source, recipes: [saved, ...source.recipes.filter((r) => r.id !== saved.id)] };
+    from = saved.id;
+    reviewed = '';
+  }
 
   async function inspect() {
     broken = error = null;
@@ -238,6 +250,19 @@
   </div>
 {/snippet}
 
+{#snippet pickUnpacked()}
+  <Button
+    variant="primary"
+    icon={Folder}
+    onclick={() => {
+      onclose();
+      void app.pickOverhaul(true);
+    }}
+  >
+    {t.errors.pickUnpacked}
+  </Button>
+{/snippet}
+
 <Dialog
   title={t.overhaul.title}
   wide
@@ -247,7 +272,8 @@
   }}
 >
   {#if broken}
-    <ErrorState error={broken} retry={inspect} />
+    {const unpack = $derived(t.errors.unpack.includes(broken.code))}
+    <ErrorState error={broken} retry={inspect} action={unpack ? pickUnpacked : undefined} />
   {:else if !source}
     {@render waiting(t.overhaul.stages[progress?.stage ?? 'hashing'])}
   {:else}
@@ -343,6 +369,15 @@
         {recipe ? t.overhaul.recipeHint : named ? t.overhaul.versionHint : t.overhaul.required}
       </p>
       {#if variants.length > 1}<p class="small muted">{t.overhaul.variantHint}</p>{/if}
+      <div>
+        <Button
+          small
+          icon={FileText}
+          onclick={() => void app.pickRecipe().then((picked) => (foreign = picked))}
+        >
+          {t.overhaul.recipe.open}
+        </Button>
+      </div>
       {#each source.variants.filter((v) => v.blockers.length) as item (item.path)}
         <Notice tone="warning">
           {t.overhaul.variantBroken(item.path)}
@@ -594,6 +629,14 @@
     {/if}
   {/snippet}
 </Dialog>
+{#if foreign}
+  <RecipeDialog
+    picked={foreign}
+    source={source?.hash}
+    onsaved={useRecipe}
+    onclose={() => (foreign = null)}
+  />
+{/if}
 
 <style>
   .two {

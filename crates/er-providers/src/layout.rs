@@ -286,7 +286,7 @@ fn warnings(planned: &[PlannedFile], skipped: &[String]) -> Vec<Notice> {
     );
     add(
         "EXECUTABLE",
-        "В архиве есть программы или скрипты. Лаунчер их не запускает",
+        "Среди файлов есть программы или скрипты. Runekeeper их не запускает",
         pick(&|f| EXECUTABLES.contains(&extension(&f.original_path).as_str())),
     );
     add(
@@ -299,7 +299,7 @@ fn warnings(planned: &[PlannedFile], skipped: &[String]) -> Vec<Notice> {
         .filter(|p| !is_junk(p) && role(p) != FileRole::Readme);
     add(
         "FILES_SKIPPED",
-        "Часть файлов архива не будет установлена",
+        "Часть файлов не будет установлена",
         important.cloned().collect(),
     );
     list

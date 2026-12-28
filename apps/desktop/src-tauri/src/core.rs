@@ -11,7 +11,8 @@ use std::{
 
 use er_core::{
     ActiveFile, ActiveMod, Error, FileRole, GameInstallation, InstallationStatus, Issue, Profile,
-    ProfileMode, Result, Runtime, RuntimeKind, SavePolicy, Severity, Sha256, normalized_key,
+    ProfileMode, Result, Runtime, RuntimeKind, SavePolicy, Severity, Sha256, managed::Recipe,
+    normalized_key,
 };
 use er_launch::{Launcher, VersionPlan, prepare_launch};
 use er_platform::{APP_ID, Discovery, Sources, add_manual, refresh, save_runtime};
@@ -55,6 +56,8 @@ pub struct Core {
     pub(crate) change_plan: Shown<VersionPlan>,
     pub(crate) removal_plan: Shown<(RemovalPlan, Integrity)>,
     pub(crate) report: Shown<String>,
+    /// Показанный рецепт из чужого файла.
+    pub(crate) recipe: Shown<Recipe>,
     /// Профиль последней проверки и её отчёт.
     pub(crate) last_report: Mutex<Option<(Uuid, String)>>,
     pub recovered: usize,
@@ -67,7 +70,7 @@ pub(crate) struct Scan {
     candidates: Vec<(Runtime, InstallationStatus)>,
 }
 
-/// Архив, выбранный в системном диалоге. Окно знает только его номер, а не путь.
+/// Архив или папка, выбранные в системном диалоге. Окно знает только его номер, а не путь.
 pub(crate) struct Pending {
     pub(crate) path: PathBuf,
     pub(crate) cancel: Arc<AtomicBool>,
@@ -259,6 +262,7 @@ impl Core {
             change_plan: Default::default(),
             removal_plan: Default::default(),
             report: Default::default(),
+            recipe: Default::default(),
             last_report: Default::default(),
             recovered,
             notices,
@@ -546,6 +550,7 @@ impl Core {
                     dependencies: self.db.dependencies(version.id).await?,
                     source_file: version.manifest["source_file"].as_str().map(Into::into),
                     managed: version.manifest["managed_release"].is_object(),
+                    folder: version.manifest["format"] == "folder",
                     addon_target: self.db.addon_target(version.id).await?.map(Into::into),
                     id: version.id,
                     label: version.version_label,
@@ -675,7 +680,7 @@ impl Core {
 
     // Импорт
 
-    /// Запоминает выбранный файл. Содержимое проверит `inspect_archive`.
+    /// Запоминает выбранный архив или папку. Содержимое проверит `inspect_archive`.
     pub fn add_archive(&self, path: PathBuf) -> Uuid {
         let id = Uuid::new_v4();
         let pending = Pending {
@@ -738,6 +743,7 @@ impl Core {
             id,
             suggested_name: found.suggested_name.clone(),
             size_bytes: found.archive_size,
+            format: found.format,
             package_roots: roots(&found.package_roots),
             native_roots: roots(&found.native_roots),
             recommended: found.recommended.as_ref().map(|l| l.choice.clone()),

@@ -1125,3 +1125,95 @@ async fn reading_notes_from_solid_7z_is_cancellable() {
     .unwrap();
     assert!(before_first_file > 8, "{before_first_file}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_of_a_ready_build_are_rebuilt_from_the_library() {
+    use er_launch::{Launcher, VersionChange};
+    let f = Fixture::new().await;
+    let review = f.review(&f.large("a.zip"), "first");
+    let recipe = manual(&review);
+    let plan = review.plan(recipe, settings("game.scale", 5), f.env().await);
+    let done = plan.unwrap().install(&f.db, "Мод", "А", "Да").await;
+    let created = done.unwrap().profile;
+    let id = created.id;
+    let ini = |p: &Profile| {
+        fs::read_to_string(config_dir(&f.ws, p).unwrap().join(INI)).unwrap_or_default()
+    };
+    let edit = async |user: Settings| reconfigure(&f.ws, &f.db, id, user).await;
+    let slots = || fs::read_dir(f.ws.profile_dir(id)).unwrap().count();
+
+    // Те же значения: ни снимка, ни новых файлов.
+    let same = edit(settings("game.scale", 5)).await.unwrap();
+    assert!(same.snapshot.is_none() && slots() == 1);
+
+    let first = edit(settings("game.scale", 8)).await.unwrap();
+    let now = f.db.profile(id).await.unwrap();
+    assert!(ini(&now).contains("scale=8\nlimit=7\nkeep=true"));
+    assert!(ini(&created).contains("scale=5"), "файлы снимка на месте");
+    let diff = &now.settings["managed"]["diff"][INI]["game.scale"];
+    assert_eq!(
+        (&diff["author"], &diff["effective"]),
+        (&2.into(), &8.into())
+    );
+    assert!(config_drift(&f.ws, &now).unwrap().is_empty());
+    let saved = first.snapshot.unwrap().manifest().unwrap().profile;
+    assert_eq!(saved, created);
+
+    // Отказ ничего не меняет и не оставляет папок.
+    let before = slots();
+    for (user, code) in [
+        (settings("game.limit", 99), "OVERHAUL_SETTING_CONFLICT"),
+        (settings("game.none", 1), "INVALID_RECIPE"),
+        (
+            [("../x.ini".into(), [("a".into(), Scalar::Integer(1))].into())].into(),
+            "INVALID_RECIPE",
+        ),
+        (
+            [(
+                INI.into(),
+                [("game.scale".into(), Scalar::Text("x".into()))].into(),
+            )]
+            .into(),
+            "INVALID_RECIPE",
+        ),
+    ] {
+        assert_eq!(edit(user).await.unwrap_err().code, code);
+    }
+    assert_eq!(f.db.profile(id).await.unwrap(), now);
+    assert_eq!(slots(), before);
+
+    // Ручная правка откладывается целиком, а снимок снова получает исходные файлы.
+    let dir = config_dir(&f.ws, &now).unwrap();
+    fs::write(dir.join(INI), "[game]\nscale=123\n").unwrap();
+    fs::write(dir.join("notes.txt"), "моё").unwrap();
+    assert_eq!(config_drift(&f.ws, &now).unwrap(), [INI]);
+    let second = edit(Settings::new()).await.unwrap();
+    assert!(second.kept);
+    let kept = er_storage::kept_copies(&f.ws).unwrap();
+    assert_eq!(kept.len(), 1);
+    let mine = fs::read_to_string(kept[0].path.join(INI)).unwrap();
+    assert!(mine.contains("scale=123") && kept[0].path.join("notes.txt").is_file());
+    let latest = f.db.profile(id).await.unwrap();
+    assert!(ini(&latest).contains("scale=2\nlimit=7"));
+
+    // Откат к снимку возвращает прежние значения вместе с файлами.
+    let launcher = Launcher::new(f.ws.clone(), f.db.clone());
+    let change = VersionChange::Rollback {
+        snapshot_id: second.snapshot.unwrap().id,
+        mod_id: None,
+    };
+    let plan = launcher.plan_version_change(id, change).await.unwrap();
+    let drift = |c: &er_launch::Check| c.issue.error.code == "OVERHAUL_CONFIG_DRIFT";
+    assert!(!plan.checks.iter().any(drift));
+    let restored = f.db.snapshots(id).await.unwrap();
+    let restored = restored.last().unwrap().manifest().unwrap().profile;
+    assert!(ini(&restored).contains("scale=8\nlimit=7"));
+
+    // Повреждённая библиотека не становится источником настроек.
+    let base = latest.overhaul.unwrap();
+    let library = f.ws.mod_version_dir(base.mod_id, base.version_id);
+    fs::write(library.join(INI), "[game]\nscale=2\nlimit=1\n").unwrap();
+    let error = edit(settings("game.scale", 4)).await.unwrap_err();
+    assert_eq!(error.code, "MOD_FILES_DAMAGED");
+    assert_eq!(f.db.profile(id).await.unwrap(), latest);
+}

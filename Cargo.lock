@@ -2998,6 +2998,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sevenz-rust2",
  "sha2",
  "tar",
  "tauri",

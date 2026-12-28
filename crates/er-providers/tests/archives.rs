@@ -934,7 +934,7 @@ async fn rejects_7z_with_zeroed_start_header() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn reports_self_extracting_archive_as_unsupported() {
+async fn reports_self_extracting_archive() {
     let env = env().await;
     for archive in [
         sz_bytes(&[("parts/a", b"1")]),
@@ -943,7 +943,7 @@ async fn reports_self_extracting_archive_as_unsupported() {
         let path = env.archive("sfx.exe", &[b"MZ stub", &archive[..]].concat());
         assert_eq!(
             env.preview(&path).await.unwrap_err().code,
-            "ARCHIVE_UNSUPPORTED"
+            "ARCHIVE_SELF_EXTRACTING"
         );
     }
 }

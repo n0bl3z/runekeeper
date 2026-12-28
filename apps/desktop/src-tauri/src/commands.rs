@@ -20,6 +20,7 @@ use crate::{
     core::{Core, InstallRequest, NewProfile, ProfilePatch},
     overhaul::*,
     play::Emit,
+    recipes::RecipePreview,
     versions::*,
     views::*,
 };
@@ -130,6 +131,9 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         discard_overhaul,
         create_overhaul_profile,
         get_overhaul,
+        configure_overhaul,
+        pick_recipe,
+        save_recipe,
         compare_bases,
         classify_mod,
         set_addon_target,
@@ -165,6 +169,7 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
             "logs",
             "rollback",
             "report",
+            "folderImport",
         ],
         recovered: core.recovered,
         notices,
@@ -427,16 +432,15 @@ async fn save_report<R: Runtime>(
     }
 }
 
+/// Обычный мод: архив или распакованная папка. Путь остаётся в ядре.
 #[tauri::command]
 async fn pick_archive<R: Runtime>(
     window: WebviewWindow<R>,
     app: State<'_, App>,
+    folder: bool,
 ) -> Result<Option<Uuid>> {
     let core = app.core().await?;
-    let path = ask(&window, |dialog, done| {
-        dialog.add_filter("ZIP", &["zip", "ZIP"]).pick_file(done);
-    })
-    .await?;
+    let path = ask_source(&window, folder).await?;
     Ok(path.map(|path| core.add_archive(path)))
 }
 
@@ -606,7 +610,7 @@ async fn remove_backups(app: State<'_, App>, ids: Vec<Uuid>) -> Result<usize> {
     app.core().await?.remove_backups(&ids).await
 }
 
-/// Большой мод: ZIP или распакованная папка. Путь остаётся в ядре.
+/// Большой мод: архив или распакованная папка. Путь остаётся в ядре.
 #[tauri::command]
 async fn pick_overhaul<R: Runtime>(
     window: WebviewWindow<R>,
@@ -614,14 +618,7 @@ async fn pick_overhaul<R: Runtime>(
     folder: bool,
 ) -> Result<Option<Uuid>> {
     let core = app.core().await?;
-    let path = ask(&window, |dialog, done| {
-        if folder {
-            dialog.pick_folder(done);
-        } else {
-            dialog.add_filter("ZIP", &["zip", "ZIP"]).pick_file(done);
-        }
-    })
-    .await?;
+    let path = ask_source(&window, folder).await?;
     Ok(path.map(|path| core.add_overhaul(path)))
 }
 
@@ -684,6 +681,40 @@ async fn get_overhaul(app: State<'_, App>, profile_id: Uuid) -> Result<Option<Ma
 }
 
 #[tauri::command]
+async fn configure_overhaul(
+    app: State<'_, App>,
+    profile_id: Uuid,
+    overrides: er_core::managed::Settings,
+) -> Result<ConfiguredView> {
+    let core = app.core().await?;
+    core.configure_overhaul(profile_id, overrides).await
+}
+
+/// Чужой рецепт: выбор файла и предпросмотр. `None` — пользователь передумал.
+#[tauri::command]
+async fn pick_recipe<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+) -> Result<Option<RecipePreview>> {
+    let core = app.core().await?;
+    let path = ask(&window, |dialog, done| {
+        dialog
+            .add_filter("Рецепт (JSON)", &["json", "JSON"])
+            .pick_file(done);
+    })
+    .await?;
+    match path {
+        Some(path) => core.preview_recipe(path).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+async fn save_recipe(app: State<'_, App>, id: Uuid) -> Result<RecipeView> {
+    app.core().await?.save_recipe(id).await
+}
+
+#[tauri::command]
 async fn compare_bases(
     app: State<'_, App>,
     profile_id: Uuid,
@@ -715,6 +746,25 @@ fn emitter<R: Runtime>(app: AppHandle<R>) -> Emit {
         }
         let _ = app.emit(SESSION_STATE, session);
     })
+}
+
+/// Архив или папка мода. RAR и тома показываем, чтобы объяснить отказ, а не прятать файл.
+async fn ask_source<R: Runtime>(
+    window: &WebviewWindow<R>,
+    folder: bool,
+) -> Result<Option<PathBuf>> {
+    let archives = ["zip", "ZIP", "7z", "7Z", "rar", "RAR", "001"];
+    ask(window, |dialog, done| {
+        if folder {
+            dialog.pick_folder(done);
+        } else {
+            dialog
+                .add_filter("Архивы модов", &archives)
+                .add_filter("Все файлы", &["*"])
+                .pick_file(done);
+        }
+    })
+    .await
 }
 
 type Picked = Box<dyn FnOnce(Option<FilePath>) + Send>;

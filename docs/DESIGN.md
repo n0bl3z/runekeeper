@@ -67,6 +67,8 @@
 | `Locked`, `SessionNotice` | поля, закрытые на время сессии; строка о сессии над экраном |
 | `OverhaulDialog` | мастер большого мода: источник, состав, требования, предпросмотр. Открывается через `app.pickOverhaul()` |
 | `SourceTree`, `ManifestView`, `SettingsLayers` | дерево источника; манифест сборки; слои настроек с замком у обязательных |
+| `BuildSettings` | манифест готовой сборки с правкой настроек: «Сохранить» появляется после изменения |
+| `RecipeDialog`, `PartsList`, `NeedsList` | предпросмотр чужого рецепта; состав и требования, общие с манифестом. Окно открывается через `app.recipe` |
 | `BaseRow`, `StrategyBadges` | «Основа сборки» без ручки и флажка; ME3 Managed, Experimental, Import Only |
 | `BaseConflictDialog`, `BuildDialog` | вторая основа; профиль из установленного. Открываются через `app.baseConflict` и `app.building` |
 | `ModPurpose` | назначение мода и цель дополнения |

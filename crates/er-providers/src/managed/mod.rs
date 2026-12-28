@@ -1,5 +1,6 @@
 //! Мастер O02. Дескрипторы Inspection, Review и InstallPlan остаются в Rust.
 //! Файловые операции inspect и plan выполняйте в spawn_blocking.
+mod configure;
 mod discover;
 mod install;
 mod plan;
@@ -18,6 +19,7 @@ use crate::{
     ArchiveEntry, Limits, Progress,
     layout::{EXECUTABLES, extension},
 };
+pub use configure::{Reconfigured, config_dir, config_drift, reconfigure};
 pub use discover::{Discovery, Method};
 pub use install::Installed;
 pub(crate) use install::recover;

@@ -24,6 +24,7 @@
 | `apps/desktop/src-tauri/src/core.rs` | операции приложения поверх crates, без Tauri: игра, профили, моды, диагностика |
 | `apps/desktop/src-tauri/src/play.rs` | то же для ME3, запуска, сессий, лога и копий сохранений |
 | `apps/desktop/src-tauri/src/overhaul.rs` | мастер большого мода, сборка из установленного, назначение, цель дополнения, сравнение основ, причины из манифеста |
+| `apps/desktop/src-tauri/src/recipes.rs` | предпросмотр и сохранение чужого рецепта |
 | `apps/desktop/src-tauri/src/tests/overhaul.rs` | то же на вымышленных релизах; их же берёт gate |
 | `apps/desktop/src-tauri/src/engine.rs` | адрес, хеш, загрузка и распаковка закреплённой ME3 |
 | `apps/desktop/src-tauri/src/commands.rs` | команды, события, системный диалог, открытие ядра |
@@ -42,7 +43,7 @@
 | `apps/desktop/src/lib/i18n/ru.ts` | все строки интерфейса |
 | `apps/desktop/src/styles/tokens.css` | цвета, кегли, отступы |
 | `apps/desktop/e2e/ui.mjs` | проверка собранного UI в Chromium и снимки |
-| `apps/desktop/e2e/gate.py` | gate MVP, сбои, большие моды (`overhaul`) и версии (`versions`): release-сборка под Xvfb в песочнице |
+| `apps/desktop/e2e/gate.py` | gate MVP, сбои, большие моды (`overhaul`), версии (`versions`) и импорт (`import`): release-сборка под Xvfb в песочнице |
 | `docs/DESIGN.md`, `docs/ui-screenshots/` | правила дизайна и снимки экранов |
 | `.github/workflows/ci.yml` | UI и Rust на Linux и Windows; ещё не запускался |
 | `docs/ui-reference/` | макеты; не менять |
@@ -176,7 +177,7 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 
 | Команда | Что делает |
 |---|---|
-| `pick_overhaul(folder)` | Системный диалог ZIP или папки, ответ — номер источника. |
+| `pick_overhaul(folder)` | Системный диалог архива или папки, ответ — номер источника. |
 | `inspect_overhaul(id)` | `managed::inspect` в `spawn_blocking`, ход в `task/progress`, отмена через `cancel_task`. Отдаёт хеш, размеры, исключённые программы, варианты автора, рецепты с этим хешем (`RecipeRegistry::by_hash`) и уже установленные версии. |
 | `list_overhaul_folder(id, folder)` | Одна папка дерева: подпапки с размерами и файлы с подходящей ролью. |
 | `review_overhaul(id, choice)` | `choice`: `recipe`, `modId`, `version`, `variant`. Релиз собирает ядро. Для нового мода берётся UUID источника, для версии существующего — его провайдер и ID, для рецепта — его точный релиз. |
@@ -189,7 +190,6 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 - **После неудачной установки** источник осматривается ещё раз: `OVERHAUL_NOT_INSPECTED`.
 - **Причины из `blockers`** превращает в замечания `explain()`. Версия игры, среда и ME3 сверяются с текущими настройками профиля, а не с теми, что были при создании.
 - **Диагностика:** раздел `overhaul` есть только у профиля с основой. Изоляция сейва показана в «Сохранениях», дополнения — в «Зависимостях», две основы — в «Конфликтах».
-- **Чужой рецепт из файла** импортировать пока нельзя: `RecipeRegistry::preview` к приложению не подключён.
 
 `OVERHAUL_VARIANT_REQUIRED` требует выбора профиля. `OVERHAUL_CONFIG_CONFLICT` и `OVERHAUL_SETTING_CONFLICT` блокируют установку с этим выбором. `ARCHIVE_CHANGED` требует повторного осмотра. Для изменённого релиза `Lookup::Outdated` запрещает автоматическое применение. Даже при `configured` план установки может иметь `import_only`. Для Play по-прежнему требуется разрешающий результат `er_launch::prepare_launch`. На O02 у глобальной основы его нет.
 
@@ -245,9 +245,21 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 
 Серверная часть готова в `crates/er-providers/src/archive/{mod,zip_fmt,sevenz_fmt}.rs` ([ADR 0004](adr/0004-archives-7z-rar.md)). `er_providers::preview`, `er_providers::import` и `er_providers::managed::inspect` принимают ZIP и 7z автоматически по сигнатуре содержимого (не по расширению), возвращают `ImportPreview.format` (`zip` | `seven_z`) и проверяют лимит памяти словаря/заголовка `Limits::max_memory` (по умолчанию 272 МиБ) до выделения памяти.
 
-Что подключить в UI (`apps/desktop`, в этом срезе не менялся):
+Подключено к приложению, см. следующий раздел.
 
-- **`apps/desktop/src-tauri/src/commands.rs:282` (`pick_archive`)**: расширить фильтр системного диалога с `("ZIP", &["zip", "ZIP"])` на архивы `zip`, `7z` (и при желании `rar`, чтобы пользователь получал структурированную подсказку `RAR_UNSUPPORTED` вместо невидимого файла). Аналогично для диалога выбора архива в мастере O02.
-- **`apps/desktop/src/lib/i18n/ru.ts:326` (и `errors.known` с `:91`)**: обновить текст «Подходит ZIP» на «Подходят ZIP и 7z»; при необходимости добавить в `errors.known` локализованные записи для новых кодов `RAR_UNSUPPORTED` и `ARCHIVE_MULTIVOLUME` (а также `ARCHIVE_ENCRYPTED`, `ARCHIVE_TOO_LARGE`, `ARCHIVE_DAMAGED`, `ARCHIVE_LINK`). `errorText()` в `apps/desktop/src/lib/text.ts:16` уже умеет показывать `title` и `fix` из ядра для кодов, которых нет в `errors.known`, поэтому ядро уже отдаёт понятный русский текст и совет.
-- **`apps/desktop/src-tauri/src/views.rs` / `core.rs`**: при желании пробросить `ImportPreview.format` (`ArchiveFormat::Zip` / `ArchiveFormat::SevenZ`) в `ArchiveView` для отображения бейджа формата.
-- **Тесты `apps/desktop/src-tauri/src/tests/play.rs`**: при необходимости их тоже можно перевести на `Launcher::with_process_source` (как в `crates/er-launch/tests/session.rs`), чтобы они не падали с `GAME_STATE_UNKNOWN` при параллельно запущенной игре.
+## Импорт: 7z, папка, рецепт, правка сборки
+
+| Команда | Что делает |
+|---|---|
+| `pick_archive(folder)`, `pick_overhaul(folder)` | Системный диалог. Фильтр показывает ZIP, 7z, RAR и `.001`, второй — все файлы: отказ с объяснением лучше невидимого файла (`ask_source` в `commands.rs`). |
+| `inspect_archive(id)` | Архив или папка. `format`: `zip`, `seven_z`, `folder`. |
+| `configure_overhaul(profileId, overrides)` | Все ваши значения готовой сборки сразу → `{ changed, kept }`. Отказы: `OVERHAUL_SETTING_CONFLICT`, `SETTING_INVALID`, `MOD_FILES_DAMAGED`, `PROFILE_IN_SESSION`. |
+| `get_overhaul(profileId)` | Дополнительно `drift` — файлы настроек, изменённые вне Runekeeper. |
+| `pick_recipe` → `save_recipe(id)` | Диалог и предпросмотр чужого рецепта, затем запись по одноразовому номеру. Отказы: `RECIPE_REJECTED`, `RECIPE_UNREADABLE`. |
+
+- **Папка обычного мода** — ещё один вариант `Archive` (`er-providers/src/archive/folder_fmt.rs`): те же `validate_entries` и `extract_one`. Хеш папки совпадает с хешем мастера O02. `ModVersion.manifest.format` хранит вид источника, по нему «Восстановить» открывает нужный диалог.
+- **Правка сборки** — `er_providers::managed::reconfigure` (`managed/configure.rs`). Конфиги собираются из библиотеки в новый слот `runtime-<хеш>`, профиль и снимок пишет `Storage::commit_version_change`. Прежний слот остаётся снимку. Изменённый вручную слот переносится в `changed-config-*`, а на его место публикуются исходные файлы снимка. `config_dir` и `config_drift` открыты для приложения.
+- **Рецепт:** `src-tauri/src/recipes.rs`, окно `RecipeDialog.svelte`. Из мастера рецепт с тем же хешем сразу становится выбором, без повторной распаковки. `verification` из файла сбрасывается в `untested`.
+- **Замки** `import.lock`, `lease` и `registry.lock` держит `FileLock` (`import.rs`): снимаются явно.
+- **Коды с кнопкой «Выбрать распакованную папку»** — `t.errors.unpack` в `ru.ts`. `ARCHIVE_SELF_EXTRACTING` раньше был частью `ARCHIVE_UNSUPPORTED`.
+- **Тесты:** `er-providers/tests/{import,archives,managed}.rs`, `src-tauri/src/tests/sources.rs`, `src/App.tauri.test.ts`, `e2e/gate.py import`.

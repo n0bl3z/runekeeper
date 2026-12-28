@@ -24,7 +24,8 @@ use er_platform::save_runtime;
 use er_providers::{
     Limits, Progress, file_role,
     managed::{
-        Environment, Inspection, InstallPlan, Lookup, Method, Origin, RecipeRegistry, inspect,
+        Environment, Inspection, InstallPlan, Lookup, Method, Origin, RecipeRegistry, config_dir,
+        config_drift, inspect, reconfigure,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -74,7 +75,7 @@ pub struct Marked {
     pub required: bool,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Needs {
     pub game_versions: Vec<String>,
@@ -246,6 +247,8 @@ pub struct ManifestView {
     pub excluded: Vec<String>,
     pub excluded_count: usize,
     pub settings: Vec<SettingView>,
+    /// Файлы настроек готовой сборки, которые изменились или пропали.
+    pub drift: Vec<String>,
     pub needs: Needs,
     pub save_hint: Option<SaveHint>,
 }
@@ -261,6 +264,14 @@ pub struct CreatedView {
     pub recipe_saved: bool,
     /// Сборка создана, а рецепт записать не удалось.
     pub notices: Vec<IssueView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConfiguredView {
+    /// `false` — значения и файлы уже такие, снимок не делался.
+    pub changed: bool,
+    /// Файлы, изменённые вручную, отложены.
+    pub kept: bool,
 }
 
 /// Разбор `profiles.settings.managed`. Пишет его er-providers.
@@ -293,6 +304,19 @@ fn managed(value: &Value) -> Result<Managed> {
             "Импортируйте источник заново и создайте новый профиль",
         )
     })
+}
+
+/// Возвращает дробный тип значениям, которые JavaScript прислал целыми.
+fn restore_floats(overrides: &mut Settings, floats: &BTreeSet<(String, String)>) {
+    for (file, keys) in overrides {
+        for (name, value) in keys {
+            if let Scalar::Integer(n) = *value
+                && floats.contains(&(file.clone(), name.clone()))
+            {
+                *value = Scalar::Float(n as f64);
+            }
+        }
+    }
 }
 
 /// Игра, среда и движок профиля сейчас. Манифест помнит только те, что были при создании.
@@ -395,6 +419,14 @@ fn explain(entry: &str) -> (Error, String) {
 }
 
 impl Managed {
+    fn floats(&self) -> BTreeSet<(String, String)> {
+        let rows = self.diff.iter();
+        rows.flat_map(|(file, keys)| keys.iter().map(move |(key, v)| (file, key, v)))
+            .filter(|(_, _, v)| matches!(v.author, Scalar::Float(_)))
+            .map(|(file, key, _)| (file.clone(), key.clone()))
+            .collect()
+    }
+
     /// Одно замечание на код: подробности собраны в `files`.
     fn issues(&self, now: &Now, base: Option<Uuid>) -> Vec<Issue> {
         let needs = &self.recipe.requirements;
@@ -495,6 +527,7 @@ impl Managed {
             excluded,
             excluded_count,
             settings: settings(diff, &recipe.allowed_values),
+            drift: vec![],
             needs: needs(&recipe),
             save_hint: recipe.save_hint,
         }
@@ -518,7 +551,7 @@ fn settings(
     rows.collect()
 }
 
-fn component(item: &Component, locked: bool) -> ComponentView {
+pub(crate) fn component(item: &Component, locked: bool) -> ComponentView {
     ComponentView {
         path: item.relative_path.clone(),
         role: item.role,
@@ -528,7 +561,7 @@ fn component(item: &Component, locked: bool) -> ComponentView {
     }
 }
 
-fn needs(recipe: &Recipe) -> Needs {
+pub(crate) fn needs(recipe: &Recipe) -> Needs {
     let r = &recipe.requirements;
     Needs {
         game_versions: r.game_versions.clone(),
@@ -582,7 +615,7 @@ fn edit(mut recipe: Recipe, marked: Vec<Marked>, needs: Needs) -> Recipe {
     recipe
 }
 
-fn key(release: &Release) -> String {
+pub(crate) fn key(release: &Release) -> String {
     let text = serde_json::to_vec(release).expect("релиз состоит из строк");
     Sha256::of(&text).to_string()
 }
@@ -665,7 +698,7 @@ impl Core {
                 "OVERHAUL_SOURCE_INVALID",
                 "Этот источник импортировать нельзя",
                 e.detail,
-                "Выберите ZIP автора или распакованную папку мода. Пустые папки, ссылки и повторы имён не подходят",
+                "Выберите архив автора или распакованную папку мода. Пустые папки, ссылки и повторы имён не подходят",
             ),
             _ => e,
         })?;
@@ -913,15 +946,7 @@ impl Core {
         )
         .await?;
         let mut overrides = request.overrides;
-        for (file, keys) in &mut overrides {
-            for (name, value) in keys {
-                if let Scalar::Integer(n) = *value
-                    && state.floats.contains(&(file.clone(), name.clone()))
-                {
-                    *value = Scalar::Float(n as f64);
-                }
-            }
-        }
+        restore_floats(&mut overrides, &state.floats);
         let registry = self.recipes().await?;
         let (components, wanted) = (request.components, request.needs);
         let plan = blocking(move || {
@@ -940,13 +965,7 @@ impl Core {
         let plan = plan.await??;
         let manifest = serde_json::to_value(plan.manifest()).expect("манифест из строк и чисел");
         let manifest = managed(&manifest)?;
-        state.floats = manifest
-            .diff
-            .iter()
-            .flat_map(|(file, keys)| keys.iter().map(move |(key, v)| (file, key, v)))
-            .filter(|(_, _, v)| matches!(v.author, Scalar::Float(_)))
-            .map(|(file, key, _)| (file.clone(), key.clone()))
-            .collect();
+        state.floats = manifest.floats();
         state.plan = Some(plan);
         let now = Now {
             game: self.find_game(request.installation_id).await?.version,
@@ -1089,16 +1108,13 @@ impl Core {
             return Ok(());
         }
         let files = managed(&to.settings["managed"])?.config_hashes;
-        // Имя папки то же, что у `config_dir` в er-launch: смена версии основы заводит новую.
-        let slot = match to.settings["config_slot"].as_str() {
-            Some(slot) => {
-                let hash: Sha256 = slot.parse()?;
-                format!("runtime-{hash}")
-            }
-            None => "runtime-workspace".into(),
+        // Имя папки у копии то же, что у исходной сборки.
+        let origin = Profile {
+            id: from,
+            ..to.clone()
         };
-        let folder = |id| self.workspace.profile_dir(id).join(&slot);
-        let (source, target) = (folder(from), folder(to.id));
+        let source = config_dir(&self.workspace, &origin)?;
+        let target = config_dir(&self.workspace, to)?;
         let copy = move || -> io::Result<()> {
             for name in files.keys() {
                 if normalized_key(name).is_err() || !source.join(name).is_file() {
@@ -1159,8 +1175,36 @@ impl Core {
             return Ok(None);
         }
         let now = self.now(&profile).await?;
-        let view = managed(&profile.settings["managed"])?.view(&now, Some(base.mod_id));
+        let mut view = managed(&profile.settings["managed"])?.view(&now, Some(base.mod_id));
+        let workspace = self.workspace.clone();
+        view.drift = blocking(move || config_drift(&workspace, &profile)).await??;
         Ok(Some(view))
+    }
+
+    /// Заменяет ваши значения в готовой сборке. Прежняя сборка остаётся в истории.
+    pub async fn configure_overhaul(
+        &self,
+        profile_id: Uuid,
+        mut overrides: Settings,
+    ) -> Result<ConfiguredView> {
+        let profile = self.db.profile(profile_id).await?;
+        let manifest = managed(&profile.settings["managed"])?;
+        restore_floats(&mut overrides, &manifest.floats());
+        let done = reconfigure(&self.workspace, &self.db, profile_id, overrides);
+        let done = done.await.map_err(|e| match e.code {
+            // Общий код ядра говорит о рецепте, а человек менял значение.
+            "INVALID_RECIPE" => Error::new(
+                "SETTING_INVALID",
+                "Значение не подходит",
+                e.detail,
+                "Проверьте тип и допустимые значения. Настройки сборки не изменены",
+            ),
+            _ => e,
+        })?;
+        Ok(ConfiguredView {
+            changed: done.snapshot.is_some(),
+            kept: done.kept,
+        })
     }
 
     /// Какие файлы пересеклись бы, если бы обе основы загружались вместе. Профиль не меняется.

@@ -5,7 +5,9 @@
   import { app, toBackendError } from '../lib/app.svelte';
   import { formatSize } from '../lib/format';
   import { t } from '../lib/i18n';
+  import { Folder } from '../lib/icons';
   import { go } from '../lib/router.svelte';
+  import Badge from './Badge.svelte';
   import Button from './Button.svelte';
   import Dialog from './Dialog.svelte';
   import ErrorState from './ErrorState.svelte';
@@ -14,8 +16,17 @@
   import PlanView from './PlanView.svelte';
   import Select from './Select.svelte';
 
-  /** Архив уже выбран в системном диалоге: проверка, выбор папок и установка. */
-  let { id, onclose }: { id: Id; onclose: () => void } = $props();
+  /** Архив или папка уже выбраны в системном диалоге: проверка, выбор папок и установка. */
+  let {
+    id,
+    onclose,
+    onfolder,
+  }: {
+    id: Id;
+    onclose: () => void;
+    /** Выбрать вместо архива распакованную папку. */
+    onfolder: () => void;
+  } = $props();
 
   // Путь в архиве не начинается с косой черты, поэтому совпадений с папкой нет.
   const NONE = '/none';
@@ -46,7 +57,10 @@
   const filled = $derived(!!version.trim() && (!!modId || !!name.trim()));
   const folders = (list: string[]) => [
     { value: NONE, label: t.import.none },
-    ...list.map((value) => ({ value, label: value || t.import.root })),
+    ...list.map((value) => ({
+      value,
+      label: value || (archive?.format === 'folder' ? t.import.rootFolder : t.import.root),
+    })),
   ];
 
   async function inspect() {
@@ -118,16 +132,24 @@
   </div>
 {/snippet}
 
+{#snippet pickUnpacked()}
+  <Button variant="primary" icon={Folder} onclick={onfolder}>{t.errors.pickUnpacked}</Button>
+{/snippet}
+
 <Dialog title={t.import.title} wide onclose={close}>
   {#if error}
-    <ErrorState {error} retry={inspect} />
+    {const unpack = $derived(t.errors.unpack.includes(error.code))}
+    <ErrorState {error} retry={inspect} action={unpack ? pickUnpacked : undefined} />
   {:else if !archive}
     {@render bar('hashing')}
   {:else if installing}
     {@render bar('extracting')}
   {:else}
     <form id={formId} class="stack" onsubmit={install}>
-      <p class="muted">{t.install.intro}</p>
+      <div class="row wrap">
+        <Badge>{t.import.formats[archive.format]}, {formatSize(archive.sizeBytes)}</Badge>
+        <p class="muted grow">{t.install.intro}</p>
+      </div>
       {#each archive.installed as known (known.modId + known.version)}
         <Notice>
           {t.import.known(app.mod(known.modId)?.name ?? t.common.unknown, known.version)}

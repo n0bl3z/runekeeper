@@ -36,6 +36,7 @@ use common::Fixture;
 mod overhaul;
 #[cfg(target_os = "linux")]
 mod play;
+mod sources;
 mod versions;
 
 /// Поддельная игра видна всем тестам через /proc, поэтому такие тесты и смена версии идут по одному.
@@ -77,6 +78,18 @@ fn write_fixture() {
     ];
     write_zip(&root, "second.zip", &second);
     write_zip(&root, "duskfall.zip", overhaul::DUSKFALL);
+    write_7z(&root, "lantern.7z", sources::LANTERN);
+    write_7z(&root, "ashen.7z", sources::ASHEN);
+    for (path, text) in sources::LOOSE {
+        common::write(root.join("loose-mod").join(path), text);
+    }
+    fs::write(root.join("packed.rar"), b"Rar!\x1A\x07\x01\x00").unwrap();
+    fs::write(root.join("danger.json"), sources::recipe(&root, "../saves")).unwrap();
+    fs::write(
+        root.join("recipe.json"),
+        sources::recipe(&root, sources::PACK),
+    )
+    .unwrap();
     for (path, text) in overhaul::HOLLOW {
         common::write(root.join("hollow-crown").join(path), text);
     }
@@ -110,6 +123,19 @@ fn write_zip(dir: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
     }
     let path = dir.join(name);
     fs::write(&path, writer.finish().unwrap().into_inner()).unwrap();
+    path
+}
+
+fn write_7z(dir: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let path = dir.join(name);
+    let mut writer = sevenz_rust2::ArchiveWriter::create(&path).unwrap();
+    for (name, text) in files {
+        let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+        writer
+            .push_archive_entry(entry, Some(text.as_bytes()))
+            .unwrap();
+    }
+    writer.finish().unwrap();
     path
 }
 
@@ -412,6 +438,7 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
         "logs",
         "rollback",
         "report",
+        "folderImport",
     ];
     assert_eq!(info["features"], json!(ready));
     assert_eq!(info["finished"], json!([]));

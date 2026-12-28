@@ -7,6 +7,7 @@ import {
   type Installation,
   type Mod,
   type Profile,
+  type RecipePreview,
   type Runtime,
   type Session,
   type Settings,
@@ -19,6 +20,12 @@ export interface Toast {
   id: number;
   text: string;
   tone: 'info' | 'error';
+}
+
+/** Прочитанный чужой рецепт или причина отказа. */
+export interface PickedRecipe {
+  found?: RecipePreview;
+  error?: BackendError;
 }
 
 export const toBackendError = (e: unknown) =>
@@ -45,6 +52,8 @@ class AppState {
   logOf = $state<Id | null>(null);
   /** Источник, открытый в мастере большого мода. */
   importing = $state<Id | null>(null);
+  /** Рецепт, открытый из файла вне мастера. */
+  recipe = $state.raw<PickedRecipe | null>(null);
   /** Основа, для которой создают профиль. */
   building = $state<Mod | null>(null);
   /** Отказ добавить основу в этот профиль. */
@@ -95,6 +104,16 @@ class AppState {
       this.importing = await backend.pickOverhaul(folder);
     } catch (e) {
       this.fail(e);
+    }
+  }
+
+  /** Отказ ядра показывает то же окно, что и предпросмотр. null — файл не выбрали. */
+  async pickRecipe(): Promise<PickedRecipe | null> {
+    try {
+      const found = await backend.pickRecipe();
+      return found && { found };
+    } catch (e) {
+      return { error: toBackendError(e) };
     }
   }
 

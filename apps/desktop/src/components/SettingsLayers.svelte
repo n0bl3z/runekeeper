@@ -6,14 +6,14 @@
   import Button from './Button.svelte';
   import Select from './Select.svelte';
 
-  /** Слои настроек: значение автора, действующее и откуда оно. Без onset таблица только показывает. */
+  /** Слои настроек: значение автора, действующее и откуда оно. */
   let {
     settings,
     onset,
   }: {
     settings: BuildSetting[];
     /** undefined возвращает значение автора. */
-    onset?: (row: BuildSetting, value: SettingValue | undefined) => void;
+    onset: (row: BuildSetting, value: SettingValue | undefined) => void;
   } = $props();
 
   const files = $derived([...new Set(settings.map((s) => s.file))]);
@@ -24,7 +24,7 @@
     row.allowed ?? (typeof row.author === 'boolean' ? [true, false] : null);
 
   const set = (row: BuildSetting, value: SettingValue) =>
-    onset?.(row, value === row.author ? undefined : value);
+    onset(row, value === row.author ? undefined : value);
 
   function change(row: BuildSetting, input: HTMLInputElement) {
     if (typeof row.author !== 'number') return set(row, input.value);
@@ -53,7 +53,7 @@
             <td><code>{row.key}</code></td>
             <td class="muted">{show(row.author)}</td>
             <td>
-              {#if !onset || row.layer === 'mandatory'}
+              {#if row.layer === 'mandatory'}
                 <strong>{show(row.effective)}</strong>
               {:else if list}
                 <Select
@@ -82,7 +82,7 @@
                 <Badge icon={icons[row.layer]} tone={row.layer === 'user' ? 'info' : 'neutral'}>
                   {t.overhaul.layers[row.layer]}
                 </Badge>
-                {#if onset && row.layer === 'user'}
+                {#if row.layer === 'user'}
                   <Button
                     variant="ghost"
                     small

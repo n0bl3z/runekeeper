@@ -74,7 +74,7 @@ test('сценарий ошибки возвращает структуриро�
 
 test('архив без выбранной папки не показывает план, отмена прерывает установку', async () => {
   const backend = createMockBackend('default', 1);
-  const id = (await backend.pickArchive())!;
+  const id = (await backend.pickArchive(false))!;
   const none = { package_root: null, native_root: null };
   await expect(backend.previewInstall(id, none, null, 'vanilla')).rejects.toMatchObject({
     code: 'LAYOUT_EMPTY',

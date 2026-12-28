@@ -27,13 +27,13 @@ impl<T> Default for Shown<T> {
 }
 
 impl<T> Shown<T> {
-    fn put(&self, value: T) -> Uuid {
+    pub(crate) fn put(&self, value: T) -> Uuid {
         let id = Uuid::new_v4();
         *lock(&self.0) = Some((id, value));
         id
     }
 
-    fn take(&self, id: Uuid) -> Result<T> {
+    pub(crate) fn take(&self, id: Uuid) -> Result<T> {
         let found = lock(&self.0).take_if(|(known, _)| *known == id);
         found.map(|(_, value)| value).ok_or_else(|| expired(id))
     }

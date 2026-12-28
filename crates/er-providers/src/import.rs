@@ -28,13 +28,23 @@ use crate::{
 const PREFIX: &str = "import-";
 const CONTENT: &str = "content";
 
+/// Снимает блокировку явно: закрытия файла мало, пока копия дескриптора есть у процесса,
+/// запущенного параллельно и ещё не дошедшего до `exec`.
+pub(crate) struct FileLock(pub(crate) File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Данные для окна установки. На диск ничего не записано.
 #[derive(Debug, Serialize)]
 pub struct ImportPreview {
     pub format: ArchiveFormat,
     pub archive_hash: Sha256,
     pub archive_size: u64,
-    /// Имя файла без расширения.
+    /// Имя файла без расширения или имя папки.
     pub suggested_name: String,
     pub entries: Vec<ArchiveEntry>,
     /// Варианты папок. Пользователь может указать и любую другую папку архива.
@@ -66,6 +76,7 @@ pub enum Target {
 
 #[derive(Clone, Debug)]
 pub struct ImportRequest {
+    /// Архив или распакованная папка.
     pub archive: PathBuf,
     /// Из предпросмотра: другой файл с тем же именем установлен не будет.
     pub archive_hash: Sha256,
@@ -82,7 +93,7 @@ pub enum Outcome {
     AlreadyInstalled(ModVersion),
 }
 
-/// Осматривает архив без распаковки.
+/// Осматривает архив или папку, ничего не записывая.
 pub async fn preview(
     db: &Storage,
     path: &Path,
@@ -91,7 +102,11 @@ pub async fn preview(
 ) -> Result<ImportPreview> {
     let (archive, _) = open(path.to_owned(), limits, progress).await?;
     let roots = Roots::find(&archive.files);
-    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = match archive.format {
+        ArchiveFormat::Folder => path.file_name(),
+        _ => path.file_stem(),
+    };
+    let name = name.unwrap_or_default().to_string_lossy();
     Ok(ImportPreview {
         format: archive.format,
         archive_hash: archive.hash,
@@ -105,7 +120,7 @@ pub async fn preview(
     })
 }
 
-/// Устанавливает архив в библиотеку. Одновременно идёт только один импорт.
+/// Устанавливает архив или папку в библиотеку. Одновременно идёт только один импорт.
 /// Отменять через `progress`, а не сбросом future: иначе уборка отложится до `recover`.
 pub async fn import(
     workspace: &Workspace,
@@ -142,7 +157,7 @@ pub async fn import(
         Target::ExistingMod(id) => (None, id),
     };
     let source = request.archive.file_name().unwrap_or_default();
-    let version = ModVersion {
+    let mut version = ModVersion {
         id: version_id,
         mod_id,
         version_label: request.version_label,
@@ -162,6 +177,7 @@ pub async fn import(
     if archive.hash != request.archive_hash {
         return Err(changed());
     }
+    version.manifest["format"] = json!(archive.format);
     let same = db.versions_by_archive(archive.hash).await?;
     let repair = same
         .into_iter()
@@ -492,11 +508,11 @@ async fn blocking<T: Send + 'static>(
     })
 }
 
-pub(crate) fn lock(workspace: &Workspace) -> Result<File> {
+pub(crate) fn lock(workspace: &Workspace) -> Result<FileLock> {
     let path = workspace.staging_dir().join("import.lock");
     let file = File::create(&path).map_err(|e| write_error(&path, &e))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(FileLock(file)),
         Err(TryLockError::WouldBlock) => Err(Error::new(
             "IMPORT_BUSY",
             "Другой импорт ещё не закончен",
@@ -518,9 +534,13 @@ pub(crate) fn publish(content: &Path, target: &Path) -> Result<()> {
 
 /// Сохраняет имена файлов на диск до записи в БД. Сами файлы уже сохранены при распаковке.
 pub(crate) fn sync_tree(content: &Path, files: &[ModFile]) -> Result<()> {
+    sync_dirs(content, files.iter().map(|f| f.managed_path.as_str()))
+}
+
+pub(crate) fn sync_dirs<'a>(content: &Path, names: impl Iterator<Item = &'a str>) -> Result<()> {
     let mut dirs = BTreeSet::from([content.to_owned()]);
-    for file in files {
-        let path = content.join(&file.managed_path);
+    for name in names {
+        let path = content.join(name);
         let inside = path.ancestors().skip(1).take_while(|dir| *dir != content);
         dirs.extend(inside.map(Path::to_owned));
     }
@@ -528,13 +548,37 @@ pub(crate) fn sync_tree(content: &Path, files: &[ModFile]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     let synced = File::open(dir).and_then(|dir| dir.sync_all());
     synced.map_err(|e| write_error(dir, &e))
 }
 
 /// В Windows папку нельзя открыть как файл, NTFS журналирует имена сама.
 #[cfg(not(unix))]
-fn sync_dir(_: &Path) -> Result<()> {
+pub(crate) fn sync_dir(_: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Копия дескриптора играет роль процесса, запущенного параллельно и не дошедшего до `exec`.
+    #[test]
+    fn import_lock_is_released_despite_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ws = Workspace::open(er_storage::Locations {
+            library: data.clone(),
+            data,
+            config: dir.path().join("config"),
+            cache: dir.path().join("cache"),
+        })
+        .unwrap();
+        let guard = lock(&ws).unwrap();
+        let _inherited = guard.0.try_clone().unwrap();
+        assert_eq!(lock(&ws).err().unwrap().code, "IMPORT_BUSY");
+        drop(guard);
+        lock(&ws).unwrap();
+    }
 }
