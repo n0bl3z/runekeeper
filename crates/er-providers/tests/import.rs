@@ -704,6 +704,7 @@ async fn integrity_repair_removal_and_stale_references() {
         backup_before: None,
         backup_after: None,
         runtime_id: None,
+        closing: None,
     };
     db.add_session(&session).await.unwrap();
     let refs = db.plan_removal(v.id).await.unwrap();

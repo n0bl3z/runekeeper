@@ -103,7 +103,9 @@ fn is_game_name(argv0: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::{fs, io};
+    use std::{ffi::OsString, fs, io, os::unix::ffi::OsStringExt, path::PathBuf};
+
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
     use super::*;
 
@@ -135,6 +137,33 @@ mod imp {
 
     pub(crate) fn is_alive(stamp: &ProcessStamp) -> bool {
         start_of(stamp.pid) == Some(stamp.start) && boot_id() == stamp.boot_id
+    }
+
+    /// Сигнал только этому процессу. `false`, если его уже нет или послать не удалось.
+    pub(crate) fn signal(stamp: &ProcessStamp, force: bool) -> bool {
+        let signal = if force { Signal::KILL } else { Signal::TERM };
+        // pidfd держит процесс, а не номер: между сверкой и сигналом номер не достанется другому.
+        i32::try_from(stamp.pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok())
+            .is_some_and(|fd| is_alive(stamp) && pidfd_send_signal(&fd, signal).is_ok())
+    }
+
+    pub(crate) fn env_of(pid: u32, name: &str) -> Option<OsString> {
+        let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        raw.split(|byte| *byte == 0)
+            .find_map(|line| line.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
+            .map(|value| OsString::from_vec(value.to_vec()))
+    }
+
+    /// Работает ли процесс в этом prefix. `None`, если по его среде не понять.
+    pub(crate) fn in_prefix(pid: u32, prefix: &Path) -> Option<bool> {
+        let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+        let theirs = env_of(pid, "WINEPREFIX")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(env_of(pid, "STEAM_COMPAT_DATA_PATH")?).join("pfx")))?;
+        Some(real(theirs) == real(prefix.to_path_buf()))
     }
 
     fn processes(source: &dyn ProcessSource) -> io::Result<Vec<(u32, Vec<String>)>> {
@@ -226,19 +255,38 @@ mod imp {
         result
     }
 
-    /// Лаунчер ME3, запущенный с этим профилем. Нужен, если PID не успел попасть в журнал.
-    pub(crate) fn find_launcher(
+    /// Процессы ME3, запущенные с этим профилем. Нужны, если PID не успел попасть в журнал, и при
+    /// закрытии игры. С `engine` (папка ME3 и prefix) ищутся и его программы внутри Wine: профиля
+    /// в их аргументах нет, поэтому prefix должен совпасть точно.
+    pub(crate) fn find_launchers(
         source: &dyn ProcessSource,
         profile_path: &Path,
-    ) -> Option<ProcessStamp> {
-        let wine = format!("Z:{}", profile_path.display());
-        processes(source).ok()?.into_iter().find_map(|(pid, args)| {
-            let ours = args.iter().any(|a| a == "launch")
+        engine: Option<(&Path, &Path)>,
+    ) -> Vec<ProcessStamp> {
+        let linux = |arg: &str| PathBuf::from(arg.trim_start_matches("Z:").replace('\\', "/"));
+        let ours = |pid: u32, args: &[String]| {
+            let paths: Vec<PathBuf> = args.iter().map(|a| linux(a)).collect();
+            let with_profile = args.iter().any(|a| a == "launch")
                 && args
                     .iter()
-                    .any(|a| Path::new(a) == profile_path || a.replace('\\', "/") == wine);
-            ours.then(|| stamp(pid)).flatten()
-        })
+                    .zip(&paths)
+                    .any(|(raw, path)| Path::new(raw) == profile_path || path == profile_path);
+            with_profile
+                || engine.is_some_and(|(dir, prefix)| {
+                    paths.iter().any(|path| {
+                        path.starts_with(dir)
+                            && path
+                                .file_name()
+                                .is_some_and(|name| name.to_string_lossy().starts_with("me3"))
+                    }) && in_prefix(pid, prefix) == Some(true)
+                })
+        };
+        processes(source)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(pid, args)| ours(*pid, args))
+            .filter_map(|(pid, _)| stamp(pid))
+            .collect()
     }
 
     pub(crate) fn steam_is_running(source: &dyn ProcessSource) -> bool {
@@ -263,6 +311,14 @@ mod imp {
         false
     }
 
+    pub(crate) fn signal(_stamp: &ProcessStamp, _force: bool) -> bool {
+        false
+    }
+
+    pub(crate) fn in_prefix(_pid: u32, _prefix: &Path) -> Option<bool> {
+        None
+    }
+
     pub(crate) fn scan(source: &dyn ProcessSource, _root: &Path, _exe: &Path) -> Scan {
         // Опознать процесс здесь нечем: «игра закрыта» только при пустом списке из подменённого
         // источника. `SystemProcesses` вне Linux отдаёт ошибку, то есть «неизвестно».
@@ -272,11 +328,12 @@ mod imp {
         }
     }
 
-    pub(crate) fn find_launcher(
+    pub(crate) fn find_launchers(
         _source: &dyn ProcessSource,
         _profile_path: &Path,
-    ) -> Option<ProcessStamp> {
-        None
+        _engine: Option<(&Path, &Path)>,
+    ) -> Vec<ProcessStamp> {
+        Vec::new()
     }
 
     pub(crate) fn steam_is_running(_source: &dyn ProcessSource) -> bool {
@@ -284,7 +341,9 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{find_launcher, is_alive, scan, stamp, steam_is_running};
+#[cfg(target_os = "linux")]
+pub(crate) use imp::env_of;
+pub(crate) use imp::{find_launchers, in_prefix, is_alive, scan, signal, stamp, steam_is_running};
 
 #[cfg(test)]
 mod tests {

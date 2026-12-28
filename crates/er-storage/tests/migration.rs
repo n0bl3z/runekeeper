@@ -744,6 +744,7 @@ async fn upgrade_from_0007_preserves_sessions_accounts_and_forbids_unsafe_snapsh
         backup_before: None,
         backup_after: None,
         runtime_id: None,
+        closing: None,
     };
     db.add_session(&active).await.unwrap();
     db.update_session(&active).await.unwrap();

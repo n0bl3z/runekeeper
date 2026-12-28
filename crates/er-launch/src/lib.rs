@@ -12,10 +12,10 @@ use uuid::Uuid;
 
 pub use input::{Preparation, prepare_launch};
 pub use session::{
-    Action, AppliedChange, Check, DiagnosticReport, DiagnosticService, FileDiff, FolderState,
-    GameGuard, LaunchRequest, Launcher, LeftFile, LeftState, Observer, Preflight, ProcessSource,
-    ProxyReport, Recovered, Session, SessionPlan, SystemProcesses, Timing, VersionChange,
-    VersionEntry, VersionPlan, plain_log, wine_exception,
+    Action, AppliedChange, CLOSED, Check, DiagnosticReport, DiagnosticService, FileDiff,
+    FolderState, GameGuard, LaunchRequest, Launcher, LeftFile, LeftState, Observer, Preflight,
+    ProcessSource, ProxyReport, Recovered, Session, SessionPlan, SystemProcesses, Timing,
+    VersionChange, VersionEntry, VersionPlan, plain_log, wine_exception,
 };
 
 pub const ME3_VERSION: &str = "0.14.0";

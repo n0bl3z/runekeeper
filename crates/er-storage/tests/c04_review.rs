@@ -17,7 +17,8 @@ async fn raw(path: &Path) -> SqliteConnection {
     SqliteConnection::connect_with(&options).await.unwrap()
 }
 
-/// База прошлой версии приложения без указанных миграций и незавершённая сессия.
+/// База прошлой версии приложения без указанных миграций и незавершённая сессия. 0008 пересоздаёт
+/// `launch_sessions`, поэтому 0014 с её новыми столбцами идёт только после неё, как в сборках.
 async fn old_database(dir: &Path, without: &[&str]) -> (PathBuf, Uuid) {
     let migrations = dir.join("migrations");
     std::fs::create_dir(&migrations).unwrap();
@@ -84,7 +85,11 @@ async fn old_database(dir: &Path, without: &[&str]) -> (PathBuf, Uuid) {
 #[tokio::test]
 async fn migration_keeps_data_and_guards_the_journal() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, id) = old_database(dir.path(), &["0008", "0009", "0010", "0011", "0012"]).await;
+    let (path, id) = old_database(
+        dir.path(),
+        &["0008", "0009", "0010", "0011", "0012", "0014"],
+    )
+    .await;
     let db = Storage::open(&path).await.unwrap();
     assert!(dir.path().join("db.before-0008.bak").is_file());
     assert_eq!(db.profiles().await.unwrap().len(), 1);
@@ -115,8 +120,8 @@ async fn migration_keeps_data_and_guards_the_journal() {
 #[tokio::test]
 async fn r9_late_0008_erases_the_journal() {
     for without in [
-        &["0008", "0010", "0011", "0012"][..],
-        &["0008", "0011", "0012"],
+        &["0008", "0010", "0011", "0012", "0014"][..],
+        &["0008", "0011", "0012", "0014"],
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (path, id) = old_database(dir.path(), without).await;

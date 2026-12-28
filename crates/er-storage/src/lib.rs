@@ -27,6 +27,6 @@ pub use profiles::{LoadPoints, ProfileModView, ProfileView, SnapshotView};
 pub use proxy::ProxySettings;
 pub use safe_mode::{SafeModeRun, closing_error};
 pub use save_backups::{SaveBackupRecord, SaveOrigin};
-pub use sessions::{ProcessStamp, SessionRecord, SessionStatus};
+pub use sessions::{CloseState, Closing, ProcessStamp, SessionRecord, SessionStatus};
 pub use versions::{FreedVersion, GameRevision, RemovalPlan, SnapshotRemovalPlan};
 pub use workspace::{Locations, Workspace, ensure_space};

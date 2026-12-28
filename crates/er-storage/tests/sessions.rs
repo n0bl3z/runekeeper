@@ -3,7 +3,7 @@ mod common;
 
 use common::*;
 use er_core::now;
-use er_storage::{ProcessStamp, SessionRecord, SessionStatus};
+use er_storage::{CloseState, Closing, ProcessStamp, SessionRecord, SessionStatus};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -33,6 +33,7 @@ async fn unfinished_session_is_unique_and_freezes_its_profile() {
         backup_before: None,
         backup_after: None,
         runtime_id: None,
+        closing: None,
     };
     db.add_session(&s).await.unwrap();
     let second = SessionRecord {
@@ -86,4 +87,75 @@ async fn unfinished_session_is_unique_and_freezes_its_profile() {
     .unwrap();
     db.delete_profile(p.id).await.unwrap();
     assert!(db.sessions(p.id).await.unwrap().is_empty());
+}
+
+/// Решение человека и отсчёт не затирают друг друга, а обычная запись состояния — их обоих.
+#[tokio::test]
+async fn closing_is_kept_apart_from_the_state() {
+    let (dir, db) = storage().await;
+    let game = installation(dir.path());
+    let env = runtime(dir.path());
+    db.save_installation(&game).await.unwrap();
+    db.save_runtime(&env).await.unwrap();
+    let p = er_core::Profile::new("Сборка", game.id, env.id, er_core::ProfileMode::Modded);
+    db.save_profile(&p).await.unwrap();
+    let mut s = SessionRecord {
+        id: Uuid::new_v4(),
+        profile_id: p.id,
+        installation_id: game.id,
+        snapshot_id: None,
+        account_ref: None,
+        status: SessionStatus::Preparing,
+        started_at: now(),
+        launched_at: None,
+        ended_at: None,
+        error_code: None,
+        exit_code: None,
+        launcher: None,
+        game: None,
+        backup_before: None,
+        backup_after: None,
+        runtime_id: None,
+        closing: None,
+    };
+    db.add_session(&s).await.unwrap();
+    // Игра ещё не запускалась: закрывать нечего.
+    assert!(!db.request_close(s.id).await.unwrap());
+    s.status = SessionStatus::Running;
+    db.update_session(&s).await.unwrap();
+
+    let hung = Closing {
+        state: CloseState::Hung,
+        at: 50,
+    };
+    let kept = Closing {
+        state: CloseState::Kept,
+        at: 40,
+    };
+    assert!(db.move_close(s.id, None, Some(hung)).await.unwrap());
+    assert!(!db.move_close(s.id, None, Some(hung)).await.unwrap());
+    assert!(
+        db.move_close(s.id, Some(CloseState::Hung), Some(kept))
+            .await
+            .unwrap()
+    );
+    // Отсчёт дошёл до конца уже после отказа.
+    let late = Closing {
+        state: CloseState::Requested,
+        at: 50,
+    };
+    assert!(
+        !db.move_close(s.id, Some(CloseState::Hung), Some(late))
+            .await
+            .unwrap()
+    );
+    db.update_session(&s).await.unwrap();
+    assert_eq!(db.session(s.id).await.unwrap().closing, Some(kept));
+
+    assert!(db.request_close(s.id).await.unwrap());
+    let asked = db.session(s.id).await.unwrap().closing.unwrap();
+    assert_eq!(asked.state, CloseState::Requested);
+    s.status = SessionStatus::Completed;
+    db.update_session(&s).await.unwrap();
+    assert!(!db.request_close(s.id).await.unwrap());
 }

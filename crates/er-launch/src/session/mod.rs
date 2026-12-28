@@ -2,6 +2,8 @@
 //!
 //! Правило журнала: состояние записывается в БД до действия. Поэтому после падения лаунчера
 //! `Preparing` означает «игра точно не запускалась», а `Starting` — «могла запуститься».
+mod close;
+pub use close::CLOSED;
 mod diagnostics;
 mod log;
 pub use diagnostics::{DiagnosticReport, DiagnosticService};
@@ -11,6 +13,7 @@ mod process;
 mod proxy;
 mod safe_mode;
 mod versions;
+mod window;
 pub use versions::{AppliedChange, FileDiff, VersionChange, VersionEntry, VersionPlan};
 
 use std::{
@@ -18,13 +21,19 @@ use std::{
     io::{self, Write},
     path::Path,
     process::{Child, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use er_core::{Error, GameInstallation, Profile, Result, Runtime, Snapshot, now};
 use er_platform::Discovery;
-use er_storage::{SaveOrigin, SessionRecord, SessionStatus as Status, Storage, Workspace};
+use er_storage::{
+    CloseState, ProcessStamp, SaveOrigin, SessionRecord, SessionStatus as Status, Storage,
+    Workspace,
+};
 use uuid::Uuid;
 
 pub use preflight::{Action, Check, LaunchRequest, Preflight, SessionPlan};
@@ -35,8 +44,9 @@ use crate::saves::{
     FsSyncChecker, GameProcessChecker, GameProcessState, SaveAccountCandidate, SaveLocation,
     SaveManager, VANILLA_SAVE_NAME,
 };
+use close::{Closer, Hang};
 use preflight::Target;
-use process::{ProcessChecker, Scan, find_launcher, is_alive, scan, stamp};
+use process::{ProcessChecker, Scan, find_launchers, is_alive, scan, stamp};
 
 /// Получает каждое записанное состояние сессии. Для события `session/state`.
 pub type Observer<'a> = &'a mut (dyn FnMut(&SessionRecord) + Send);
@@ -50,6 +60,12 @@ pub struct Timing {
     pub settle: Duration,
     /// Сколько ждать появления игры. Первый запуск Proton создаёт prefix и бывает долгим.
     pub start_timeout: Duration,
+    /// Сколько ждать после мягкого закрытия, прежде чем закрыть принудительно.
+    pub close_grace: Duration,
+    /// Сколько игра живёт без окна, прежде чем считать её зависшей при выходе.
+    pub hang_after: Duration,
+    /// Видимый отсчёт до закрытия зависшей игры.
+    pub hang_countdown: Duration,
 }
 
 impl Default for Timing {
@@ -58,6 +74,9 @@ impl Default for Timing {
             poll: Duration::from_millis(500),
             settle: Duration::from_secs(5),
             start_timeout: Duration::from_secs(180),
+            close_grace: Duration::from_secs(10),
+            hang_after: Duration::from_secs(30),
+            hang_countdown: Duration::from_secs(30),
         }
     }
 }
@@ -69,6 +88,7 @@ pub struct Launcher {
     db: Storage,
     timing: Timing,
     processes: Arc<dyn ProcessSource>,
+    auto_close: Arc<AtomicBool>,
 }
 
 /// Что стало с незавершённой сессией при старте приложения.
@@ -117,6 +137,7 @@ impl Launcher {
             db,
             timing,
             processes: Arc::new(SystemProcesses),
+            auto_close: Default::default(),
         }
     }
 
@@ -183,6 +204,7 @@ impl Launcher {
             backup_before: None,
             backup_after: None,
             runtime_id: None,
+            closing: None,
         };
         // С этой записи профиль нельзя изменить: проверяется и запускается одно и то же.
         self.db.add_session(&record).await?;
@@ -520,10 +542,9 @@ impl Launcher {
                 None => {
                     let processes = self.processes.clone();
                     blocking(move || {
-                        Ok(find_launcher(
-                            processes.as_ref(),
-                            &profile_dir.join("generated/profile.me3"),
-                        ))
+                        let path = profile_dir.join("generated/profile.me3");
+                        let found = find_launchers(processes.as_ref(), &path, None);
+                        Ok(found.into_iter().next())
                     })
                     .await?
                 }
@@ -541,7 +562,7 @@ impl Launcher {
                 None if expired => {
                     let code = record.error_code.clone();
                     let code = code.as_deref().unwrap_or("INTERRUPTED");
-                    session.end(Status::Failed, Some(code), observe).await?;
+                    session.fail(code, observe).await?;
                     return Ok(session.recovered());
                 }
                 // Steam или Proton могли принять запуск и ещё не показать процесс.
@@ -673,7 +694,8 @@ impl Session {
     }
 
     /// Ждёт появления игры, её закрытия и завершает сессию. Итог — `Completed`, `Failed` или
-    /// `RecoveryRequired`. Процессы никогда не убивает.
+    /// `RecoveryRequired`. Процессы закрывает только по просьбе (`Launcher::close_game`) и после
+    /// отсчёта у зависшей при выходе игры.
     pub async fn wait(mut self, observe: Observer<'_>) -> Result<SessionRecord> {
         let timing = self.launcher.timing;
         let began = Instant::now();
@@ -681,12 +703,23 @@ impl Session {
         let mut launcher_gone: Option<Instant> = None;
         let mut game_gone: Option<Instant> = None;
         let mut running_since = None;
+        let mut closer = Closer::default();
+        let mut hang = Hang::default();
+        let mut unclaimed: Option<Instant> = None;
+        // Отсчёт прошлого лаунчера не продолжаем: окна этот ещё не видел, человек — отсчёта.
+        let old = Some(CloseState::Hung);
+        self.launcher
+            .db
+            .move_close(self.record.id, old, None)
+            .await?;
         loop {
             tokio::time::sleep(timing.poll).await;
             if launcher_gone.is_none() && !self.launcher_alive() {
                 launcher_gone = Some(Instant::now());
             }
             let seen = scan_game(&self.launcher.processes, &self.game).await?;
+            self.read_closing(observe).await?;
+            let closing = self.is_closing();
             if self.record.status == Status::Starting {
                 if let Some(game) = seen.owned.first() {
                     self.record.game = Some(game.clone());
@@ -695,7 +728,16 @@ impl Session {
                     self.launcher.save(&self.record, observe).await?;
                     continue;
                 }
-                let failed = self.record.exit_code.is_some_and(|code| code != 0)
+                // Игры ещё нет: останавливаем ME3. При запуске через Steam ждём её до общего срока.
+                if closing {
+                    let left = self.launchers().await?;
+                    closer.press(&left, timing.close_grace);
+                    if !left.is_empty() && before + began.elapsed() < timing.start_timeout {
+                        continue;
+                    }
+                }
+                let failed = (self.record.exit_code.is_some_and(|code| code != 0)
+                    || closer.is_used())
                     && launcher_gone.is_some_and(|at| at.elapsed() >= timing.settle);
                 let expired = before + began.elapsed() >= timing.start_timeout;
                 let (status, code) = match (failed, expired) {
@@ -707,7 +749,11 @@ impl Session {
                     }
                     (false, true) => (Status::Failed, "GAME_NOT_STARTED"),
                 };
-                self.end(status, Some(code), observe).await?;
+                if status == Status::Failed {
+                    self.fail(code, observe).await?;
+                } else {
+                    self.end(status, Some(code), observe).await?;
+                }
                 return Ok(self.record);
             }
             let alive = !seen.owned.is_empty()
@@ -715,10 +761,37 @@ impl Session {
                 || self.record.game.as_ref().is_some_and(is_alive);
             if alive {
                 game_gone = None;
-                continue;
+                if !closing {
+                    self.watch_hang(&mut hang, &seen).await?;
+                    continue;
+                }
+                let targets = self.own_games(&seen).await?;
+                let stuck = closer.press(&targets, timing.close_grace);
+                // Игра этой сессии закрыта, но осталась другая: её не трогаем.
+                let other = if targets.is_empty() {
+                    unclaimed.get_or_insert_with(Instant::now).elapsed() >= timing.settle
+                } else {
+                    unclaimed = None;
+                    false
+                };
+                let code = match (stuck, other) {
+                    (true, _) => "GAME_CLOSE_FAILED",
+                    (_, true) if seen.uncertain => "GAME_STATE_UNKNOWN",
+                    (_, true) => "GAME_RUNNING_UNCONFIRMED",
+                    _ => continue,
+                };
+                self.end(Status::RecoveryRequired, Some(code), observe)
+                    .await?;
+                return Ok(self.record);
             }
             let gone = game_gone.get_or_insert_with(Instant::now).elapsed();
             if gone >= timing.settle {
+                if closing && gone < timing.start_timeout {
+                    let left = self.launchers().await?;
+                    if !left.is_empty() && !closer.press(&left, timing.close_grace) {
+                        continue;
+                    }
+                }
                 // ME3 и Proton могут дорабатывать после игры, а файлы убираются только после них.
                 if launcher_gone.is_none()
                     && gone < timing.start_timeout
@@ -787,12 +860,20 @@ impl Session {
             }
         }
         let crashed = self.record.exit_code.is_some_and(|code| code != 0);
-        let (status, code) = if crashed {
-            (Status::Failed, Some("GAME_CRASHED"))
+        if crashed {
+            self.fail("GAME_CRASHED", observe).await
         } else {
-            (Status::Completed, None)
-        };
-        self.end(status, code, observe).await
+            let code = self.is_closing().then_some(CLOSED);
+            self.end(Status::Completed, code, observe).await
+        }
+    }
+
+    /// Неудача, если игру не закрыл сам лаунчер: тогда код выхода говорит только о сигнале.
+    async fn fail(&mut self, code: &str, observe: Observer<'_>) -> Result<()> {
+        if self.is_closing() {
+            return self.end(Status::Completed, Some(CLOSED), observe).await;
+        }
+        self.end(Status::Failed, Some(code), observe).await
     }
 
     async fn end(
@@ -805,7 +886,9 @@ impl Session {
         if status.is_finished() {
             let redactor = self.redactor().await?;
             let seen = log::harvest(&self.launcher.workspace, &self.record, &redactor);
-            let cause = if seen.exception && self.record.game.is_some() {
+            let cause = if code == Some(CLOSED) {
+                None
+            } else if seen.exception && self.record.game.is_some() {
                 Some("WINE_UNHANDLED_EXCEPTION")
             } else if seen.script_crash && code == Some("LAUNCHER_FAILED") {
                 Some("RUNNER_SCRIPT_FAILED")

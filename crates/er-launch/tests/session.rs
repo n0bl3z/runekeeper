@@ -4,6 +4,8 @@
 
 #[path = "session/c04_review.rs"]
 mod c04_review;
+#[path = "session/close.rs"]
+mod close;
 #[path = "../../er-platform/tests/common/mod.rs"]
 mod platform;
 #[path = "session/proxy.rs"]
@@ -41,6 +43,9 @@ const TIMING: Timing = Timing {
     poll: Duration::from_millis(20),
     settle: Duration::from_millis(150),
     start_timeout: Duration::from_secs(2),
+    close_grace: Duration::from_millis(400),
+    hang_after: Duration::from_millis(300),
+    hang_countdown: Duration::from_millis(300),
 };
 
 /// Изолированный список PID одного теста: видит только процессы, записанные в его `ctl/pids`.
@@ -1344,6 +1349,7 @@ async fn diagnostic_export_excludes_all_dynamic_data_and_reports_recovery() {
         backup_before: None,
         backup_after: None,
         runtime_id: None,
+        closing: None,
     };
     let snapshot = db.create_snapshot(profile.id).await.unwrap();
     let change = er_launch::VersionChange::Rollback {

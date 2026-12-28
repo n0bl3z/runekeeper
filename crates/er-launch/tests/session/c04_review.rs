@@ -2,7 +2,7 @@
 //! На ffd2ae9 тесты r1–r8 падали: это найденные ошибки. Двум с #[ignore] нужен `unshare -Urm`.
 use super::*;
 
-const DLL: &str = "dxgi.dll";
+pub(super) const DLL: &str = "dxgi.dll";
 
 /// Мод с proxy, рецепт из переданных файлов и подтверждённый запрос.
 async fn fixture(files: &[(&str, &str)], keep: &[&str]) -> (Env, LaunchRequest) {
@@ -58,7 +58,7 @@ async fn add(env: &Env, files: &[(&str, &str)], recipe: &str) {
         .unwrap();
 }
 
-async fn pair() -> (Env, LaunchRequest) {
+pub(super) async fn pair() -> (Env, LaunchRequest) {
     fixture(&[(DLL, "fixture"), ("screen.ini", "setting")], &[]).await
 }
 

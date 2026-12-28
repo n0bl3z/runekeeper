@@ -32,6 +32,9 @@ const TIMING: Timing = Timing {
     poll: Duration::from_millis(20),
     settle: Duration::from_millis(150),
     start_timeout: Duration::from_secs(3),
+    close_grace: Duration::from_millis(400),
+    hang_after: Duration::from_millis(300),
+    hang_countdown: Duration::from_millis(300),
 };
 
 /// Играет роль и `me3`, и `steam.sh`. Поведение задают файлы в папке `ctl` фикстуры.

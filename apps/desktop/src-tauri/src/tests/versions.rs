@@ -405,6 +405,7 @@ async fn snapshot_removal_keeps_sessions_and_account_frees_versions_and_cleans_o
         backup_before: None,
         backup_after: None,
         runtime_id: Some(core.db.profile(two.profile).await.unwrap().runtime_id),
+        closing: None,
     };
     core.db.add_session(&rec).await.unwrap();
     rec.status = SessionStatus::Completed;

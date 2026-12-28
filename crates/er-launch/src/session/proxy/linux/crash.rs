@@ -223,6 +223,7 @@ async fn setup(path: &Path) -> (Storage, Uuid, GameInstallation, ProxyPlan) {
         backup_before: None,
         backup_after: None,
         runtime_id: None,
+        closing: None,
     })
     .await
     .unwrap();

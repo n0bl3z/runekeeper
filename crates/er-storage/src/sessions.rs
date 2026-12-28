@@ -70,6 +70,46 @@ pub struct ProcessStamp {
     pub boot_id: String,
 }
 
+/// Что решено о закрытии игры из лаунчера.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseState {
+    /// Окно игры исчезло, а процесс жив: идёт отсчёт до закрытия.
+    Hung,
+    /// Человек остановил отсчёт. Сам лаунчер эту игру больше не закроет.
+    Kept,
+    /// Игру нужно закрыть.
+    Requested,
+}
+
+impl CloseState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hung => "hung",
+            Self::Kept => "kept",
+            Self::Requested => "requested",
+        }
+    }
+}
+
+impl FromStr for CloseState {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        [Self::Hung, Self::Kept, Self::Requested]
+            .into_iter()
+            .find(|state| state.as_str() == text)
+            .ok_or_else(|| bad_data("close_state", text))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Closing {
+    pub state: CloseState,
+    /// Для `Hung` — когда игра закроется сама, иначе — когда принято решение.
+    pub at: i64,
+}
+
 /// Без путей и имени аккаунта: запись можно показывать и прикладывать к отчёту.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +132,8 @@ pub struct SessionRecord {
     pub backup_after: Option<Uuid>,
     /// Среда из снимка. Хранится здесь, потому что снимок можно удалить.
     pub runtime_id: Option<Uuid>,
+    /// Меняют только `request_close` и `move_close`: `update_session` его не записывает.
+    pub closing: Option<Closing>,
 }
 
 impl Storage {
@@ -140,6 +182,42 @@ impl Storage {
             return Err(not_found(item.id));
         }
         Ok(())
+    }
+
+    /// Просит закрыть игру. `false`, если в этом состоянии закрывать нечего.
+    pub async fn request_close(&self, id: Uuid) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE launch_sessions SET close_state = 'requested',
+                close_at = CASE close_state WHEN 'requested' THEN close_at ELSE ? END
+             WHERE id = ? AND status IN ('starting', 'running')",
+        )
+        .bind(er_core::now())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Меняет решение, только если оно всё ещё `from`: человек и отсчёт могут сработать разом.
+    pub async fn move_close(
+        &self,
+        id: Uuid,
+        from: Option<CloseState>,
+        to: Option<Closing>,
+    ) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE launch_sessions SET close_state = ?, close_at = ?
+             WHERE id = ? AND close_state IS ? AND status NOT IN ('completed', 'failed')",
+        )
+        .bind(to.map(|c| c.state.as_str()))
+        .bind(to.map(|c| c.at))
+        .bind(id)
+        .bind(from.map(CloseState::as_str))
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(done.rows_affected() > 0)
     }
 
     pub async fn session(&self, id: Uuid) -> Result<SessionRecord> {
@@ -209,5 +287,13 @@ fn decode(row: &SqliteRow) -> Result<SessionRecord> {
         backup_before: get(row, "backup_before")?,
         backup_after: get(row, "backup_after")?,
         runtime_id: get(row, "runtime_id")?,
+        closing: get::<Option<&str>>(row, "close_state")?
+            .map(|text| {
+                Ok::<_, Error>(Closing {
+                    state: text.parse()?,
+                    at: get(row, "close_at")?,
+                })
+            })
+            .transpose()?,
     })
 }
