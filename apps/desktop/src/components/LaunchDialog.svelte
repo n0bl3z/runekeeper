@@ -1,67 +1,180 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { backend } from '../lib/api';
-  import type { Profile } from '../lib/api/types';
-  import { app } from '../lib/app.svelte';
+  import type {
+    Accounts,
+    BackendError,
+    Issue,
+    LaunchPlan,
+    LaunchRequest,
+    Profile,
+  } from '../lib/api/types';
+  import { app, toBackendError } from '../lib/app.svelte';
   import { t } from '../lib/i18n';
-  import { Play, Wrench } from '../lib/icons';
-  import { href } from '../lib/router.svelte';
-  import { issueText } from '../lib/text';
+  import { Play } from '../lib/icons';
+  import { go } from '../lib/router.svelte';
+  import { errorText, issueText } from '../lib/text';
+  import AccountSelect from './AccountSelect.svelte';
   import Button from './Button.svelte';
   import Dialog from './Dialog.svelte';
+  import IssueActions from './IssueActions.svelte';
   import Loader from './Loader.svelte';
   import Notice from './Notice.svelte';
+  import Skeleton from './Skeleton.svelte';
   import Toggle from './Toggle.svelte';
 
   let { profile, onclose }: { profile: Profile; onclose: () => void } = $props();
-  let accepted = $state(false);
-  let blocked = $state(true);
-  let warned = $state(false);
 
+  let found = $state.raw<Accounts | null>(null);
+  let accountRef = $state<string | null>(null);
+  let copyAllowed = $state(false);
+  let accepted = $state(false);
+  let attempt = $state(0);
+  let plan = $state.raw<LaunchPlan | null>(null);
+  let warned = $state(false);
+  let starting = $state(false);
+  let error = $state.raw<BackendError | null>(null);
+
+  const request = $derived<LaunchRequest>({
+    profileId: profile.id,
+    accountRef,
+    confirmFirstCopy: copyAllowed,
+  });
+
+  /** Эти причины закрывают поля окна, а не исправления на других экранах. */
+  const asked = (issue: Issue) =>
+    issue.code === 'ACCOUNT_NOT_SELECTED' || issue.code === 'FIRST_COPY_CONFIRMATION';
+
+  // Без списка аккаунтов причину назовёт сама проверка.
+  void backend
+    .listAccounts(untrack(() => profile.id))
+    .catch((): Accounts => ({ accounts: [], lastUsed: null }))
+    .then((accounts) => {
+      accountRef = accounts.lastUsed;
+      found = accounts;
+    });
+
+  /** Повторяется при каждом изменении выбора: старый план с новыми ответами не запустить. */
   async function load() {
-    const issues = (await backend.analyzeProfile(profile.id)).flatMap((c) => c.issues);
-    blocked = issues.some((i) => i.severity === 'blocker');
-    warned = issues.some((i) => i.severity === 'warning');
-    return issues;
+    void attempt;
+    const current = request;
+    plan = null;
+    const result = await backend.preflight(current);
+    if (current !== request) return result.checks;
+    plan = result.plan;
+    warned = result.checks.some((i) => i.severity === 'warning');
+    return result.checks;
+  }
+
+  async function start() {
+    starting = true;
+    error = null;
+    try {
+      await backend.startSession(request);
+      app.failure = null;
+      onclose();
+      go('home');
+    } catch (e) {
+      error = toBackendError(e);
+      attempt++;
+    }
+    starting = false;
+    app.reload();
   }
 </script>
 
 <Dialog title="{t.launch.title}: {profile.name}" {onclose}>
-  <Loader {load} rows={2}>
-    {#snippet children(issues)}
-      {#each issues as issue (issue.id)}
-        <Notice tone={issue.severity}>{issueText(issue).title(issue.subject)}</Notice>
-      {/each}
-      {#if !blocked}
-        <p class="muted">{t.launch.intro}</p>
-        <ol>
-          {#each t.launch.steps as step (step)}<li>{step}</li>{/each}
-        </ol>
-        {#if warned}
+  {#if !found}
+    <Skeleton rows={2} />
+  {:else}
+    {#if error}
+      <Notice tone="blocker">
+        <strong>{errorText(error).title}</strong>
+        <p>{errorText(error).body}</p>
+      </Notice>
+    {/if}
+    {#if found.accounts.length}
+      <AccountSelect
+        accounts={found.accounts}
+        value={accountRef}
+        onchange={(id) => {
+          accountRef = id;
+          copyAllowed = false;
+        }}
+      />
+    {/if}
+    <Loader {load} rows={2}>
+      {#snippet children(checks)}
+        {#each checks.filter((i) => !asked(i)) as issue (issue.id)}
+          {const text = $derived(issueText(issue))}
+          <Notice tone={issue.severity}>
+            <strong>{text.title(issue.subject)}</strong>
+            {#if issue.severity !== 'info'}<p>{text.fix}</p>{/if}
+            {#if issue.severity === 'blocker'}
+              <div class="row wrap fixes">
+                <IssueActions
+                  {issue}
+                  profileId={profile.id}
+                  retry={() => attempt++}
+                  onleave={onclose}
+                />
+              </div>
+            {/if}
+          </Notice>
+        {/each}
+        {#if copyAllowed || checks.some((i) => i.code === 'FIRST_COPY_CONFIRMATION')}
           <div class="row">
-            <Toggle checked={accepted} label={t.launch.accept} onchange={(on) => (accepted = on)} />
-            <span aria-hidden="true">{t.launch.accept}</span>
+            <Toggle
+              checked={copyAllowed}
+              label={t.launch.firstCopy}
+              onchange={(on) => (copyAllowed = on)}
+            />
+            <span aria-hidden="true">{t.launch.firstCopy}</span>
           </div>
         {/if}
-      {/if}
-    {/snippet}
-  </Loader>
-  {#if !app.can('launch')}<Notice tone="locked">{t.launch.locked}</Notice>{/if}
+        {#if plan}
+          <p class="muted">{t.launch.intro}</p>
+          <ol>
+            <li>{t.launch.steps.check}</li>
+            <li>{t.launch.steps.snapshot}</li>
+            <li>
+              {plan.copiesVanillaSave
+                ? t.launch.steps.firstCopy(plan.saveName)
+                : plan.backsUpSave
+                  ? t.launch.steps.backup(plan.saveName)
+                  : t.launch.steps.noSave}
+            </li>
+            <li>{plan.mode === 'vanilla' ? t.launch.steps.vanilla : t.launch.steps.modded}</li>
+          </ol>
+          <details class="small muted">
+            <summary>{t.launch.command}</summary>
+            <code>{[plan.program, ...plan.argv].join(' ')}</code>
+          </details>
+          {#if warned}
+            <div class="row">
+              <Toggle
+                checked={accepted}
+                label={t.launch.accept}
+                onchange={(on) => (accepted = on)}
+              />
+              <span aria-hidden="true">{t.launch.accept}</span>
+            </div>
+          {/if}
+        {/if}
+      {/snippet}
+    </Loader>
+  {/if}
   {#snippet footer()}
     <Button onclick={onclose}>{t.common.close}</Button>
-    {#if blocked}
-      <Button variant="primary" icon={Wrench} href={href('doctor', profile.id)} onclick={onclose}>
-        {t.home.fix}
-      </Button>
-    {:else}
-      <Button
-        variant="primary"
-        icon={Play}
-        feature="launch"
-        disabled={app.can('launch') && warned && !accepted}
-      >
-        {t.launch.run}
-      </Button>
-    {/if}
+    <Button
+      variant="primary"
+      icon={Play}
+      feature="launch"
+      disabled={!plan || starting || (warned && !accepted)}
+      onclick={start}
+    >
+      {starting ? t.launch.starting : t.launch.run}
+    </Button>
   {/snippet}
 </Dialog>
 
@@ -74,5 +187,12 @@
   }
   li::marker {
     color: var(--gold);
+  }
+  .fixes {
+    margin-top: var(--s2);
+  }
+  summary {
+    cursor: pointer;
+    padding: 4px 0;
   }
 </style>

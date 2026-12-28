@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""Gate MVP: release-сборка под Xvfb на искусственной игре. Настоящие Steam, игра и сеть недостижимы:
+приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
+
+    npm run tauri build -- -- --locked
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside] [--shots папка]
+
+Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
+Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
+"""
+import argparse, hashlib, json, os, shutil, signal, socket, ssl, stat, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+STEAM_ID = "76561198000012345"
+PROXY = 8443
+HOSTS = ["github.com", "release-assets.githubusercontent.com"]
+FAKE = """#!/bin/bash
+[ "$1" = --version ] && { echo "me3 0.14.0"; exit 0; }
+ctl="@CTL@"
+printf '%s\\n' "$0" "$@" > "$ctl/argv"
+echo "аккаунт 76561198000012345, папка $HOME"
+[ -e "$ctl/fail" ] && { echo "поддельный отказ"; exit 3; }
+exe="$(cat "$ctl/exe")"
+( cd "$(dirname "$exe")" && exec -a "Z:${exe//\\//\\\\}" /bin/bash "$ctl/game.sh" "$ctl" ) &
+wait $!
+"""
+GAME = """for ((i = 0; i < 3000; i++)); do [ -e "$1/stop" ] && break; sleep 0.05; done
+save="$(ls -t "@SAVES@"/rk-*.sl2 2>/dev/null | head -1)"
+grep -q launch "$1/argv" && [ -n "$save" ] && printf PROGRESS > "$save"
+exit 0
+"""
+
+
+def write(path, text, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(mode)
+
+
+def host(args):
+    """Готовит фикстуру и запускает этот же файл внутри песочницы."""
+    repo = Path(__file__).resolve().parents[3]
+    binary = repo / "target/release/runekeeper"
+    root = Path(tempfile.mkdtemp(prefix="rk-gate-"))
+    try:
+        env = {**os.environ, "RUNEKEEPER_FIXTURE": str(root)}
+        subprocess.run(
+            ["cargo", "test", "-q", "--locked", "-p", "runekeeper", "write_fixture", "--", "--ignored"],
+            cwd=repo, env=env, check=True, stdout=subprocess.DEVNULL)
+        steam = root / "home/.local/share/Steam"
+        ctl = root / "ctl"
+        saves = steam / "steamapps/compatdata/1245620/pfx/drive_c/users/steamuser/AppData/Roaming/EldenRing" / STEAM_ID
+        write(saves / "ER0000.sl2", "VANILLA")
+        write(ctl / "exe", str(steam / "steamapps/common/ELDEN RING/Game/eldenring.exe"))
+        write(ctl / "game.sh", GAME.replace("@SAVES@", str(saves)))
+        write(ctl / "fake", FAKE.replace("@CTL@", str(ctl)), 0o755)
+        shutil.copy(ctl / "fake", steam / "steam.sh")
+        shutil.copy(args.me3, root / "me3.tar.gz")
+        certificate(root)
+        home = root / "home"
+        box = ["bwrap", "--unshare-all", "--die-with-parent",
+               "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin",
+               "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64", "--ro-bind", "/etc", "/etc",
+               "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run", "--dir", "/tmp/run",
+               "--dir", "/tmp/.X11-unix", "--tmpfs", "/var",
+               "--tmpfs", "/usr/share/steam", "--tmpfs", "/usr/lib/steam", "--ro-bind", "/dev/null", "/usr/bin/steam",
+               "--bind", str(root), str(root), "--ro-bind", str(binary), "/app/runekeeper",
+               "--ro-bind", str(Path(__file__).resolve()), "/app/gate.py", "--chdir", str(home), "--clearenv"]
+        settings = {
+            "HOME": home, "PATH": "/usr/bin", "LANG": "C.UTF-8", "DISPLAY": ":7",
+            "XDG_RUNTIME_DIR": "/tmp/run", "XDG_DATA_HOME": home / ".local/share",
+            "XDG_CONFIG_HOME": home / ".config", "XDG_CACHE_HOME": home / ".cache",
+            "SSL_CERT_FILE": root / "ca.pem", "GDK_BACKEND": "x11", "LIBGL_ALWAYS_SOFTWARE": "1",
+            "WEBKIT_DISABLE_DMABUF_RENDERER": "1", "GTK_USE_PORTAL": "0",
+        }
+        for name, value in settings.items():
+            box += ["--setenv", name, str(value)]
+        run = ["dbus-run-session", "--", "python3", "-I", "/app/gate.py", "--inside", str(root), args.scenario]
+        code = subprocess.run(box + run).returncode
+        if args.shots and (root / "shots").exists():
+            shutil.copytree(root / "shots", args.shots, dirs_exist_ok=True)
+        return code
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def certificate(root):
+    names = ",".join(f"DNS:{h}" for h in HOSTS)
+    new = ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2"]
+    quiet = {"check": True, "stderr": subprocess.DEVNULL}
+    subprocess.run(new + ["-keyout", root / "ca.key", "-out", root / "ca.pem", "-subj", "/CN=gate"], **quiet)
+    subprocess.run(new + ["-keyout", root / "tls.key", "-out", root / "tls.pem", "-subj", "/CN=github.com",
+                          "-CA", root / "ca.pem", "-CAkey", root / "ca.key", "-addext", f"subjectAltName={names}",
+                          "-addext", "basicConstraints=critical,CA:FALSE"], **quiet)
+
+
+# ---------------------------------------------------------------- внутри песочницы
+
+
+class Github:
+    """Местный прокси вместо github.com: перенаправляет на хранилище, как настоящий сайт. TLS
+    подписан сертификатом фикстуры, приложение проверяет его обычным образом."""
+
+    def __init__(self, root):
+        self.body, self.requests = (root / "me3.tar.gz").read_bytes(), []
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.load_cert_chain(root / "tls.pem", root / "tls.key")
+        listener = socket.create_server(("127.0.0.1", PROXY))
+        threading.Thread(target=self.serve, args=(listener,), daemon=True).start()
+
+    def serve(self, listener):
+        while True:
+            client, _ = listener.accept()
+            threading.Thread(target=self.answer, args=(client,), daemon=True).start()
+
+    @staticmethod
+    def head(client):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            part = client.recv(4096)
+            if not part:
+                return None
+            data += part
+        return data.decode().split("\r\n")[0].split(" ")
+
+    def answer(self, client):
+        method, target, _ = self.head(client)
+        assert method == "CONNECT", method
+        name = target.split(":")[0]
+        client.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        with self.tls.wrap_socket(client, server_side=True) as client:
+            if not self.head(client):
+                return
+            self.requests.append(name)
+            if name == HOSTS[0]:
+                to = f"https://{HOSTS[1]}/asset?sig=secret-token"
+                client.sendall(f"HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n".encode())
+            else:
+                client.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(self.body)}\r\n\r\n".encode())
+                client.sendall(self.body)
+
+
+class Window:
+    """Приложение глазами экранного диктора: элементы ищутся по роли и имени, нажимает мышь."""
+
+    def __init__(self, root):
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+        self.atspi, self.root, self.app, self.shots = Atspi, root, None, 0
+        self.log = open(root / "app.log", "ab")
+
+    def start(self, proxy=True):
+        """Без прокси у приложения нет никакой сети: в песочнице только lo."""
+        extra = {"HTTPS_PROXY": f"http://127.0.0.1:{PROXY}"} if proxy else {}
+        self.app = subprocess.Popen(["/app/runekeeper"], env={**os.environ, **extra}, stdout=self.log, stderr=self.log)
+
+    def crash(self):
+        self.app.send_signal(signal.SIGKILL)
+        self.app.wait()
+        time.sleep(1)
+
+    def nodes(self):
+        def walk(node, depth=0):
+            if node is None or depth > 60:
+                return
+            yield node
+            try:
+                count = node.get_child_count()
+            except Exception:
+                return
+            for i in range(count):
+                try:
+                    child = node.get_child_at_index(i)
+                except Exception:
+                    continue
+                yield from walk(child, depth + 1)
+        desktop = self.atspi.get_desktop(0)
+        for i in range(desktop.get_child_count()):
+            yield from walk(desktop.get_child_at_index(i))
+
+    def describe(self, node):
+        name, text = node.get_name() or "", ""
+        try:
+            if node.is_text():
+                text = self.atspi.Text.get_text(node, 0, -1) or ""
+        except Exception:
+            pass
+        return node.get_role_name(), name, text.replace("\ufffc", "").strip()
+
+    def text(self):
+        out = []
+        for node in self.nodes():
+            try:
+                _, name, text = self.describe(node)
+            except Exception:
+                continue
+            out += [name, text]
+        return "\n".join(filter(None, out))
+
+    def see(self, part, timeout=25):
+        end = time.time() + timeout
+        while time.time() < end:
+            if part in self.text():
+                return
+            if self.app.poll() is not None:
+                break
+            time.sleep(0.2)
+        self.shot("fail")
+        raise AssertionError(f"нет текста «{part}»\n--- на экране:\n{self.text()[:4000]}")
+
+    def gone(self, part, timeout=40):
+        end = time.time() + timeout
+        while part in self.text():
+            if time.time() > end:
+                self.shot("fail")
+                raise AssertionError(f"не исчез текст «{part}»")
+            time.sleep(0.2)
+
+    def find(self, name, roles, last=False):
+        best = None
+        for node in self.nodes():
+            try:
+                role, label, text = self.describe(node)
+                if role not in roles or name not in (label or text):
+                    continue
+                states = node.get_state_set()
+                # Прокрученное за край прокрутит scroll_to.
+                if not states.contains(self.atspi.StateType.VISIBLE):
+                    continue
+                if not states.contains(self.atspi.StateType.ENABLED):
+                    continue
+            except Exception:
+                continue
+            if not last:
+                return node
+            best = node
+        return best
+
+    BUTTON = ("button", "push button", "link", "menu item", "toggle button", "page tab")
+
+    def click(self, name, roles=BUTTON, timeout=20, last=False):
+        end = time.time() + timeout
+        while time.time() < end:
+            node = self.find(name, roles, last)
+            if node:
+                try:
+                    node.scroll_to(self.atspi.ScrollType.ANYWHERE)
+                    time.sleep(0.15)
+                    box = node.get_extents(self.atspi.CoordType.SCREEN)
+                except Exception:
+                    continue
+                if box.width > 0:
+                    x, y = box.x + box.width // 2, box.y + box.height // 2
+                    subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "1"], check=True)
+                    time.sleep(0.4)
+                    return
+            time.sleep(0.2)
+        self.shot("fail")
+        raise AssertionError(f"нет доступной кнопки «{name}»\n--- на экране:\n{self.text()[:4000]}")
+
+    def check(self, name):
+        self.click(name, ("check box", "switch", "toggle button"))
+
+    def choose(self, label, key="Down"):
+        """Выбор в списке с клавиатуры, как это делает человек без мыши."""
+        self.click(label, ("combo box",))
+        self.keys(key, "Return")
+        time.sleep(0.5)
+
+    def keys(self, *keys):
+        for key in keys:
+            subprocess.run(["xdotool", "key", key], check=True)
+            time.sleep(0.12)
+
+    def type(self, text):
+        subprocess.run(["xdotool", "type", "--delay", "15", text], check=True)
+
+    def pick(self, path):
+        """Системный диалог GTK."""
+        self.see("File Chooser Widget")
+        # Из списка недавних папку по пути не выбрать.
+        self.click("Home", ("label", "list item"))
+        self.keys("ctrl+l", "ctrl+a")
+        self.type(str(path))
+        self.keys("End")
+        # Без оконного менеджера диалог шире экрана, поэтому кнопка нажимается не мышью. Для папки
+        # она включается после Enter: первый принимает путь, следующий подтверждает выбор.
+        for _ in range(6):
+            time.sleep(0.5)
+            if "File Chooser Widget" not in self.text():
+                return
+            node = self.find("Open", ("button", "push button"))
+            node.do_action(0) if node else self.keys("Return")
+        raise AssertionError("диалог выбора не закрылся")
+
+    def shot(self, name):
+        self.shots += 1
+        folder = self.root / "shots"
+        folder.mkdir(exist_ok=True)
+        subprocess.run(["import", "-window", "root", folder / f"{self.shots:02}-{name}.png"])
+
+
+def tree(folder):
+    return {str(p.relative_to(folder)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+class Gate:
+    def __init__(self, root):
+        self.root, self.ctl = root, root / "ctl"
+        self.steam = root / "home/.local/share/Steam"
+        self.data = root / "home/.local/share/runekeeper"
+        self.saves = next(self.steam.glob("steamapps/compatdata/1245620/pfx/**/EldenRing")) / STEAM_ID
+        self.before = tree(self.steam)
+        self.win = Window(root)
+        self.began = time.time()
+
+    def ok(self, text):
+        print(f"[{time.time() - self.began:5.1f} с] {text}", flush=True)
+
+    def isolation(self):
+        """Настоящих Steam, домашней папки и сети здесь нет."""
+        assert not Path("/home").exists() and not Path("/root").exists()
+        names = [p.read_bytes().split(b"\0")[0].decode(errors="replace") for p in Path("/proc").glob("[0-9]*/cmdline")]
+        assert not any("steam" in n.lower() for n in names), names
+        links = Path("/proc/net/dev").read_text().splitlines()[2:]
+        assert [line.split(":")[0].strip() for line in links] == ["lo"], links
+        for name, value in os.environ.items():
+            if name.startswith(("STEAM", "WINE", "PROTON")):
+                raise AssertionError(f"лишняя переменная {name}={value}")
+        assert not os.access("/usr/bin/steam", os.X_OK) and not list(Path("/usr/lib/steam").glob("*"))
+        self.ok("песочница: нет домашней папки, чужих процессов, сети и переменных Steam")
+
+    def profile(self, name, vanilla=False):
+        win = self.win
+        win.click("Профили")
+        win.click("Создать профиль")
+        win.see("Шаблон задаёт назначение")
+        win.type(name)
+        if vanilla:
+            win.check("Отдельное сохранение")
+            win.see("это Vanilla")
+        win.click("Создать профиль", last=True)
+        win.see(f"Действия: {name}")
+
+    def first_profile(self, proxy=True):
+        win = self.win
+        win.start(proxy)
+        win.see("Где установлена игра?", 40)
+        win.see("ELDEN RING")
+        win.click("ELDEN RING", ("radio button",))
+        win.click("Далее")
+        win.see("Чем запускать?")
+        win.click("Proton", ("radio button",))
+        win.click("Далее")
+        win.see("Назовите первый профиль")
+        win.click("Создать профиль")
+        win.see("Активный профиль")
+        self.ok("первый запуск: игра и среда выбраны, пустой профиль создан")
+
+    def open_engine(self):
+        self.win.click("Настройки")
+        self.win.click("Установить ME3…")
+        self.win.see("SHA-256")
+
+    def swap_engine(self):
+        """Дальше роль ME3 играет скрипт."""
+        folder = self.data / "tools/me3/0.14.0/linux-amd64/bin"
+        assert (folder / "me3").stat().st_mode & stat.S_IXUSR
+        shutil.copy(self.ctl / "fake", folder / "me3")
+
+    def install_engine(self):
+        github = Github(self.root)
+        self.open_engine()
+        assert not github.requests, "загрузка началась без нажатия"
+        self.win.click("Скачать и установить")
+        self.win.see("Версия ME3: 0.14.0", 40)
+        assert github.requests == HOSTS, github.requests
+        self.swap_engine()
+        self.ok("ME3 установлен только после нажатия: github.com → хранилище, хеш из ADR совпал")
+
+    def play(self, copy=False):
+        win = self.win
+        (self.ctl / "stop").unlink(missing_ok=True)
+        win.click("Главная")
+        win.click("Играть")
+        win.see("План запуска")
+        if copy:
+            win.see("Выберите аккаунт, которым играете")
+            win.choose("Аккаунт с сохранениями")
+            win.check("Создать для профиля отдельную копию")
+        win.see("Команда запуска")
+        win.check("Я прочитал предупреждения")
+        win.shot("plan")
+        win.click("Запустить игру")
+
+    LIVE = "нельзя менять, пока сессия не завершится"
+
+    def running(self):
+        self.win.see(self.LIVE, 30)
+
+    def stop(self):
+        (self.ctl / "stop").touch()
+
+    def finished(self):
+        self.win.gone(self.LIVE)
+        last = max((self.data / "logs").glob("session-*.jsonl"), key=lambda p: p.stat().st_mtime)
+        states = [json.loads(x) for x in last.read_text().splitlines()]
+        states = [x["session"]["status"] for x in states if x["event"] == "state"]
+        assert states[-1] == "completed", states
+
+    def until(self, what, condition, timeout=20):
+        end = time.time() + timeout
+        while not condition():
+            if time.time() > end:
+                self.win.shot("fail")
+                raise AssertionError(what)
+            time.sleep(0.1)
+
+    def own(self):
+        [save] = self.saves.glob("rk-*.sl2")
+        return save
+
+    def originals(self):
+        now = tree(self.steam)
+        changed = {k for k in self.before if now.get(k) != self.before[k]}
+        extra = {Path(k).name for k in now if k not in self.before}
+        assert not changed, changed
+        assert all(n.startswith("rk-") for n in extra), extra
+        self.ok(f"исходные файлы совпали по SHA-256: {len(self.before)}, новые только rk-*.sl2")
+
+    def private(self):
+        shown = self.win.text()
+        assert STEAM_ID not in shown and "acct-" not in shown, "номер аккаунта на экране"
+        for log in (self.data / "logs").glob("*"):
+            text = log.read_text()
+            assert STEAM_ID not in text and str(self.root) not in text, log
+
+
+def scenario_gate(g):
+    win = g.win
+    g.first_profile()
+    g.install_engine()
+
+    win.click("Обзор модов")
+    win.click("Выбрать архив")
+    win.pick(g.root / "first.zip")
+    win.see("Пересечения с профилем")
+    win.click("Установить", last=True)
+    win.see("1 мод")
+    win.see("first")
+    g.ok("мод установлен из ZIP через системный диалог")
+
+    g.play(copy=True)
+    g.running()
+    argv = (g.ctl / "argv").read_text()
+    assert "me3" in argv and "launch" in argv and "--online=false" in argv, argv
+    win.click("Профили")
+    win.see("Изменения откроются, когда игра закроется")
+    win.shot("locked")
+    g.stop()
+    g.finished()
+    assert g.own().read_text() == "PROGRESS"
+    g.ok("игра с модом: план, согласие на копию, профиль закрыт на время сессии, выход")
+
+    win.click("Диагностика")
+    win.click("Среда запуска")
+    win.click("Показать лог")
+    win.see("аккаунт <account>")
+    g.private()
+    win.shot("log")
+    win.keys("Escape")
+    g.ok("лог показан, номера аккаунта и путей в нём нет")
+
+    win.click("Сохранения")
+    win.see("Копия обычного сохранения")
+    win.see("Проверена")
+    g.private()
+    win.shot("saves")
+    # Нижняя копия — обычный сейв, снятый до первого запуска.
+    win.click("Восстановить…", last=True)
+    win.see("Перед заменой Runekeeper сохранит текущее")
+    win.click("Восстановить копию")
+    g.until("сейв не восстановлен", lambda: g.own().read_text() == "VANILLA")
+    win.gone("Восстановить копию")
+    copies = [p.read_text() for p in g.data.glob("profiles/*/backups/*/*") if p.suffix == ".sl2"]
+    assert copies.count("PROGRESS") >= 1 and "VANILLA" in copies, copies
+    g.ok("копия проверена и восстановлена, прежнее состояние сохранено отдельно")
+
+    g.profile("Обычная игра", vanilla=True)
+    win.click("Действия: Обычная игра")
+    win.click("Сделать активным")
+    time.sleep(1)
+    win.click("Главная")
+    win.click("Играть")
+    win.choose("Аккаунт с сохранениями")
+    win.see("Запуск обычной игры через Steam")
+    win.check("Я прочитал предупреждения")
+    (g.ctl / "stop").unlink()
+    win.click("Запустить игру")
+    g.running()
+    argv = (g.ctl / "argv").read_text().split("\n")
+    assert argv[0].endswith("/Steam/steam.sh") and argv[1:3] == ["-applaunch", "1245620"], argv
+    g.stop()
+    g.finished()
+    g.ok("возврат в Vanilla: Steam без ME3")
+
+
+def scenario_failures(g):
+    win = g.win
+    g.first_profile(proxy=False)
+    g.open_engine()
+    win.click("Скачать и установить")
+    win.see("нет связи с GitHub", 40)
+    win.shot("offline")
+    assert not (g.data / "tools/me3").exists()
+    g.ok("без сети: понятный отказ, ничего не установлено")
+    win.crash()
+    win.start()
+    win.see("Активный профиль", 40)
+    github = Github(g.root)
+    g.open_engine()
+    good, github.body = github.body, github.body[:-1] + bytes([github.body[-1] ^ 1])
+    win.click("Скачать и установить")
+    win.see("не совпал с проверенным выпуском", 40)
+    assert "secret-token" not in win.text()
+    assert not (g.data / "tools/me3").exists()
+    assert not list((g.root / "home/.cache").rglob("me3-*")), "остался непроверенный файл"
+    win.shot("hash")
+    g.ok("неверный хеш: файл удалён, ничего не установлено")
+    github.body = good
+    win.click("Скачать и установить")
+    win.see("Версия ME3: 0.14.0", 40)
+    g.swap_engine()
+
+    (g.ctl / "fail").touch()
+    g.play(copy=True)
+    win.see("ME3 или Steam завершились с ошибкой", 40)
+    win.click("Показать лог")
+    win.see("поддельный отказ")
+    win.shot("launch-failed")
+    win.keys("Escape")
+    (g.ctl / "fail").unlink()
+    g.ok("отказ запуска виден вместе с логом")
+
+    g.play()
+    g.running()
+    win.crash()
+    win.start()
+    g.running()
+    g.stop()
+    g.finished()
+    assert g.own().read_text() == "PROGRESS"
+    g.ok("приложение убито во время игры: после старта сессия продолжена и завершена")
+
+    g.play()
+    g.running()
+    win.crash()
+    g.stop()
+    time.sleep(1)
+    win.start()
+    win.see("Активный профиль", 40)
+    g.finished()
+    g.ok("игра закрылась, пока приложения не было: сессия завершена при старте")
+
+    g.play()
+    g.running()
+    away = g.saves.with_name("away")
+    g.saves.rename(away)
+    g.stop()
+    win.see("Восстановление сессии", 40)
+    win.see("Папка с сохранениями недоступна")
+    win.shot("recovery")
+    away.rename(g.saves)
+    win.click("Повторить восстановление")
+    win.see("Активный профиль", 40)
+    g.ok("копию после игры сделать нельзя: экран восстановления, повтор завершает сессию")
+
+
+def scenario_outside(g):
+    win = g.win
+    g.first_profile()
+    win.click("Настройки")
+    win.click("Указать папку")
+    win.pick(g.root / "manual/Game")
+    win.see("ELDEN RING (вручную)")
+    win.click("Главная")
+    # Названия одинаковые, поэтому порядок в списке задаёт случайный UUID.
+    for key in ("Up", "Down"):
+        win.choose("Установка", key)
+        time.sleep(1.5)
+        if "Запускать эту установку" in win.text():
+            break
+    win.see("Запускать эту установку Runekeeper не умеет", 20)
+    win.click("Исправить")
+    win.click("Среда запуска")
+    win.see("ещё не проверен и отключён")
+    win.shot("outside-steam")
+    win.click("Мои моды")
+    win.see("Добавить мод")
+    g.ok("установка вне Steam: причина показана, моды доступны")
+
+
+def inside(root, scenario):
+    log = open(root / "xvfb.log", "wb")
+    screen = subprocess.Popen(["Xvfb", ":7", "-screen", "0", "1280x800x24", "-nolisten", "tcp",
+                               "-extension", "GLX"], stderr=log)
+    for _ in range(50):
+        if Path("/tmp/.X11-unix/X7").exists():
+            break
+        time.sleep(0.1)
+    else:
+        sys.exit((root / "xvfb.log").read_text())
+    g = Gate(root)
+    try:
+        g.isolation()
+        {"gate": scenario_gate, "failures": scenario_failures, "outside": scenario_outside}[scenario](g)
+        g.private()
+        g.originals()
+        print(f"{scenario}: пройдено", flush=True)
+    except BaseException:
+        g.win.shot("error")
+        print((root / "app.log").read_text(errors="replace")[-2000:], file=sys.stderr)
+        raise
+    finally:
+        g.stop()
+        if g.win.app:
+            g.win.app.kill()
+        screen.kill()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--inside"]:
+        inside(Path(sys.argv[2]), sys.argv[3])
+    else:
+        parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+        parser.add_argument("scenario", nargs="?", default="gate", choices=["gate", "failures", "outside"])
+        parser.add_argument("--me3", type=Path, required=True)
+        parser.add_argument("--shots", type=Path)
+        sys.exit(host(parser.parse_args()))

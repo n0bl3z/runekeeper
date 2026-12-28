@@ -5,6 +5,7 @@
   import Cover from '../components/Cover.svelte';
   import Empty from '../components/Empty.svelte';
   import LaunchDialog from '../components/LaunchDialog.svelte';
+  import Locked from '../components/Locked.svelte';
   import Menu, { type MenuItem } from '../components/Menu.svelte';
   import ModTable from '../components/ModTable.svelte';
   import Notice from '../components/Notice.svelte';
@@ -64,6 +65,12 @@
     if (result && router.route.id === profile.id) go('profiles');
   }
 
+  function askRemove(profile: Profile) {
+    const reason = app.lockReason(profile.id);
+    if (reason) app.notify(reason, 'error');
+    else removing = profile;
+  }
+
   const actions = (profile: Profile): MenuItem[] => [
     ...(profile.id === app.activeId
       ? []
@@ -77,7 +84,7 @@
     { label: t.profiles.clone, icon: Files, run: () => void clone(profile) },
     { label: t.profiles.compare, feature: 'compare' },
     { label: t.profiles.export, feature: 'packs' },
-    { label: t.profiles.remove, icon: X, danger: true, run: () => (removing = profile) },
+    { label: t.profiles.remove, icon: X, danger: true, run: () => askRemove(profile) },
   ];
 </script>
 
@@ -138,8 +145,16 @@
               </span>
             </p>
           </div>
-          <Button variant="primary" icon={Play} onclick={() => (launching = true)}>
-            {t.home.play}
+          {const session = $derived(
+            app.sessions.find((s) => s.installationId === selected.installationId),
+          )}
+          <Button
+            variant="primary"
+            icon={Play}
+            disabled={!!session}
+            onclick={() => (launching = true)}
+          >
+            {session ? t.home.playing : t.home.play}
           </Button>
           <Button icon={Upload} feature="packs">{t.profiles.export}</Button>
         </div>
@@ -157,14 +172,16 @@
           {#key selected.id}
             {#if tab === 'mods'}
               {#if selected.mods.length}
-                <div class="table"><ModTable profile={selected} /></div>
+                <div class="table">
+                  <Locked profileId={selected.id}><ModTable profile={selected} /></Locked>
+                </div>
               {:else}
                 <Empty icon={Layers} title={t.mods.emptyProfile} body={t.mods.emptyProfileBody}>
                   <Button icon={Plus} href={href('browse')}>{t.mods.add}</Button>
                 </Empty>
               {/if}
             {:else if tab === 'settings'}
-              <ProfileSettings profile={selected} />
+              <Locked profileId={selected.id}><ProfileSettings profile={selected} /></Locked>
             {:else}
               <Notice>{t.profiles.historyHint}</Notice>
               <ol class="history">
@@ -195,13 +212,15 @@
               {selected.separateSave ? t.profiles.separateSaveHint : t.profiles.saveOffWarning}
             </p>
           </div>
-          <Toggle
-            kind="switch"
-            checked={selected.separateSave}
-            label={t.profiles.separateSave}
-            onchange={(separateSave) =>
-              app.act(() => backend.updateProfile(selected.id, { separateSave }), app.changed())}
-          />
+          <Locked profileId={selected.id} quiet>
+            <Toggle
+              kind="switch"
+              checked={selected.separateSave}
+              label={t.profiles.separateSave}
+              onchange={(separateSave) =>
+                app.act(() => backend.updateProfile(selected.id, { separateSave }), app.changed())}
+            />
+          </Locked>
         </div>
       </section>
     </div>

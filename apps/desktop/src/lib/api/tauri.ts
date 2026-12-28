@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import { coverOf, templateCover } from './covers';
 import {
   BackendError,
+  type Accounts,
   type AppInfo,
   type Backend,
   type Check,
@@ -17,6 +18,8 @@ import {
   type ModSource,
   type Profile,
   type Runtime,
+  type SaveBackup,
+  type Session,
   type Settings,
   type Snapshot,
   type TaskProgress,
@@ -24,7 +27,10 @@ import {
 } from './types';
 
 // Ответы команд, которые отличаются от типов интерфейса. Источник — src-tauri/src/views.rs.
-interface RawInfo extends Pick<AppInfo, 'version' | 'platform' | 'recovered' | 'notices'> {
+interface RawInfo extends Pick<
+  AppInfo,
+  'version' | 'platform' | 'recovered' | 'notices' | 'finished'
+> {
   features: Feature[];
 }
 type RawInstallation = Omit<Installation, 'gameVersion'> & { exeVersion: string | null };
@@ -47,6 +53,8 @@ interface RawMod {
     dependencies: { name: string; mod_id: Id | null; relation: Dependency['relation'] }[];
   }[];
 }
+
+const toIso = (seconds: number) => new Date(seconds * 1000).toISOString();
 
 /** Ошибка ядра — объект с кодом, сбой самого вызова — строка. */
 function toError(e: unknown): BackendError {
@@ -112,7 +120,7 @@ function toMod({ versions, ...raw }: RawMod): Mod {
     })),
     sizeBytes: null,
     downloads: null,
-    updatedAt: new Date(latest.installedAt * 1000).toISOString(),
+    updatedAt: toIso(latest.installedAt),
     installed: true,
   };
 }
@@ -126,12 +134,8 @@ export const createTauriBackend = (): Backend => ({
     ) as AppInfo['capabilities'];
     return { ...info, demo: false, capabilities };
   },
-  async getSettings() {
-    const raw = await call<Omit<Settings, 'backupLimit'>>('get_settings');
-    // Предел копий начнёт действовать вместе с сохранениями.
-    return { ...raw, backupLimit: 10 };
-  },
-  updateSettings: () => Promise.reject(new BackendError('NOT_AVAILABLE', 'update_settings')),
+  getSettings: () => call<Settings>('get_settings'),
+  updateSettings: (patch) => call('update_settings', { patch }),
   listInstallations: async () =>
     (await call<RawInstallation[]>('list_installations')).map(toInstallation),
   async discoverInstallations() {
@@ -182,8 +186,43 @@ export const createTauriBackend = (): Backend => ({
         ? { ...check, value: t.common.exeVersion(check.value) }
         : check,
     ),
-  // Копий и загрузок приложение ещё не создаёт: списки честно пусты.
-  listBackups: async () => [],
+  getEngine: () => call('get_engine'),
+  installEngine: (id, onprogress) => withProgress(id, onprogress, () => call('install_engine')),
+  preflight: (request) => call('preflight', { request }),
+  startSession: (request) => call('start_session', { request }),
+  listSessions: () => call('list_sessions'),
+  recoverSession: () => call('recover_session'),
+  dismissSession: (id) => call('dismiss_session', { id }),
+  getSessionLog: (profileId) => call('get_session_log', { profileId }),
+  async listAccounts(profileId) {
+    type Raw = Omit<Accounts, 'accounts'> & {
+      accounts: (Omit<Accounts['accounts'][number], 'modifiedAt'> & {
+        modifiedAt: number | null;
+      })[];
+    };
+    const { accounts, lastUsed } = await call<Raw>('list_accounts', { profileId });
+    return {
+      lastUsed,
+      accounts: accounts.map((a) => ({
+        ...a,
+        modifiedAt: a.modifiedAt === null ? null : toIso(a.modifiedAt),
+      })),
+    };
+  },
+  async listBackups() {
+    type Raw = Omit<SaveBackup, 'createdAt'> & { createdAt: number };
+    const list = await call<Raw[]>('list_backups');
+    return list.map((b) => ({ ...b, createdAt: toIso(b.createdAt) }));
+  },
+  createBackup: (profileId, accountId) => call('create_backup', { profileId, accountId }),
+  verifyBackup: (id) => call('verify_backup', { id }),
+  pinBackup: (id, pinned, label) => call('pin_backup', { id, pinned, label }),
+  restoreBackup: (id, profileId) => call('restore_backup', { id, profileId }),
+  planRetention: () => call('plan_retention'),
+  removeBackups: (ids) => call('remove_backups', { ids }),
+  // Загрузок приложение ещё не ведёт: список честно пуст.
   listDownloads: async () => [],
   onChanged: (listener) => void listen('installation/changed', listener),
+  onSession: (listener) =>
+    void listen<Session>('session/state', ({ payload }) => listener(payload)),
 });

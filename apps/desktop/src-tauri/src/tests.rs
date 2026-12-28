@@ -32,6 +32,9 @@ use crate::{
 mod common;
 use common::Fixture;
 
+#[cfg(target_os = "linux")]
+mod play;
+
 fn silent(_: Progress) {}
 
 fn locations(fixture: &Fixture) -> Locations {
@@ -187,6 +190,7 @@ async fn first_run_to_conflict_survives_restart() {
 
     let checks = core.analyze_profile(id).await.unwrap();
     assert_eq!(codes(&checks, "conflicts"), ["MERGE_REQUIRED"]);
+    assert_eq!(codes(&checks, "folder"), [""; 0]);
     assert_eq!(codes(&checks, "engine"), ["ENGINE_NOT_SELECTED"]);
     assert_eq!(codes(&checks, "game"), [""; 0]);
     assert!(codes(&checks, "runtime").contains(&"LAUNCH_NOT_VERIFIED"));
@@ -377,13 +381,37 @@ fn ipc_returns_structured_errors_and_reopens_after_repair() {
 
     fs::remove_file(&db).unwrap();
     let info = call("get_app_info", json!({})).unwrap();
-    assert_eq!(info["features"], json!(["install", "filePicker"]));
+    let ready = ["install", "filePicker", "launch", "saves", "engine", "logs"];
+    assert_eq!(info["features"], json!(ready));
+    assert_eq!(info["finished"], json!([]));
+    for (cmd, args) in [
+        ("get_engine", json!({})),
+        ("list_sessions", json!({})),
+        ("recover_session", json!({})),
+        ("list_backups", json!({})),
+        ("plan_retention", json!({})),
+        ("update_settings", json!({ "patch": { "backupLimit": 3 } })),
+    ] {
+        call(cmd, args).unwrap();
+    }
+    assert_eq!(call("get_settings", json!({})).unwrap()["backupLimit"], 3);
+    let error = call("update_settings", json!({ "patch": { "backupLimit": 0 } })).unwrap_err();
+    assert_eq!(error["code"], "INVALID_VALUE");
     let found = call("discover_installations", json!({})).unwrap();
     let game = &found["installations"][0]["id"];
     let runtime = &call("list_runtimes", json!({})).unwrap()[0]["id"];
     let input = json!({ "name": "П", "template": "empty", "installationId": game,
         "runtimeId": runtime, "separateSave": true });
     let id = call("create_profile", json!({ "input": input })).unwrap();
+    let request = json!({ "profileId": id, "accountRef": null, "confirmFirstCopy": false });
+    let found = call("preflight", json!({ "request": request })).unwrap();
+    assert!(found["plan"].is_null());
+    let checks = found["checks"].as_array().unwrap();
+    let engine = checks.iter().find(|c| c["code"] == "ENGINE_NOT_SELECTED");
+    assert_eq!(engine.unwrap()["actions"][0], "install_engine");
+    let error = call("start_session", json!({ "request": request })).unwrap_err();
+    assert_eq!(error["severity"], "BLOCKER");
+    assert!(call("get_session_log", json!({ "profileId": id })).unwrap()["lines"].is_array());
     let order = json!({ "profileId": id, "modIds": [Uuid::new_v4()] });
     let error = call("set_load_order", order).unwrap_err();
     assert_eq!(error["code"], "LOAD_ORDER_INVALID");

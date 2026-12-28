@@ -59,7 +59,11 @@
       <span class="small muted">{t.profiles.engine}</span><br />ME3 {profile.engineVersion ??
         t.common.notSelected}
     </p>
-    <Button small feature="engine">{t.settings.engineUpdate}</Button>
+    {#if !profile.engineVersion}
+      <Button small feature="engine" onclick={() => (app.engineOpen = true)}>
+        {t.engine.open}
+      </Button>
+    {/if}
   </div>
   <div>
     <Button variant="primary" type="submit" disabled={!!problem}>{t.profiles.save}</Button>

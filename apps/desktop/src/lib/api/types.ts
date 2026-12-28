@@ -34,6 +34,8 @@ export interface AppInfo {
   /** Сколько прерванных импортов убрано при старте. */
   recovered: number;
   notices: Issue[];
+  /** Сессии, которые завершило восстановление при старте. */
+  finished: Session[];
 }
 
 export type SupportStatus =
@@ -150,7 +152,23 @@ export interface Issue {
   fileCount?: number;
   message?: string;
   fix?: string;
+  actions?: Action[];
 }
+
+/** Что предложить пользователю: список — `Action` в er-launch. */
+export type Action =
+  | 'retry'
+  | 'edit_profile'
+  | 'refresh_installations'
+  | 'install_engine'
+  | 'reinstall_mod'
+  | 'select_account'
+  | 'confirm_first_copy'
+  | 'restore_backup'
+  | 'free_space'
+  | 'close_game'
+  | 'recover_session'
+  | 'clean_game_folder';
 
 export interface Check {
   id: CheckId;
@@ -191,7 +209,7 @@ export interface Archive {
 }
 
 export interface TaskProgress {
-  stage: 'hashing' | 'extracting';
+  stage: 'hashing' | 'downloading' | 'extracting';
   done: number;
   total: number;
 }
@@ -220,11 +238,101 @@ export interface ModFiles {
 export interface SaveBackup {
   id: Id;
   profileId: Id;
+  /** Имя на момент копирования: профиль могли удалить. */
+  profileName: string;
+  orphaned: boolean;
+  /** Копия обычного сохранения, а не сохранения с модами. */
+  vanilla: boolean;
   createdAt: string;
   sizeBytes: number;
   pinned: boolean;
   label: string | null;
-  verified: boolean;
+}
+
+/** Копии сверх предела. */
+export interface Retention {
+  ids: Id[];
+  sizeBytes: number;
+}
+
+/** Папка сохранений одного аккаунта. id обезличен, на экран он не выводится. */
+export interface Account {
+  id: string;
+  modifiedAt: string | null;
+  hasOwnSave: boolean;
+  hasVanillaSave: boolean;
+}
+
+export interface Accounts {
+  accounts: Account[];
+  /** Выбор при прошлом запуске профиля. */
+  lastUsed: string | null;
+}
+
+export interface Engine {
+  /** Номер задачи для cancelTask. */
+  id: Id;
+  version: string;
+  supported: boolean;
+  installed: boolean;
+  url: string;
+  sizeBytes: number;
+  sha256: string;
+  folder: string;
+}
+
+export interface LaunchRequest {
+  profileId: Id;
+  accountRef: string | null;
+  confirmFirstCopy: boolean;
+}
+
+export interface LaunchPlan {
+  mode: 'vanilla' | 'modded' | 'seamless_coop';
+  program: string;
+  argv: string[];
+  saveName: string;
+  backsUpSave: boolean;
+  copiesVanillaSave: boolean;
+}
+
+export interface Preflight {
+  checks: Issue[];
+  /** null — запускать нельзя. */
+  plan: LaunchPlan | null;
+}
+
+export type SessionStatus =
+  | 'preflight'
+  | 'plan_ready'
+  | 'preparing'
+  | 'starting'
+  | 'running'
+  | 'cleaning'
+  | 'completed'
+  | 'recovery_required'
+  | 'failed';
+
+export interface Session {
+  id: Id;
+  profileId: Id;
+  installationId: Id;
+  status: SessionStatus;
+  errorCode: string | null;
+  /** Сессия не завершена, и за ней никто не следит. */
+  needsRecovery: boolean;
+}
+
+export interface SessionLog {
+  session: Session;
+  /** Последние строки: состояние сессии или вывод ME3. Всего их total. */
+  lines: {
+    time: number | null;
+    status: SessionStatus | null;
+    code: string | null;
+    text: string | null;
+  }[];
+  total: number;
 }
 
 export interface Download {
@@ -257,7 +365,7 @@ export class BackendError extends Error {
 export interface Backend {
   getAppInfo(): Promise<AppInfo>;
   getSettings(): Promise<Settings>;
-  updateSettings(patch: Partial<Settings>): Promise<void>;
+  updateSettings(patch: Pick<Settings, 'backupLimit'>): Promise<void>;
   listInstallations(): Promise<Installation[]>;
   discoverInstallations(): Promise<{ installations: Installation[]; issues: Issue[] }>;
   /** Папку выбирают в системном диалоге. null — пользователь передумал. */
@@ -300,8 +408,30 @@ export interface Backend {
   cancelTask(id: Id): Promise<void>;
   discardArchive(id: Id): Promise<void>;
   analyzeProfile(profileId: Id): Promise<Check[]>;
+  getEngine(): Promise<Engine>;
+  /** Скачивает и ставит закреплённую ME3. Прерывает cancelTask(engine.id). */
+  installEngine(id: Id, onprogress: (p: TaskProgress) => void): Promise<void>;
+  preflight(request: LaunchRequest): Promise<Preflight>;
+  /** Возвращается сразу после старта, дальше состояние приходит в onSession. */
+  startSession(request: LaunchRequest): Promise<Session>;
+  /** Незавершённые сессии. */
+  listSessions(): Promise<Session[]>;
+  recoverSession(): Promise<{ finished: Session[]; issues: Issue[] }>;
+  /** Закрывает сессию без копии сохранения. Только после подтверждения. */
+  dismissSession(id: Id): Promise<void>;
+  getSessionLog(profileId: Id): Promise<SessionLog | null>;
+  listAccounts(profileId: Id): Promise<Accounts>;
   listBackups(): Promise<SaveBackup[]>;
+  createBackup(profileId: Id, accountId: string): Promise<Id>;
+  /** Сверяет копию с записанным SHA-256. */
+  verifyBackup(id: Id): Promise<void>;
+  pinBackup(id: Id, pinned: boolean, label: string | null): Promise<void>;
+  restoreBackup(id: Id, profileId: Id): Promise<Issue[]>;
+  planRetention(): Promise<Retention>;
+  /** Удаляет показанные копии, закреплённые пропускает. Возвращает число удалённых. */
+  removeBackups(ids: Id[]): Promise<number>;
   listDownloads(): Promise<Download[]>;
   /** Данные изменились не по команде окна, например закончился поиск игры. */
   onChanged(listener: () => void): void;
+  onSession(listener: (session: Session) => void): void;
 }

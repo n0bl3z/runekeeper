@@ -39,11 +39,22 @@ test('демо-режим виден всегда, а «Играть» не за
   await vi.waitFor(() => expect(button(t.home.play)).toBeDefined());
   button(t.home.play).click();
   flushSync();
-  await vi.waitFor(() => expect(button(t.launch.run)).toBeDefined());
-  expect(document.querySelector('dialog')?.textContent).toContain(t.launch.locked);
-  const run = button(t.launch.run);
-  expect(run.getAttribute('aria-disabled')).toBe('true');
-  run.click();
-  flushSync();
-  expect(document.querySelector('.toasts')?.textContent).toContain(t.locked.launch.title);
+  await vi.waitFor(() => expect(document.querySelector('dialog select')).not.toBeNull());
+  // Аккаунт, согласие на копию и предупреждения: без каждого ответа кнопка закрыта.
+  const run = () => button(t.launch.run);
+  expect(run().disabled).toBe(true);
+  const account = document.querySelector<HTMLSelectElement>('dialog select')!;
+  account.value = 'a';
+  account.dispatchEvent(new Event('change', { bubbles: true }));
+  for (const label of [t.launch.firstCopy, t.launch.accept]) {
+    const box = () => document.querySelector<HTMLInputElement>(`dialog [aria-label="${label}"]`);
+    await vi.waitFor(() => expect(box()).not.toBeNull());
+    expect(run().disabled).toBe(true);
+    box()!.click();
+  }
+  await vi.waitFor(() => expect(run().disabled).toBe(false));
+  run().click();
+  await vi.waitFor(() =>
+    expect(document.querySelector('dialog')?.textContent).toContain(t.launch.demo.title),
+  );
 });

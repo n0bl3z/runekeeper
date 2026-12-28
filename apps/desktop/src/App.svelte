@@ -1,8 +1,11 @@
 <script lang="ts">
   import { untrack, type Component } from 'svelte';
   import Dialog from './components/Dialog.svelte';
+  import EngineDialog from './components/EngineDialog.svelte';
   import ErrorState from './components/ErrorState.svelte';
+  import LogDialog from './components/LogDialog.svelte';
   import SearchDialog from './components/SearchDialog.svelte';
+  import SessionNotice from './components/SessionNotice.svelte';
   import Sidebar from './components/Sidebar.svelte';
   import Skeleton from './components/Skeleton.svelte';
   import TitleBar from './components/TitleBar.svelte';
@@ -17,6 +20,7 @@
   import ModDetails from './screens/ModDetails.svelte';
   import Mods from './screens/Mods.svelte';
   import Profiles from './screens/Profiles.svelte';
+  import Recovery from './screens/Recovery.svelte';
   import Saves from './screens/Saves.svelte';
   import Settings from './screens/Settings.svelte';
   import Welcome from './screens/Welcome.svelte';
@@ -81,11 +85,16 @@
         <ErrorState error={app.error} retry={() => app.load()} />
       {:else if route.section === 'welcome'}
         <Welcome />
-      {:else if modOpen && route.id}
-        {#key route.id}<ModDetails id={route.id} />{/key}
       {:else}
-        {const Screen = $derived(screens[route.section])}
-        <Screen />
+        <SessionNotice />
+        {#if modOpen && route.id}
+          {#key route.id}<ModDetails id={route.id} />{/key}
+        {:else if route.section === 'home' && app.recovering.length}
+          <Recovery />
+        {:else}
+          {const Screen = $derived(screens[route.section])}
+          <Screen />
+        {/if}
       {/if}
     </main>
   </div>
@@ -98,6 +107,8 @@
     <p class="muted">{t.shell.demoLocked}</p>
   </Dialog>
 {/if}
+{#if app.engineOpen}<EngineDialog onclose={() => (app.engineOpen = false)} />{/if}
+{#if app.logOf}<LogDialog profileId={app.logOf} onclose={() => (app.logOf = null)} />{/if}
 <Toasts />
 
 <style>

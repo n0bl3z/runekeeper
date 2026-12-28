@@ -43,6 +43,29 @@ const screens = [
   ['dialog-install', '#/browse', click('Установить…')],
   ['dialog-launch', '#/home', click('Играть')],
   [
+    'dialog-launch-plan',
+    '#/home',
+    async (page) => {
+      await click('Играть')(page);
+      await page.getByLabel('Аккаунт с сохранениями').selectOption('a');
+      await page.getByRole('checkbox', { name: /Создать для профиля/ }).click();
+      await page.getByText('Команда запуска').waitFor();
+    },
+  ],
+  [
+    'dialog-engine',
+    '#/settings',
+    async (page) => {
+      await click('Установить ME3…')(page);
+      await page.getByText('SHA-256').waitFor();
+    },
+  ],
+  ['dialog-backup', '#/saves', click('Создать копию')],
+  ['dialog-restore', '#/saves', click('Восстановить…')],
+  ['session-running', '?demo=session#/home'],
+  ['session-locked', '?demo=session#/profiles'],
+  ['recovery', '?demo=recovery#/home'],
+  [
     'dialog-import',
     '#/browse',
     async (page) => {

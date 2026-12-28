@@ -3,6 +3,8 @@
 
 mod commands;
 mod core;
+mod engine;
+mod play;
 mod settings;
 #[cfg(test)]
 mod tests;

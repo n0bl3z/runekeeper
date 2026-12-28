@@ -1,6 +1,7 @@
 //! Ответы команд. Их типы в TypeScript — `src/lib/api/tauri.ts`.
 use er_core::{Dependency, Error, Issue, Severity};
-use er_storage::ProfileView;
+use er_launch::{Action, Check, SessionPlan};
+use er_storage::{ProfileView, SessionStatus};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -17,6 +18,8 @@ pub struct AppInfo {
     /// Сколько прерванных импортов убрано при старте.
     pub recovered: usize,
     pub notices: Vec<IssueView>,
+    /// Сессии, которые завершило восстановление при старте.
+    pub finished: Vec<SessionView>,
 }
 
 #[derive(Serialize)]
@@ -24,6 +27,7 @@ pub struct AppInfo {
 pub struct SettingsView {
     pub library_path: String,
     pub engine_version: Option<String>,
+    pub backup_limit: usize,
 }
 
 #[derive(Serialize)]
@@ -111,6 +115,8 @@ pub struct IssueView {
     pub file_count: usize,
     pub message: &'static str,
     pub fix: &'static str,
+    /// Какие кнопки предложить.
+    pub actions: Vec<Action>,
 }
 
 pub const fn severity(severity: Severity) -> &'static str {
@@ -123,6 +129,7 @@ pub const fn severity(severity: Severity) -> &'static str {
 
 pub fn issues(list: impl IntoIterator<Item = Issue>) -> Vec<IssueView> {
     let view = |(i, issue): (usize, Issue)| IssueView {
+        actions: Check::from(issue.clone()).actions,
         id: format!("{}:{i}", issue.error.code),
         code: issue.error.code,
         severity: severity(issue.error.severity),
@@ -132,6 +139,9 @@ pub fn issues(list: impl IntoIterator<Item = Issue>) -> Vec<IssueView> {
         message: issue.error.message,
         fix: issue.error.fix,
     };
+    // Сначала то, что мешает запуску.
+    let mut list: Vec<_> = list.into_iter().collect();
+    list.sort_by_key(|issue| std::cmp::Reverse(issue.error.severity as u8));
     list.into_iter().enumerate().map(view).collect()
 }
 
@@ -194,4 +204,103 @@ pub struct ImportedView {
     pub mod_id: Uuid,
     pub version_id: Uuid,
     pub already_installed: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineView {
+    /// Номер задачи для хода и отмены установки.
+    pub id: Uuid,
+    pub version: &'static str,
+    /// Установка из приложения работает на этой системе.
+    pub supported: bool,
+    pub installed: bool,
+    pub url: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub folder: String,
+}
+
+#[derive(Serialize)]
+pub struct PreflightView {
+    pub checks: Vec<IssueView>,
+    /// `None` — запускать нельзя. Содержит локальные пути, только для окна.
+    pub plan: Option<SessionPlan>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionView {
+    pub id: Uuid,
+    pub profile_id: Uuid,
+    pub installation_id: Uuid,
+    pub status: SessionStatus,
+    pub started_at: i64,
+    pub error_code: Option<String>,
+    /// Сессия не завершена, и за ней никто не следит.
+    pub needs_recovery: bool,
+}
+
+#[derive(Serialize)]
+pub struct RecoveryView {
+    pub finished: Vec<SessionView>,
+    pub issues: Vec<IssueView>,
+}
+
+/// Строка журнала: состояние сессии или вывод ME3.
+#[derive(Debug, Serialize)]
+pub struct LogLine {
+    pub time: Option<i64>,
+    pub status: Option<String>,
+    pub code: Option<String>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LogView {
+    pub session: SessionView,
+    /// Последние строки, всего их `total`.
+    pub lines: Vec<LogLine>,
+    pub total: usize,
+}
+
+/// `id` — обезличенная ссылка из `er-launch`. Имени папки и SteamID здесь нет.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountView {
+    pub id: String,
+    pub modified_at: Option<i64>,
+    pub has_own_save: bool,
+    pub has_vanilla_save: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountsView {
+    pub accounts: Vec<AccountView>,
+    /// Выбор при прошлом запуске этого профиля.
+    pub last_used: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupView {
+    pub id: Uuid,
+    pub profile_id: Uuid,
+    pub profile_name: String,
+    /// Профиль копии удалён.
+    pub orphaned: bool,
+    /// Копия обычного сохранения, а не сохранения с модами.
+    pub vanilla: bool,
+    pub created_at: i64,
+    pub size_bytes: u64,
+    pub pinned: bool,
+    pub label: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionView {
+    pub ids: Vec<Uuid>,
+    pub size_bytes: u64,
 }
