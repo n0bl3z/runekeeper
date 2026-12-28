@@ -454,7 +454,7 @@ async fn upgrade_from_0005_preserves_data_and_pins_overhaul_base() {
 #[tokio::test]
 async fn every_older_schema_upgrades_with_its_data() {
     use er_core::Sha256;
-    for from in 1..=6 {
+    for from in 1..=7 {
         let dir = tempfile::tempdir().unwrap();
         let (path, id) = old_database(dir.path()).await;
         let mut conn = raw(&path, false).await;
@@ -486,7 +486,7 @@ async fn every_older_schema_upgrades_with_its_data() {
             .unwrap();
         let mut rest = vec!["INSERT INTO snapshot_mods VALUES (?1, ?1, ?1)"];
         if from >= 2 {
-            rest.push("INSERT INTO dependencies VALUES (?1, 'required', 'x', ?1, NULL, 'author')");
+            rest.push("INSERT INTO dependencies (version_id, relation, required_mod_ref, required_mod_id, version_label, evidence) VALUES (?1, 'required', 'x', ?1, NULL, 'author')");
         }
         if from >= 3 {
             rest.push(
@@ -543,4 +543,332 @@ async fn every_older_schema_upgrades_with_its_data() {
         }
         conn.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn upgrade_from_0007_preserves_sessions_accounts_and_forbids_unsafe_snapshot_deletion() {
+    use er_core::{Classification, ContentKind, Evidence, Provenance, Sha256};
+    use er_storage::{FreedVersion, SessionStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (path, id) = old_database(dir.path()).await;
+    let mut conn = raw(&path, false).await;
+    sqlx::migrate!().run_to(7, &mut conn).await.unwrap();
+
+    let mod_id = Uuid::new_v4();
+    let v1 = Uuid::new_v4();
+    let v2 = Uuid::new_v4();
+    let snap_old = Uuid::new_v4();
+    let snap_cur = Uuid::new_v4();
+    let s1 = Uuid::new_v4();
+    let s2 = Uuid::new_v4();
+    let s3 = Uuid::new_v4();
+    let b_before = Uuid::new_v4();
+    let b_after = Uuid::new_v4();
+
+    sqlx::query(
+        "INSERT INTO mods VALUES (?, 'Мечи', 'Автор', 'local', NULL, NULL, NULL, 10, 'ordinary',
+            '{\"source\":\"user\",\"basis\":\"тест\"}')",
+    )
+    .bind(mod_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for (vid, label, size) in [(v1, "1.0", 4096_i64), (v2, "2.0", 8192_i64)] {
+        sqlx::query(
+            "INSERT INTO mod_versions VALUES (?, ?, ?, NULL, NULL, '{}', 20, 'unknown', NULL)",
+        )
+        .bind(vid)
+        .bind(mod_id)
+        .bind(label)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mod_files VALUES (?, 'a', 'package/a', 'package/a', zeroblob(32), ?, 'package')",
+        )
+        .bind(vid)
+        .bind(size)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    // Текущий профиль использует версию 2.0.
+    sqlx::query("INSERT INTO profile_mods VALUES (?, ?, ?, 1, 0, '{}')")
+        .bind(id)
+        .bind(mod_id)
+        .bind(v2)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let manifest_for = |vid: Uuid| {
+        serde_json::json!({
+            "schema_version": 1,
+            "profile": {
+                "id": id,
+                "name": "Старый",
+                "installation_id": id,
+                "runtime_id": id,
+                "engine_version_id": null,
+                "mode": "modded",
+                "save_policy": "isolated",
+                "settings": {},
+                "mods": [{"mod_id": mod_id, "version_id": vid, "enabled": true, "options": {}}]
+            }
+        })
+        .to_string()
+    };
+    for (sid, vid, ts) in [(snap_old, v1, 40_i64), (snap_cur, v2, 50_i64)] {
+        let text = manifest_for(vid);
+        sqlx::query(
+            "INSERT INTO profile_snapshots (id, profile_id, engine_version_id, manifest_hash,
+                manifest_json, created_at, game_version, regulation_hash)
+             VALUES (?, ?, NULL, ?, ?, ?, '1.16.1', NULL)",
+        )
+        .bind(sid)
+        .bind(id)
+        .bind(Sha256::of(text.as_bytes()).0.to_vec())
+        .bind(&text)
+        .bind(ts)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO snapshot_mods VALUES (?, ?, ?)")
+            .bind(sid)
+            .bind(mod_id)
+            .bind(vid)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    // Две сессии на старом снимке с одинаковым started_at проверяют сохранение порядка rowid и account_ref.
+    sqlx::query(
+        "INSERT INTO launch_sessions (id, profile_id, installation_id, snapshot_id, account_ref,
+            status, started_at, launched_at, ended_at, error_code, exit_code, backup_before, backup_after)
+         VALUES (?, ?, ?, ?, 'acct-1111222233334444', 'completed', 60, 61, 90, NULL, 0, ?, ?)",
+    )
+    .bind(s1)
+    .bind(id)
+    .bind(id)
+    .bind(snap_old)
+    .bind(b_before)
+    .bind(b_after)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO launch_sessions (id, profile_id, installation_id, snapshot_id, account_ref,
+            status, started_at, launched_at, ended_at, error_code, exit_code)
+         VALUES (?, ?, ?, ?, 'acct-5555666677778888', 'failed', 60, 62, 70, 'GAME_CRASHED', 1)",
+    )
+    .bind(s2)
+    .bind(id)
+    .bind(id)
+    .bind(snap_old)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO launch_sessions (id, profile_id, installation_id, snapshot_id, account_ref,
+            status, started_at, launched_at, ended_at)
+         VALUES (?, ?, ?, ?, 'acct-99990000aaaabbbb', 'completed', 100, 101, 130)",
+    )
+    .bind(s3)
+    .bind(id)
+    .bind(id)
+    .bind(snap_cur)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let db = Storage::open(&path).await.unwrap();
+    assert_eq!(
+        versions(&dir.path().join("launcher.sqlite.before-0008.bak")).await,
+        [1, 2, 3, 4, 5, 6, 7]
+    );
+
+    // Среда старых сессий заполняется из их снимков.
+    let sessions = db.sessions(id).await.unwrap();
+    assert_eq!(sessions.len(), 3);
+    assert!(sessions.iter().all(|s| s.runtime_id == Some(id)));
+
+    // Текущий снимок запрещено удалять даже после переименования профиля.
+    let current_plan = db.plan_snapshot_removal(id, snap_cur).await.unwrap();
+    assert_eq!(
+        current_plan.blocker.as_ref().unwrap().code,
+        "SNAPSHOT_IS_CURRENT"
+    );
+    assert_eq!(
+        db.commit_snapshot_removal(&current_plan)
+            .await
+            .unwrap_err()
+            .code,
+        "SNAPSHOT_IS_CURRENT"
+    );
+    db.edit_profile(id, |p| {
+        p.name = "Переименованный".into();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.plan_snapshot_removal(id, snap_cur)
+            .await
+            .unwrap()
+            .blocker
+            .unwrap()
+            .code,
+        "SNAPSHOT_IS_CURRENT"
+    );
+
+    // Во время незавершённой операции и восстановления после сбоя удаление запрещено.
+    let stale = db.plan_snapshot_removal(id, snap_old).await.unwrap();
+    assert!(stale.removable());
+    let mut active = er_storage::SessionRecord {
+        id: Uuid::new_v4(),
+        profile_id: id,
+        installation_id: id,
+        snapshot_id: Some(snap_old),
+        account_ref: Some("acct-live".into()),
+        status: SessionStatus::Running,
+        started_at: 200,
+        launched_at: Some(201),
+        ended_at: None,
+        error_code: None,
+        exit_code: None,
+        launcher: None,
+        game: None,
+        backup_before: None,
+        backup_after: None,
+        runtime_id: None,
+    };
+    db.add_session(&active).await.unwrap();
+    db.update_session(&active).await.unwrap();
+    // Триггеры 0004/0005 на пересозданной таблице launch_sessions продолжают защищать профиль и моды.
+    assert_eq!(
+        db.delete_profile(id).await.unwrap_err().code,
+        "PROFILE_IN_SESSION"
+    );
+    assert_eq!(
+        db.classify_mod(
+            mod_id,
+            &Classification {
+                content_kind: ContentKind::Utility,
+                provenance: Some(Provenance {
+                    source: Evidence::User,
+                    basis: "смена".into(),
+                }),
+            }
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "PROFILE_IN_SESSION"
+    );
+    assert_eq!(
+        db.plan_snapshot_removal(id, snap_old)
+            .await
+            .unwrap()
+            .blocker
+            .unwrap()
+            .code,
+        "PROFILE_IN_SESSION"
+    );
+    active.status = SessionStatus::RecoveryRequired;
+    active.error_code = Some("GAME_START_TIMEOUT".into());
+    db.update_session(&active).await.unwrap();
+    assert_eq!(
+        db.plan_snapshot_removal(id, snap_old)
+            .await
+            .unwrap()
+            .blocker
+            .unwrap()
+            .code,
+        "RECOVERY_REQUIRED"
+    );
+    assert_eq!(
+        db.commit_snapshot_removal(&stale).await.unwrap_err().code,
+        "RECOVERY_REQUIRED"
+    );
+    assert_eq!(
+        db.session(active.id).await.unwrap().snapshot_id,
+        Some(snap_old)
+    );
+    active.status = SessionStatus::Failed;
+    active.ended_at = Some(210);
+    db.update_session(&active).await.unwrap();
+
+    // Safe mode: снимки диагностической копии защищены и во время поиска, и во время уборки.
+    let safe = db.start_safe_mode(id).await.unwrap();
+    let copy_snap = db.create_snapshot(safe.copy_profile_id).await.unwrap();
+    assert_eq!(
+        db.plan_snapshot_removal(safe.copy_profile_id, copy_snap.id)
+            .await
+            .unwrap()
+            .blocker
+            .unwrap()
+            .code,
+        "SAFE_MODE_ACTIVE"
+    );
+    db.close_safe_mode(safe.id).await.unwrap();
+    assert_eq!(
+        db.plan_snapshot_removal(safe.copy_profile_id, copy_snap.id)
+            .await
+            .unwrap()
+            .blocker
+            .unwrap()
+            .code,
+        "SAFE_MODE_CLOSING"
+    );
+    db.delete_safe_mode(safe.id).await.unwrap();
+
+    // До удаления старого снимка версия 1.0 удерживается им.
+    assert!(!db.plan_removal(v1).await.unwrap().removable());
+    let plan = db.plan_snapshot_removal(id, snap_old).await.unwrap();
+    assert!(plan.removable());
+    assert_eq!(
+        plan.freed_versions,
+        [FreedVersion {
+            mod_id,
+            version_id: v1,
+            name: "Мечи".into(),
+            label: "1.0".into(),
+            size_bytes: 4096,
+        }]
+    );
+    let freed = db.commit_snapshot_removal(&plan).await.unwrap();
+    assert_eq!(freed, plan.freed_versions);
+    assert!(db.plan_removal(v1).await.unwrap().removable());
+    assert!(!db.plan_removal(v2).await.unwrap().removable());
+
+    // Все сессии (включая привязанные к удалённому снимку) и их account_ref сохранились в прежнем порядке.
+    let history = db.sessions(id).await.unwrap();
+    assert_eq!(
+        history.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [active.id, s3, s2, s1]
+    );
+    let old_s1 = history.iter().find(|s| s.id == s1).unwrap();
+    assert_eq!(old_s1.snapshot_id, None);
+    assert_eq!(old_s1.account_ref.as_deref(), Some("acct-1111222233334444"));
+    assert_eq!(old_s1.backup_before, Some(b_before));
+    assert_eq!(old_s1.backup_after, Some(b_after));
+    let old_s2 = history.iter().find(|s| s.id == s2).unwrap();
+    assert_eq!(old_s2.snapshot_id, None);
+    assert_eq!(old_s2.account_ref.as_deref(), Some("acct-5555666677778888"));
+    assert_eq!(old_s2.error_code.as_deref(), Some("GAME_CRASHED"));
+    let cur_s3 = history.iter().find(|s| s.id == s3).unwrap();
+    assert_eq!(cur_s3.snapshot_id, Some(snap_cur));
+    assert_eq!(cur_s3.account_ref.as_deref(), Some("acct-99990000aaaabbbb"));
+
+    db.close().await;
+    let mut conn = raw(&path, false).await;
+    let broken = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert!(broken.is_empty());
+    conn.close().await.unwrap();
 }

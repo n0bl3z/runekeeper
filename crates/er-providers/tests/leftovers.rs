@@ -105,3 +105,192 @@ async fn stuck_folder_is_reported_and_does_not_block_other_mods() {
     assert_eq!((done.finished, done.stuck.len()), (1, 0));
     assert!(!stuck[0].0.exists());
 }
+
+#[tokio::test]
+async fn interrupted_snapshot_removal_recovers_before_and_after_commit_without_touching_mod_files()
+{
+    use er_core::{
+        Classification, ContentKind, Evidence, GameInstallation, InstallationStatus,
+        LaunchStrategy, ModFile, Profile, Provenance, Runtime, RuntimeKind, Sha256, SourceKind,
+    };
+    use er_storage::GameRevision;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ws = Workspace::open(Locations {
+        data: root.join("data"),
+        config: root.join("config"),
+        cache: root.join("cache"),
+        library: root.join("data"),
+    })
+    .unwrap();
+    let db = Storage::open(&ws.db_path()).await.unwrap();
+
+    let game_root = root.join("Game");
+    fs::create_dir_all(&game_root).unwrap();
+    let exe_path = game_root.join("eldenring.exe");
+    fs::write(&exe_path, "exe").unwrap();
+    let inst = GameInstallation {
+        id: uuid::Uuid::new_v4(),
+        game_id: "eldenring".into(),
+        source_kind: SourceKind::Steam,
+        exe_path,
+        game_root,
+        display_name: "Elden Ring".into(),
+        version: Some("1.16.1".into()),
+        exe_hash: None,
+        regulation_hash: None,
+        steam_library: None,
+        steam_app_id: Some(1245620),
+        status: InstallationStatus::Detected,
+    };
+    db.save_installation(&inst).await.unwrap();
+    let rt = Runtime {
+        id: uuid::Uuid::new_v4(),
+        kind: RuntimeKind::SteamProton,
+        runner_path: None,
+        runner_version: None,
+        prefix_path: None,
+        work_dir: None,
+        steam_dir: None,
+        steam_runtime: None,
+        capabilities: Default::default(),
+    };
+    db.save_runtime(&rt).await.unwrap();
+
+    let base_mod = er_core::Mod {
+        classification: Classification {
+            content_kind: ContentKind::Overhaul,
+            provenance: Some(Provenance {
+                source: Evidence::User,
+                basis: "тест".into(),
+            }),
+        },
+        id: uuid::Uuid::new_v4(),
+        name: "Основа".into(),
+        author: None,
+        provider: er_core::Provider::Local,
+        provider_game: None,
+        provider_mod_id: None,
+        source_url: None,
+        created_at: 1,
+    };
+    let v1 = er_core::ModVersion {
+        id: uuid::Uuid::new_v4(),
+        mod_id: base_mod.id,
+        version_label: "1.0".into(),
+        provider_file_id: None,
+        archive_hash: None,
+        manifest: serde_json::json!({}),
+        installed_at: 1,
+        compatibility: er_core::Compatibility::Unknown,
+    };
+    let v2 = er_core::ModVersion {
+        id: uuid::Uuid::new_v4(),
+        version_label: "2.0".into(),
+        installed_at: 2,
+        ..v1.clone()
+    };
+    base_mod.validate().unwrap();
+    let mod_file = ModFile {
+        original_path: "mod.bin".into(),
+        managed_path: "package/mod.bin".into(),
+        content_hash: Sha256::of(b"payload-v1"),
+        size: 10,
+        role: er_core::FileRole::Package,
+    };
+    db.add_mod_version(Some(&base_mod), &v1, std::slice::from_ref(&mod_file))
+        .await
+        .unwrap();
+    db.add_mod_version(None, &v2, &[]).await.unwrap();
+    let v1_dir = ws.mod_version_dir(base_mod.id, v1.id);
+    fs::create_dir_all(v1_dir.join("package")).unwrap();
+    fs::write(v1_dir.join("package/mod.bin"), b"payload-v1").unwrap();
+
+    let slot_old = Sha256::of(b"old-slot").to_string();
+    let slot_cur = Sha256::of(b"cur-slot").to_string();
+    let mut before =
+        Profile::new_overhaul("Сборка", inst.id, rt.id, &v1, LaunchStrategy::ImportOnly);
+    before.settings = serde_json::json!({
+        "managed": {},
+        "config_slot": slot_old,
+    });
+    db.save_profile(&before).await.unwrap();
+
+    let profile_dir = ws.profile_dir(before.id);
+    let old_slot_dir = profile_dir.join(format!("runtime-{slot_old}"));
+    let cur_slot_dir = profile_dir.join(format!("runtime-{slot_cur}"));
+    let kept_dir = profile_dir.join(format!("changed-config-{}", uuid::Uuid::new_v4()));
+    for dir in [&old_slot_dir, &cur_slot_dir, &kept_dir] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("mod.ini"), "scale=1").unwrap();
+    }
+
+    let mut after = before.clone();
+    after.overhaul.as_mut().unwrap().version_id = v2.id;
+    // Следующая версия импортирована без рецепта.
+    after.settings = serde_json::json!({});
+    let snap = db
+        .commit_version_change(
+            &before,
+            &after,
+            &GameRevision {
+                version: Some("1.16.1".into()),
+                regulation_hash: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Живая файловая блокировка сессии запрещает удаление снимка.
+    let locks = ws.locations().data.join("locks");
+    fs::create_dir_all(&locks).unwrap();
+    let ready = plan_snapshot_removal(&ws, &db, before.id, snap.id)
+        .await
+        .unwrap();
+    let session_lock = fs::File::create(locks.join(format!("session-{}.lock", inst.id))).unwrap();
+    session_lock.try_lock().unwrap();
+    let locked_plan = plan_snapshot_removal(&ws, &db, before.id, snap.id)
+        .await
+        .unwrap();
+    assert_eq!(locked_plan.blocker.unwrap().code, "SESSION_ACTIVE");
+    assert_eq!(
+        remove_snapshot(&ws, &db, &ready).await.unwrap_err().code,
+        "SESSION_ACTIVE"
+    );
+    session_lock.unlock().unwrap();
+    drop(session_lock);
+
+    // 2. Прерывание ДО фиксации в БД: журнал есть, снимок ещё в БД -> recover не стирает слот.
+    let job = ws
+        .staging_dir()
+        .join(format!("snapshot-{}_{}", before.id, snap.id));
+    fs::create_dir_all(&job).unwrap();
+    fs::write(job.join("slot"), format!("runtime-{slot_old}")).unwrap();
+    assert_eq!(recover(&ws, &db).await.unwrap(), 1);
+    assert!(!job.exists());
+    assert!(old_slot_dir.exists());
+    assert_eq!(db.snapshots(before.id).await.unwrap().len(), 1);
+
+    // 3. Прерывание ПОСЛЕ фиксации. Оставляем журнал, как при завершении процесса до уборки.
+    assert!(ready.removable());
+    assert_eq!(ready.freed_versions.len(), 1);
+    fs::create_dir(&job).unwrap();
+    fs::write(job.join("slot"), ready.orphan_config_slot.as_ref().unwrap()).unwrap();
+    db.commit_snapshot_removal(&ready).await.unwrap();
+    db.close().await;
+    let db = Storage::open(&ws.db_path()).await.unwrap();
+    assert!(db.snapshots(before.id).await.unwrap().is_empty());
+    assert!(old_slot_dir.exists());
+    assert_eq!(recover(&ws, &db).await.unwrap(), 1);
+    assert_eq!(recover(&ws, &db).await.unwrap(), 0);
+    assert!(!old_slot_dir.exists(), "старый слот настроек не убран");
+    assert!(cur_slot_dir.exists(), "текущий слот настроек задет");
+    assert!(kept_dir.exists(), "отложенная копия changed-config задета");
+    assert_eq!(
+        fs::read(v1_dir.join("package/mod.bin")).unwrap(),
+        b"payload-v1",
+        "файлы мода не должны удаляться автоматически вместе со снимком"
+    );
+    assert!(db.plan_removal(v1.id).await.unwrap().removable());
+}

@@ -15,13 +15,14 @@
   import Notice from '../components/Notice.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import ProfileDialog from '../components/ProfileDialog.svelte';
+  import RemoveSnapshotDialog from '../components/RemoveSnapshotDialog.svelte';
   import StrategyBadges from '../components/StrategyBadges.svelte';
   import Tabs from '../components/Tabs.svelte';
   import Toggle from '../components/Toggle.svelte';
   import { backend } from '../lib/api';
-  import type { Profile } from '../lib/api/types';
+  import type { Profile, Snapshot, SnapshotRemoved } from '../lib/api/types';
   import { app } from '../lib/app.svelte';
-  import { formatDateTime } from '../lib/format';
+  import { formatDateTime, formatSize } from '../lib/format';
   import { t } from '../lib/i18n';
   import {
     Check,
@@ -44,6 +45,8 @@
   let creating = $state(false);
   let launching = $state(false);
   let removing = $state<Profile | null>(null);
+  let removingSnapshot = $state<{ profileId: Profile['id']; snapshot: Snapshot } | null>(null);
+  let removedSnapshot = $state<{ profileId: Profile['id']; result: SnapshotRemoved } | null>(null);
   let tab = $state<'mods' | 'settings' | 'history'>('mods');
 
   const selected = $derived(
@@ -217,31 +220,71 @@
               {/if}
             {:else}
               <Notice>{t.profiles.historyHint}</Notice>
+              {#if removedSnapshot?.profileId === selected.id}
+                <Notice>
+                  {#if removedSnapshot.result.freedVersions.length}
+                    <strong>
+                      {t.profiles.snapshotFreedTitle(formatSize(removedSnapshot.result.freedBytes))}
+                    </strong>
+                    <ul class="freed">
+                      {#each removedSnapshot.result.freedVersions as v (v.versionId)}
+                        <li>
+                          <a href={href('mods', v.modId)}>{v.name}</a>, {v.label} — {formatSize(
+                            v.sizeBytes,
+                          )}
+                        </li>
+                      {/each}
+                    </ul>
+                    <p class="small">{t.profiles.snapshotFreedHint}</p>
+                  {:else}
+                    <p>{t.profiles.snapshotRemovedNoFreed}</p>
+                  {/if}
+                </Notice>
+              {/if}
               <ol class="history">
                 {#each selected.history as snapshot (snapshot.id)}
-                  <li class="row">
+                  <li class="row wrap">
                     <span class="grow">
-                      <strong>
-                        {snapshot.reason
-                          ? t.profiles.reasons[snapshot.reason]
-                          : t.profiles.snapshot}
-                      </strong>
+                      <span class="row wrap snap-head">
+                        <strong>
+                          {snapshot.reason
+                            ? t.profiles.reasons[snapshot.reason]
+                            : t.profiles.snapshot}
+                        </strong>
+                        {#if snapshot.current}
+                          <Badge tone="ok" icon={Check}>{t.profiles.currentSnapshot}</Badge>
+                        {/if}
+                      </span>
                       <span class="small muted">
                         {formatDateTime(snapshot.createdAt)}, {t.common.nMods(snapshot.modCount)}
                       </span>
                     </span>
-                    <Button
-                      small
-                      icon={History}
-                      feature="rollback"
-                      onclick={() =>
-                        (app.changing = {
-                          profileId: selected.id,
-                          change: { kind: 'rollback', snapshotId: snapshot.id, modId: null },
-                        })}
-                    >
-                      {t.profiles.rollback}
-                    </Button>
+                    <div class="row wrap snap-actions">
+                      <Button
+                        small
+                        icon={History}
+                        feature="rollback"
+                        onclick={() =>
+                          (app.changing = {
+                            profileId: selected.id,
+                            change: { kind: 'rollback', snapshotId: snapshot.id, modId: null },
+                          })}
+                      >
+                        {t.profiles.rollback}
+                      </Button>
+                      <Button
+                        small
+                        variant="danger"
+                        feature="snapshotRemoval"
+                        label={t.profiles.removeSnapshotOpen(
+                          formatDateTime(snapshot.createdAt),
+                          snapshot.current,
+                        )}
+                        onclick={() => (removingSnapshot = { profileId: selected.id, snapshot })}
+                      >
+                        {t.removal.short}
+                      </Button>
+                    </div>
                   </li>
                 {:else}<li class="muted">{t.profiles.noHistory}</li>{/each}
               </ol>
@@ -293,6 +336,14 @@
     action={t.common.delete}
     onconfirm={() => remove(profile)}
     onclose={() => (removing = null)}
+  />
+{/if}
+{#if removingSnapshot}
+  <RemoveSnapshotDialog
+    profileId={removingSnapshot.profileId}
+    snapshot={removingSnapshot.snapshot}
+    onremoved={(result) => (removedSnapshot = { profileId: removingSnapshot!.profileId, result })}
+    onclose={() => (removingSnapshot = null)}
   />
 {/if}
 
@@ -410,12 +461,26 @@
     border-radius: var(--r-card);
   }
   .history li {
+    gap: var(--s3);
     min-height: 66px;
+    padding: var(--s2) 0;
     border-bottom: 1px solid var(--line);
   }
   .history strong {
     display: block;
     font-weight: 600;
+  }
+  .snap-head {
+    gap: var(--s2);
+  }
+  .snap-actions {
+    gap: var(--s2);
+  }
+  .freed li {
+    padding: 2px 0;
+  }
+  .freed a {
+    color: var(--gold-bright);
   }
   .save {
     gap: var(--s4);

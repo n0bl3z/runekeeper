@@ -175,6 +175,7 @@ impl Launcher {
             game: None,
             backup_before: None,
             backup_after: None,
+            runtime_id: None,
         };
         // С этой записи профиль нельзя изменить: проверяется и запускается одно и то же.
         self.db.add_session(&record).await?;
@@ -257,6 +258,7 @@ impl Launcher {
             }
         }
         record.snapshot_id = Some(self.snapshot(&profile).await?);
+        record.runtime_id = Some(profile.runtime_id);
         record.account_ref = account.as_ref().map(|a| a.account_ref.as_str().to_owned());
         record.status = Status::PlanReady;
         self.save(record, observe).await?;
