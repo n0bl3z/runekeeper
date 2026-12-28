@@ -66,7 +66,7 @@ Datos de demostración.
 | Versiones, vuelta atrás, verificación | Listo |
 | Diagnóstico, dependencias, modo seguro | Listo |
 | Partidas separadas, copias, restauración | Listo |
-| Borrado manual de entradas del historial | Listo (en la rama `night-build`) |
+| Borrado manual de entradas del historial | Listo |
 | Arranque con Steam + Proton y regreso a Vanilla | Listo, sin verificar con el juego real |
 | Arranque fuera de Steam con Wine ([detalles](docs/testing/C02.md)) | **Experimental** |
 | Tus propias DLL proxy ([detalles](docs/testing/C04.md)) | **Experimental** |
@@ -87,7 +87,7 @@ Datos de demostración.
 
 ## Instalación
 
-La primera versión preliminar, **v0.1.0**, es **solo para Linux** (AppImage). Descárgala en la [página de Releases](https://github.com/n0bl3z/runekeeper/releases).
+**Todavía no hay ninguna versión publicada.** La primera versión preliminar será **solo para Linux** (AppImage) y aparecerá en la [página de Releases](https://github.com/n0bl3z/runekeeper/releases). Hasta entonces, compila desde el código fuente (ver más abajo). Cuando esté disponible:
 
 1. Descarga el AppImage.
 2. Dale permiso de ejecución: `chmod +x Runekeeper*.AppImage`.

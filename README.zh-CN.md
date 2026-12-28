@@ -66,7 +66,7 @@ Runekeeper 是一款基于 [ME3](https://github.com/garyttierney/me3) 的《艾�
 | 版本、回滚、文件校验 | 已完成 |
 | 诊断、依赖、安全模式 | 已完成 |
 | 独立存档、备份、恢复 | 已完成 |
-| 手动删除历史记录 | 已完成（位于 `night-build` 分支） |
+| 手动删除历史记录 | 已完成 |
 | 经 Steam + Proton 启动并返回原版 | 已完成，未在真实游戏上验证 |
 | 不经 Steam、用 Wine 启动（[详情](docs/testing/C02.md)） | **实验性** |
 | 自定义代理 DLL（[详情](docs/testing/C04.md)） | **实验性** |
@@ -87,7 +87,7 @@ Runekeeper 是一款基于 [ME3](https://github.com/garyttierney/me3) 的《艾�
 
 ## 安装
 
-首个预览版 **v0.1.0** **仅支持 Linux**（AppImage），请到 [Releases 页面](https://github.com/n0bl3z/runekeeper/releases) 下载。
+**目前还没有正式发布的版本。** 首个预览版将**仅支持 Linux**（AppImage），届时会发布在 [Releases 页面](https://github.com/n0bl3z/runekeeper/releases)。在此之前，请从源码构建（见下文）。发布之后：
 
 1. 下载 AppImage。
 2. 添加执行权限：`chmod +x Runekeeper*.AppImage`。
