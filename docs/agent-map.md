@@ -16,6 +16,7 @@
 | `crates/er-providers/src/` | общий слой архивов ZIP/7z и отказ RAR (`archive/{mod,zip_fmt,sevenz_fmt}.rs`), раскладка (`layout.rs`), предпросмотр, импорт и уборка (`import.rs`), мастер O02 (`managed/`) |
 | `crates/er-providers/tests/` | угрозы, сбои, повтор и версии ZIP (`import.rs`), 7z/RAR/многотомные/словари (`archives.rs`), мастер O02 (`managed.rs`) |
 | `crates/er-platform/src/` | поиск и сохранение (`discovery.rs`), Steam (`steam.rs`), Proton/Wine/prefix (`runtime.rs`), проверка игры (`game.rs`), разбор VDF (`vdf.rs`) и PE (`pe.rs`) |
+| `crates/er-platform/src/env.rs` | `host_command`: единственный способ запустить внешнюю программу, убирает переменные AppImage |
 | `crates/er-platform/tests/`, `examples/discover.rs` | фикстуры Steam и EXE в `tests/common`; пример печатает найденное и ничего не пишет |
 | `crates/er-launch/src/lib.rs`, `src/main.rs` | план и TOML для ME3 v0.14.0, CLI dry-run без запуска |
 | `crates/er-launch/src/input.rs`, `tests/profile_input.rs` | профиль из БД → вход плана или причины отказа |

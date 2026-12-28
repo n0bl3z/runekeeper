@@ -3,7 +3,7 @@
 приложение работает в bwrap без домашней папки, с отдельными /proc и сетью.
 
     npm run tauri build -- -- --locked
-    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [gate|failures|outside|proton|overhaul|versions|import|safemode|proxy|ownproxy] [--shots папка]
+    python3 e2e/gate.py --me3 <официальный me3-linux-amd64.tar.gz 0.14.0> [--appimage <файл.AppImage>] [gate|failures|outside|proton|overhaul|versions|import|safemode|proxy|ownproxy] [--shots папка]
 
 Архив ME3 отдаёт местный сервер с именем github.com. После установки bin/me3 заменяется скриптом.
 Нужны bwrap, Xvfb, xdotool, dbus-run-session, openssl, ImageMagick и python-gobject с Atspi.
@@ -17,6 +17,9 @@ HOSTS = ["github.com", "release-assets.githubusercontent.com"]
 FAKE = """#!/bin/bash
 [ "$1" = --version ] && { echo "me3 0.14.0"; exit 0; }
 ctl="@CTL@"
+env > "$ctl/childenv"
+# Настоящий proton — скрипт Python: с чужим PYTHONHOME он падает ещё до запуска.
+python3 -c "" || exit 1
 printf '%s\\n' "$0" "$@" > "$ctl/argv"
 echo "аккаунт 76561198000012345, папка $HOME"
 [ -e "$ctl/fail" ] && { echo "поддельный отказ"; exit 3; }
@@ -37,6 +40,15 @@ exit $code
 """
 
 
+# Что человек сам выставил до запуска AppImage: дочерним процессам это достаётся без изменений.
+OWN = {"XDG_DATA_DIRS": "/usr/local/share:/usr/share", "LD_LIBRARY_PATH": "/opt/own/lib"}
+# Их подставляют AppRun и apprun-hooks; у человека в песочнице их нет.
+INJECTED = ["APPDIR", "APPIMAGE", "ARGV0", "OWD", "PYTHONHOME", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PERLLIB",
+            "GSETTINGS_SCHEMA_DIR", "QT_PLUGIN_PATH", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0",
+            "GI_TYPELIB_PATH", "GIO_MODULE_DIR", "GTK_DATA_PREFIX", "GTK_THEME", "GTK_EXE_PREFIX", "GTK_PATH",
+            "GTK_IM_MODULE_FILE"]
+
+
 def write(path, text, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
@@ -47,6 +59,7 @@ def host(args):
     """Готовит фикстуру и запускает этот же файл внутри песочницы."""
     repo = Path(__file__).resolve().parents[3]
     binary = repo / "target/release/runekeeper"
+    image = args.appimage and args.appimage.resolve()
     root = Path(tempfile.mkdtemp(prefix="rk-gate-"))
     try:
         env = {**os.environ, "RUNEKEEPER_FIXTURE": str(root)}
@@ -64,13 +77,16 @@ def host(args):
         shutil.copy(args.me3, root / "me3.tar.gz")
         certificate(root)
         home = root / "home"
+        if image:
+            # FUSE в песочнице нет: распаковываем, AppRun и apprun-hooks отрабатывают как обычно.
+            subprocess.run([image, "--appimage-extract"], cwd=root, check=True, stdout=subprocess.DEVNULL)
         box = ["bwrap", "--unshare-all", "--die-with-parent",
                "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin",
                "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64", "--ro-bind", "/etc", "/etc",
                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run", "--dir", "/tmp/run",
                "--dir", "/tmp/.X11-unix", "--tmpfs", "/var",
                "--tmpfs", "/usr/share/steam", "--tmpfs", "/usr/lib/steam", "--ro-bind", "/dev/null", "/usr/bin/steam",
-               "--bind", str(root), str(root), "--ro-bind", str(binary), "/app/runekeeper",
+               "--bind", str(root), str(root), *([] if image else ["--ro-bind", str(binary), "/app/runekeeper"]),
                "--ro-bind", str(Path(__file__).resolve()), "/app/gate.py", "--chdir", str(home), "--clearenv"]
         settings = {
             "HOME": home, "PATH": "/usr/bin", "LANG": "C.UTF-8", "DISPLAY": ":7",
@@ -79,6 +95,10 @@ def host(args):
             "SSL_CERT_FILE": root / "ca.pem", "GDK_BACKEND": "x11", "LIBGL_ALWAYS_SOFTWARE": "1",
             "WEBKIT_DISABLE_DMABUF_RENDERER": "1", "GTK_USE_PORTAL": "0",
         }
+        if image:
+            # Переменные среды выполнения AppImage и «свои» значения человека, которые надо сохранить.
+            app = root / "squashfs-root"
+            settings |= {**OWN, "RK_APPDIR": app, "APPDIR": app, "APPIMAGE": image, "ARGV0": image, "OWD": home}
         for name, value in settings.items():
             box += ["--setenv", name, str(value)]
         run = ["dbus-run-session", "--", "python3", "-I", "/app/gate.py", "--inside", str(root), args.scenario]
@@ -159,7 +179,9 @@ class Window:
     def start(self, proxy=True):
         """Без прокси у приложения нет никакой сети: в песочнице только lo."""
         extra = {"HTTPS_PROXY": f"http://127.0.0.1:{PROXY}"} if proxy else {}
-        self.app = subprocess.Popen(["/app/runekeeper"], env={**os.environ, **extra}, stdout=self.log, stderr=self.log)
+        app = os.environ.get("RK_APPDIR")
+        program = f"{app}/AppRun" if app else "/app/runekeeper"
+        self.app = subprocess.Popen([program], env={**os.environ, **extra}, stdout=self.log, stderr=self.log)
 
     def crash(self):
         self.app.send_signal(signal.SIGKILL)
@@ -463,6 +485,17 @@ class Gate:
         [save] = self.saves.glob("rk-*.sl2")
         return save
 
+    def child_env(self):
+        """Дочерний процесс получает среду человека, а не AppImage."""
+        app = os.environ.get("RK_APPDIR")
+        if not app:
+            return
+        env = dict(line.split("=", 1) for line in (self.ctl / "childenv").read_text().splitlines() if "=" in line)
+        leaked = {k: v for k, v in env.items() if app in v or k in INJECTED}
+        assert not leaked, f"в дочерний процесс попала среда AppImage: {leaked}"
+        assert {k: env.get(k) for k in OWN} == OWN and env["PATH"] == "/usr/bin", env
+        self.ok("AppImage: в среде дочернего процесса нет его путей, свои значения сохранены")
+
     def originals(self):
         now = tree(self.steam)
         changed = {k for k in self.before if now.get(k) != self.before[k]}
@@ -541,6 +574,7 @@ def scenario_gate(g):
     (g.ctl / "stop").unlink()
     win.click("Запустить игру")
     g.running()
+    g.child_env()
     argv = (g.ctl / "argv").read_text().split("\n")
     assert argv[0].endswith("/Steam/steam.sh") and argv[1:3] == ["-applaunch", "1245620"], argv
     g.stop()
@@ -731,6 +765,8 @@ def scenario_proxy(g, proton=False):
     win.click("Запустить игру")
     g.running()
     win.see("Временные файлы в папке игры")
+    if proton:
+        g.child_env()
     assert (g.ctl / "env").read_text().strip() == "dxgi=n,b warn"
     win.crash()
     win.start()
@@ -937,6 +973,7 @@ def scenario_outside(g):
     win.see("Играть")
     g.play(copy=True)
     g.running()
+    g.child_env()
     argv = (g.ctl / "argv").read_text().splitlines()
     assert argv[0] == str(runner) and argv[1].endswith("/win64/me3.exe"), argv
     assert "--steam-dir" not in argv and "--online=false" in argv
@@ -1714,4 +1751,5 @@ if __name__ == "__main__":
                             choices=["gate", "failures", "outside", "proton", "overhaul", "versions", "import", "safemode", "proxy", "ownproxy"])
         parser.add_argument("--me3", type=Path, required=True)
         parser.add_argument("--shots", type=Path)
+        parser.add_argument("--appimage", type=Path, help="гонять сценарий на настоящем AppImage вместо target/release")
         sys.exit(host(parser.parse_args()))

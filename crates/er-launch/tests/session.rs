@@ -73,6 +73,7 @@ echo "папка $PWD, аккаунт 76561198000012345"
 mode="$(cat "$ctl/mode")"
 case "$mode" in
   fail) echo "ошибка" >&2; exit 3 ;;
+  script) echo "Fatal Python error: Failed to import encodings module" >&2; exit 1 ;;
   exception) printf '\033]0;title\007\033[31m01ac:err:seh:NtRaiseException Unhandled exception code c0000409 flags 1\033[0m\n' >&2 ;;
   silent) exit 0 ;;
   hang) for ((i = 0; i < 1500; i++)); do [ -e "$ctl/stop" ] && exit 0; sleep 0.02; done; exit 0 ;;
@@ -524,6 +525,7 @@ async fn start_failures_are_explained() {
     let env = Env::new().await;
     for (mode, code, exit) in [
         ("fail", "LAUNCHER_FAILED", 3),
+        ("script", "RUNNER_SCRIPT_FAILED", 1),
         ("silent", "GAME_NOT_STARTED", 0),
     ] {
         env.set("mode", mode);
