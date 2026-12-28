@@ -17,7 +17,7 @@ use std::{
     fs::{self, File, TryLockError},
     io::{self, Write},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -804,17 +804,18 @@ impl Session {
         // Пока лаунчер ME3 может писать в файл, вывод остаётся на месте.
         if status.is_finished() {
             let redactor = self.redactor().await?;
-            if log::harvest(&self.launcher.workspace, &self.record, &redactor)
-                && self.record.game.is_some()
-            {
+            let seen = log::harvest(&self.launcher.workspace, &self.record, &redactor);
+            let cause = if seen.exception && self.record.game.is_some() {
+                Some("WINE_UNHANDLED_EXCEPTION")
+            } else if seen.script_crash && code == Some("LAUNCHER_FAILED") {
+                Some("RUNNER_SCRIPT_FAILED")
+            } else {
+                None
+            };
+            if let Some(cause) = cause {
                 return self
                     .launcher
-                    .finish(
-                        &mut self.record,
-                        Status::Failed,
-                        Some("WINE_UNHANDLED_EXCEPTION"),
-                        observe,
-                    )
+                    .finish(&mut self.record, Status::Failed, Some(cause), observe)
                     .await;
             }
         }
@@ -1025,7 +1026,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 fn spawn(plan: &SessionPlan, output: &Path) -> Result<Child> {
     let start = || -> io::Result<Child> {
         let out = log::create_raw(output)?;
-        let mut command = Command::new(&plan.program);
+        let mut command = er_platform::host_command(&plan.program);
         if plan.env_overrides.contains_key("STEAM_COMPAT_DATA_PATH") {
             // Чужой AppID и параметры другого префикса не должны влиять на Proton.
             for key in std::env::vars_os().map(|(k, _)| k) {

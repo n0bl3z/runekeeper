@@ -2,7 +2,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -982,7 +982,7 @@ fn check_engine(program: &Path) -> Result<()> {
             return Err(damaged(format!("нет файла {name}")));
         }
     }
-    let mut child = Command::new(program)
+    let mut child = er_platform::host_command(program)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

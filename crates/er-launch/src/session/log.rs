@@ -203,24 +203,37 @@ pub(super) fn game_exit(
     );
 }
 
+#[derive(Default)]
+pub(super) struct Seen {
+    pub exception: bool,
+    /// Скрипт Proton или umu (Python) упал сам.
+    pub script_crash: bool,
+}
+
+fn script_crash(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("Fatal Python error:") || line.starts_with("Traceback (most recent call last)")
+}
+
 /// Переносит обезличенный вывод ME3 в журнал и удаляет исходный файл.
-pub(super) fn harvest(workspace: &Workspace, session: &SessionRecord, redactor: &Redactor) -> bool {
+pub(super) fn harvest(workspace: &Workspace, session: &SessionRecord, redactor: &Redactor) -> Seen {
     let raw = raw_path(workspace, session);
     let Ok(mut file) = File::open(&raw) else {
-        return false;
+        return Seen::default();
     };
     let size = file.metadata().map_or(0, |m| m.len());
     let mut bytes = Vec::new();
     let _ = file.seek(SeekFrom::Start(size.saturating_sub(MAX_OUTPUT)));
     if file.take(MAX_OUTPUT).read_to_end(&mut bytes).is_err() {
-        return false;
+        return Seen::default();
     }
-    let mut exception = false;
+    let mut seen = Seen::default();
     let lines: Vec<Value> = String::from_utf8_lossy(&bytes)
         .lines()
         .map(plain_log)
         .map(|line| {
-            exception |= wine_exception(&line).is_some();
+            seen.exception |= wine_exception(&line).is_some();
+            seen.script_crash |= script_crash(&line);
             json!({"event": "me3", "line": redactor.clean(&line)})
         })
         .collect();
@@ -229,7 +242,7 @@ pub(super) fn harvest(workspace: &Workspace, session: &SessionRecord, redactor: 
     if let Some(dir) = raw.parent() {
         let _ = fs::remove_dir(dir);
     }
-    exception
+    seen
 }
 
 /// Удаляет старые журналы сессий, кроме последних `KEEP`.
