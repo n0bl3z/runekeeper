@@ -59,6 +59,7 @@ export interface Runtime {
   version: string;
   /** Папка prefix, если она выбрана. */
   runner?: string | null;
+  plainWine?: boolean;
   prefix?: string | null;
   proton?: { label: string; hasSaves: boolean; preferred: boolean; problem: string | null } | null;
   unavailable?: Record<Id, string>;
@@ -799,6 +800,13 @@ export interface SafeMode {
 }
 
 export interface SessionLog {
+  exit?: {
+    early: boolean;
+    exception: string | null;
+    launcherExit: number | null;
+    loaders: string[] | null;
+    recent: string[];
+  } | null;
   session: Session;
   /** Последние строки: состояние сессии или вывод ME3. Всего их total. */
   lines: {
@@ -983,7 +991,7 @@ export interface Backend {
   leaveSessionFiles(id: Id, digest: string): Promise<void>;
   /** Забыть настройки, которые плагины изменили в этом профиле. */
   resetProxySettings(profileId: Id): Promise<void>;
-  getSessionLog(profileId: Id): Promise<SessionLog | null>;
+  getSessionLog(profileId: Id, summaryOnly?: boolean): Promise<SessionLog | null>;
   listAccounts(profileId: Id): Promise<Accounts>;
   listBackups(): Promise<SaveBackup[]>;
   createBackup(profileId: Id, accountId: string): Promise<Id>;

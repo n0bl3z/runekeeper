@@ -951,6 +951,38 @@ def scenario_outside(g):
     g.finished()
     assert own.read_text() == "PROGRESS"
     assert (saves / "ER0000.sl2").read_text() == "WINE-ORIGINAL"
+
+    # Вторая игра закрывается с исключением Wine. Код запуска остаётся нулевым.
+    foreign = g.root / "manual/Game/winmm.dll"
+    write(foreign, "foreign")
+    game = g.ctl / "game.sh"
+    write(game, "printf '\\033[32mHost successfully attached\\033[0m\\n"
+          "01ac:err:seh:NtRaiseException Unhandled exception code c0000409 flags 1\\n' >&2\n"
+          + game.read_text())
+    (g.ctl / "stop").unlink()
+    win.click("Главная")
+    win.click("Играть")
+    win.see("DXVK и VKD3D-Proton")
+    win.see("даже при пустом профиле")
+    win.see("winmm.dll")
+    win.check("Всё равно запустить")
+    win.check("Я прочитал предупреждения")
+    win.click("Запустить игру")
+    g.running()
+    g.stop()
+    win.gone(g.LIVE)
+    win.see("Игра закрылась сразу после запуска")
+    win.see("0xC0000409")
+    win.see("Код выхода программы запуска — 0")
+    win.see("Host successfully attached")
+    win.see("загрузчики — winmm.dll")
+    win.shot("exception")
+    win.click("Показать лог")
+    win.see("Unhandled exception code c0000409")
+    assert "[32mHost" not in win.text()
+    win.keys("Escape")
+    assert foreign.read_text() == "foreign"
+    g.ok("исключение Wine при коде 0 видно на главной и в журнале, чужой загрузчик сохранён")
     assert tree(hidden) == g.before
     hidden.rename(g.steam)
     win.click("Сохранения")

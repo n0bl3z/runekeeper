@@ -126,6 +126,7 @@ impl From<Issue> for Check {
             "DISK_FULL" => &[FreeSpace, Retry],
             "GAME_RUNNING" | "GAME_STATE_UNKNOWN" | "SESSION_ACTIVE" => &[CloseGame, Retry],
             "SESSION_UNFINISHED" | "RECOVERY_REQUIRED" => &[RecoverSession],
+            "WINE_GRAPHICS_UNVERIFIED" => &[EditProfile],
             "GAME_START_TIMEOUT" | "LAST_SESSION_FAILED" => &[ViewLog, CreateSeparateProfile],
             "MISSING_DEPENDENCY" => &[InstallDependency, EditProfile],
             "PROXY_COLLISION"
@@ -597,6 +598,14 @@ fn check_support(
         }
         issues.push(reason);
     }
+    if runtime.kind == er_core::RuntimeKind::WineCustom && runtime.steam_dir.is_none() {
+        issues.push(warning(
+            "WINE_GRAPHICS_UNVERIFIED",
+            "Для отдельного Wine не подтверждены DXVK и VKD3D-Proton",
+            "Direct3D 12",
+            "Обычный Wine может не запустить игру. Выберите Proton в настройках профиля или проверьте графические библиотеки в этом префиксе",
+        ));
+    }
     if runtime.kind != er_core::RuntimeKind::SteamProton {
         return;
     }
@@ -726,9 +735,9 @@ fn check_game(game: &GameInstallation, vanilla: bool, issues: &mut Issues) -> Ve
         } else {
             warning(
                 "GAME_DIR_MODIFIED",
-                "В папке игры лежат посторонние DLL, игра загрузит их вместе с модами",
+                "В папке игры лежат посторонние DLL. Они могут загружаться вместе с ME3 даже при пустом профиле",
                 &names,
-                "Работа вместе с ME3 не проверена, генерация кадров может с ним конфликтовать. Файлы останутся без изменений, запуск с ними требует вашего согласия",
+                "Сравните запуск с чистой копией игры без этих загрузчиков. Runekeeper их не изменяет",
             )
         });
     }

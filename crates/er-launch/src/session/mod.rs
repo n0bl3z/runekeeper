@@ -5,6 +5,7 @@
 mod diagnostics;
 mod log;
 pub use diagnostics::{DiagnosticReport, DiagnosticService};
+pub use log::{plain_log, wine_exception};
 mod preflight;
 mod process;
 mod proxy;
@@ -322,6 +323,7 @@ impl Launcher {
             self.require_stopped(&game)?;
         }
         preflight::recheck_dlls(&game, &plan)?;
+        log::loaders(&self.workspace, record, &plan);
         let child = spawn(&plan, &log::raw_path(&self.workspace, record))?;
         Ok((game, child))
     }
@@ -673,6 +675,7 @@ impl Session {
         let before = self.record.launch_age();
         let mut launcher_gone: Option<Instant> = None;
         let mut game_gone: Option<Instant> = None;
+        let mut running_since = None;
         loop {
             tokio::time::sleep(timing.poll).await;
             if launcher_gone.is_none() && !self.launcher_alive() {
@@ -683,6 +686,7 @@ impl Session {
                 if let Some(game) = seen.owned.first() {
                     self.record.game = Some(game.clone());
                     self.record.status = Status::Running;
+                    running_since = Some(Instant::now());
                     self.launcher.save(&self.record, observe).await?;
                     continue;
                 }
@@ -721,6 +725,13 @@ impl Session {
                         .is_some()
                 {
                     continue;
+                }
+                if let (Some(start), Some(stop)) = (running_since, game_gone) {
+                    log::game_exit(
+                        &self.launcher.workspace,
+                        &self.record,
+                        stop.duration_since(start),
+                    );
                 }
                 self.clean(observe).await?;
                 return Ok(self.record);
@@ -788,7 +799,19 @@ impl Session {
         // Пока лаунчер ME3 может писать в файл, вывод остаётся на месте.
         if status.is_finished() {
             let redactor = self.redactor().await?;
-            log::harvest(&self.launcher.workspace, &self.record, &redactor);
+            if log::harvest(&self.launcher.workspace, &self.record, &redactor)
+                && self.record.game.is_some()
+            {
+                return self
+                    .launcher
+                    .finish(
+                        &mut self.record,
+                        Status::Failed,
+                        Some("WINE_UNHANDLED_EXCEPTION"),
+                        observe,
+                    )
+                    .await;
+            }
         }
         self.launcher
             .finish(&mut self.record, status, code, observe)

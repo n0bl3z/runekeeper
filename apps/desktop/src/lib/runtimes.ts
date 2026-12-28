@@ -3,14 +3,16 @@ import type { Runtime } from './api/types';
 /** У Steam конкретный Proton выбирается по свойствам игры, в ручном режиме — здесь. */
 export function ready(runtimes: Runtime[], installationId: string) {
   const seen = new Set<string>();
-  return runtimes.filter((r) => {
-    if (r.unavailable?.[installationId] || ['missing', 'unsupported'].includes(r.status))
-      return false;
-    if (r.kind !== 'steam_proton' || !r.prefix) return true;
-    if (seen.has(r.prefix)) return false;
-    seen.add(r.prefix);
-    return true;
-  });
+  return runtimes
+    .filter((r) => {
+      if (r.unavailable?.[installationId] || ['missing', 'unsupported'].includes(r.status))
+        return false;
+      if (r.kind !== 'steam_proton' || !r.prefix) return true;
+      if (seen.has(r.prefix)) return false;
+      seen.add(r.prefix);
+      return true;
+    })
+    .sort((a, b) => Number(!!a.plainWine) - Number(!!b.plainWine));
 }
 
 export function protonGroups(runtimes: Runtime[]) {

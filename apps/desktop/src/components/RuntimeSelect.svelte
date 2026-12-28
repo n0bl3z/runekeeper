@@ -8,6 +8,7 @@
 
   let { installationId, value = $bindable() }: { installationId: string; value: string } = $props();
   const options = $derived(ready(app.runtimes, installationId));
+  const plainWine = $derived(options.find((r) => r.id === value)?.plainWine);
   const manual = $derived(
     app.installations.find((i) => i.id === installationId)?.source === 'manual',
   );
@@ -30,7 +31,8 @@
     <p class="small muted">{manual ? t.welcome.chooseReady : t.settings.noRuntimes}</p>
   {/if}
   {#if manual}
-    <details open={!options.length}>
+    {#if plainWine}<p class="small">{t.welcome.wineWarning}</p>{/if}
+    <details open={!options.length || plainWine}>
       <summary>{t.welcome.runtimeTitle}</summary>
       <ProtonSetup onchoose={(id) => (value = id)} />
       <WineSetup onchoose={(id) => (value = id)} />
