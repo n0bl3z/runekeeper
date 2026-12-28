@@ -472,6 +472,7 @@ pub(in crate::session) async fn deploy(
         absorbed: BTreeSet::new(),
         inodes: vec![None; plan.files.len()],
         operation: Operation::Stage(0),
+        moved: None,
     };
     for folder in missing {
         let (up, name) = parent(&dir, &folder).map_err(|_| changed(&folder))?;
@@ -509,8 +510,8 @@ pub(in crate::session) async fn deploy(
         }
         j.save(db, id, Operation::Stage(index)).await?;
         let saved = match file.base {
-            Some(_) => {
-                let found = db.proxy_settings_contents(profile, file.owner, &file.name);
+            Some(base) => {
+                let found = db.proxy_settings_contents(profile, file.owner, &file.name, base);
                 Some(found.await?.ok_or_else(|| changed(&file.name))?)
             }
             None => None,
@@ -578,9 +579,16 @@ fn folder_changed(path: &Path) -> Error {
 
 /// Папка из журнала. Номер раздела меняется между загрузками, а путь — при переносе библиотеки,
 /// поэтому узнаём её по inode, а файлы — по метке сессии.
-fn folder(j: &Journal, game: &GameInstallation) -> Result<(File, PathBuf)> {
+/// `others` — папки других установок: перенесённая библиотека без ссылки заводит новую.
+fn folder(
+    j: &Journal,
+    id: Uuid,
+    game: &GameInstallation,
+    others: &[GameInstallation],
+) -> Result<(File, PathBuf)> {
     let mut failure = None;
-    for path in [&game.game_root, &j.root] {
+    let known = [&game.game_root, &j.root];
+    for path in known.into_iter().chain(others.iter().map(|g| &g.game_root)) {
         if !path.is_absolute() {
             continue;
         }
@@ -589,14 +597,23 @@ fn folder(j: &Journal, game: &GameInstallation) -> Result<(File, PathBuf)> {
             Ok(dir) => {
                 let dir = File::from(dir);
                 let meta = dir.metadata().map_err(io_error)?;
-                if meta.ino() == j.identity.1
-                    && (meta.dev() == j.identity.0 || !lost_files(&dir, j)?)
-                {
+                // Прежний путь, тот же inode и игра на месте: файлы мог убрать сам человек.
+                let same = || -> Result<bool> {
+                    Ok(meta.dev() == j.identity.0
+                        || !lost_files(&dir, j, id)?
+                        || known.contains(&path)
+                            && matches!(lookup(&dir, "eldenring.exe"), Ok(Some(_))))
+                };
+                if meta.ino() == j.identity.1 && same()? {
                     return Ok((dir, path.clone()));
                 }
-                failure.get_or_insert_with(|| folder_changed(path));
+                if known.contains(&path) {
+                    failure.get_or_insert_with(|| folder_changed(path));
+                }
             }
             Err(rustix::io::Errno::NOENT) => {}
+            // Чужая установка, которую не открыть, не мешает ответу о нашей.
+            Err(_) if !known.contains(&path) => {}
             Err(e) => {
                 failure.get_or_insert_with(|| io_error(e));
             }
@@ -613,14 +630,19 @@ fn folder(j: &Journal, game: &GameInstallation) -> Result<(File, PathBuf)> {
 }
 
 /// На другом разделе не нашлось ни одного нашего файла: inode мог совпасть случайно.
-fn lost_files(dir: &File, j: &Journal) -> Result<bool> {
+fn lost_files(dir: &File, j: &Journal, id: Uuid) -> Result<bool> {
     let mut expected = false;
     for (index, file) in j.files.iter().enumerate() {
         if j.inodes.get(index).copied().flatten().is_none() || j.removed.contains(&index) {
             continue;
         }
         expected = true;
-        if !matches!(lookup(dir, &file.name), Ok(None)) {
+        // Уборка могла прерваться после переименования во временное имя.
+        let temp = quarantine(&file.name, index, id).1;
+        if [&file.name, &temp]
+            .into_iter()
+            .any(|name| !matches!(lookup(dir, name), Ok(None)))
+        {
             return Ok(false);
         }
     }
@@ -791,7 +813,19 @@ pub(in crate::session) async fn restore(
     if j.files.len() != j.inodes.len() {
         return Err(super::damaged("files / inodes"));
     }
-    let (dir, _) = folder(&j, game)?;
+    let (dir, path) = folder(&j, id, game, &db.installations().await?)?;
+    // Папка под другой установкой: сначала называем её, убираем только по повторной команде.
+    if path != game.game_root && path != j.root && j.moved.as_ref() != Some(&path) {
+        j.moved = Some(path.clone());
+        db.record_proxy(id, &serde_json::to_string(&j).map_err(invalid)?)
+            .await?;
+        return Err(Error::new(
+            "PROXY_GAME_MOVED",
+            "Папка игры переехала, временные файлы лежат на новом месте",
+            path.display(),
+            "Проверьте путь и повторите восстановление: Runekeeper уберёт свои файлы оттуда",
+        ));
+    }
     disown_unpublished(&dir, &mut j, id);
     let mut work = Cleanup {
         db,
@@ -853,7 +887,7 @@ pub(in crate::session) async fn inspect(
     };
     let journal = read(db, id).await.ok().flatten();
     if let Some(mut j) = journal.filter(|j| j.files.len() == j.inodes.len()) {
-        let found = folder(&j, game);
+        let found = folder(&j, id, game, &db.installations().await?);
         report.state = match &found {
             Ok(_) => FolderState::Found,
             Err(e) if e.code == "PROXY_GAME_MISSING" => FolderState::Missing,

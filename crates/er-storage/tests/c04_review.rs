@@ -84,7 +84,7 @@ async fn old_database(dir: &Path, without: &[&str]) -> (PathBuf, Uuid) {
 #[tokio::test]
 async fn migration_keeps_data_and_guards_the_journal() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, id) = old_database(dir.path(), &["0008", "0009", "0010", "0011"]).await;
+    let (path, id) = old_database(dir.path(), &["0008", "0009", "0010", "0011", "0012"]).await;
     let db = Storage::open(&path).await.unwrap();
     assert!(dir.path().join("db.before-0008.bak").is_file());
     assert_eq!(db.profiles().await.unwrap().len(), 1);
@@ -114,7 +114,10 @@ async fn migration_keeps_data_and_guards_the_journal() {
 /// R9. База открывалась сборкой, где 0009 уже была, а 0008 ещё нет.
 #[tokio::test]
 async fn r9_late_0008_erases_the_journal() {
-    for without in [&["0008", "0010", "0011"][..], &["0008", "0011"]] {
+    for without in [
+        &["0008", "0010", "0011", "0012"][..],
+        &["0008", "0011", "0012"],
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (path, id) = old_database(dir.path(), without).await;
         let mut old = raw(&path).await;
@@ -158,7 +161,7 @@ async fn r9_late_0008_erases_the_journal() {
 #[tokio::test]
 async fn night_build_database_is_upgraded() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, id) = old_database(dir.path(), &["0009", "0010", "0011"]).await;
+    let (path, id) = old_database(dir.path(), &["0009", "0010", "0011", "0012"]).await;
     let db = Storage::open(&path).await.unwrap();
     assert!(dir.path().join("db.before-0009.bak").is_file());
     db.record_proxy(id, "{}").await.unwrap();

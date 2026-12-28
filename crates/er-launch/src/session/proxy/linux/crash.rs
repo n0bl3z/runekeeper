@@ -124,8 +124,12 @@ fn abort_everywhere(config_removed: bool, settings: bool) -> usize {
                     // Сессия закрыта, значит, изменённые настройки уже в хранилище.
                     let profile = db.profiles().await.unwrap()[0].id;
                     assert_eq!(db.proxy_settings(profile).await.unwrap().len(), 2, "{n}");
+                    let rows = db.proxy_settings(profile).await.unwrap();
                     for name in ["new.ini", "fx/sub/a.fx"] {
-                        let saved = db.proxy_settings_contents(profile, OWNER_ID, name).await;
+                        let base = rows.iter().find(|s| s.name == name).unwrap().base;
+                        let saved = db
+                            .proxy_settings_contents(profile, OWNER_ID, name, base)
+                            .await;
                         assert_eq!(saved.unwrap().unwrap(), b"tuned", "{n}");
                     }
                 }

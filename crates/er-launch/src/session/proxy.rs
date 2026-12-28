@@ -243,6 +243,9 @@ struct Journal {
     #[serde(default)]
     absorbed: BTreeSet<usize>,
     operation: Operation,
+    /// Новое место папки, уже названное человеку.
+    #[serde(default)]
+    moved: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]

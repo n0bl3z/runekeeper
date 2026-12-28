@@ -82,13 +82,16 @@ impl Storage {
         profile_id: Uuid,
         owner: Uuid,
         name: &str,
+        base: Sha256,
     ) -> Result<Option<Vec<u8>>> {
         sqlx::query_scalar(
-            "SELECT contents FROM proxy_settings WHERE profile_id = ? AND owner = ? AND name = ?",
+            "SELECT contents FROM proxy_settings
+             WHERE profile_id = ? AND owner = ? AND name = ? AND base = ?",
         )
         .bind(profile_id)
         .bind(owner)
         .bind(name)
+        .bind(base.to_string())
         .fetch_optional(&self.pool)
         .await
         .map_err(db_error)
