@@ -56,6 +56,7 @@ pub struct RuntimeView {
     pub kind: &'static str,
     pub name: String,
     pub version: Option<String>,
+    pub runner: Option<String>,
     pub prefix: Option<String>,
     pub status: &'static str,
 }

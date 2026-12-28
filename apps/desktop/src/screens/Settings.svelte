@@ -1,4 +1,5 @@
 <script lang="ts">
+  import WineSetup from '../components/WineSetup.svelte';
   import type { Component, Snippet } from 'svelte';
   import { untrack } from 'svelte';
   import Badge from '../components/Badge.svelte';
@@ -87,11 +88,13 @@
           </Button>
         </div>
         <h3>{t.settings.runtimes}</h3>
+        <WineSetup />
         {#each app.runtimes as r (r.id)}
           <div class="line row">
             <Monitor size={20} class="muted" />
             <div class="grow">
               <strong>{r.name} {r.version}</strong>
+              {#if r.kind === 'wine_custom' && r.runner}<code class="muted">{r.runner}</code>{/if}
               {#if r.prefix}<code class="muted">{r.prefix}</code>{/if}
             </div>
             <Badge tone={tone(r.status)}>{t.support[r.status]}</Badge>

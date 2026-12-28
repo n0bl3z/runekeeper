@@ -1,4 +1,5 @@
 <script lang="ts">
+  import WineSetup from '../components/WineSetup.svelte';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
@@ -130,11 +131,18 @@
           </Button>
         </div>
       {:else if step === 'runtime'}
+        <WineSetup onchoose={(id) => (runtimeId = id)} />
         {#each app.runtimes as r (r.id)}
           {@render choice(
             'runtime',
             r,
-            [r.version, r.prefix && t.welcome.prefix(r.prefix)].filter(Boolean).join('. '),
+            [
+              r.version,
+              r.kind === 'wine_custom' && r.runner,
+              r.prefix && t.welcome.prefix(r.prefix),
+            ]
+              .filter(Boolean)
+              .join('. '),
             runtimeId === r.id,
             (id) => (runtimeId = id),
           )}

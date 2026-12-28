@@ -120,6 +120,11 @@ if let Some(input) = ready.input { let plan = input.plan()?; } // иначе п�
 - `Discovery::assess(game, runtime)` возвращает состояние пары и причины. Замечания везде имеют тип `er_core::Error`, различать по `code`.
 - `prefix_path` — папка с `drive_c` (для Proton `compatdata/<id>/pfx`), `runner_path` — скрипт `proton` или файл `wine`, `game_root` — папка с `eldenring.exe`.
 
+## C02 — Wine
+
+- `configure_wine` в commands.rs получает оба пути через системные диалоги, проверяет пару через `er_platform::check_wine` и возвращает ID среды. Выбор в мастере или на главной привязывает её к профилю. Список путей доступен в настройках.
+- `LaunchInput::plan` формирует аргументы Windows ME3 и WINEPREFIX. `session/preflight.rs` сверяет три хеша, `session/mod.rs` передаёт окружение дочернему процессу. Поиск сейва использует выбранный prefix. [Проверки](testing/C02.md).
+
 ## Сохранения: `er-launch::saves`
 
 - `SaveManager::new(&workspace, &db, launcher.game_guard())` (или `with_sync_checker`). `GameGuard` отвечает `Running` и тогда, когда лаунчер ещё только запускает игру.

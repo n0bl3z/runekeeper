@@ -243,7 +243,27 @@ impl Core {
     /// Аккаунт, который пользователь выбрал при прошлом запуске этого профиля.
     pub(crate) async fn last_account(&self, profile_id: Uuid) -> Result<Option<String>> {
         let sessions = self.db.sessions(profile_id).await?;
-        Ok(sessions.into_iter().find_map(|s| s.account_ref))
+        let Some(last) = sessions.into_iter().find(|s| s.account_ref.is_some()) else {
+            return Ok(None);
+        };
+        let profile = self.db.profile(profile_id).await?;
+        if last.installation_id != profile.installation_id {
+            return Ok(None);
+        }
+        let Some(snapshot) = self
+            .db
+            .snapshots(profile_id)
+            .await?
+            .into_iter()
+            .find(|s| Some(s.id) == last.snapshot_id)
+        else {
+            return Ok(None);
+        };
+        Ok(last.account_ref.filter(|_| {
+            snapshot
+                .manifest()
+                .is_ok_and(|m| m.profile.runtime_id == profile.runtime_id)
+        }))
     }
 
     pub async fn start_session(&self, request: &LaunchRequest, emit: Emit) -> Result<SessionView> {

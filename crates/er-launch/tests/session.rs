@@ -441,6 +441,54 @@ async fn launcher_exit_is_not_game_exit() {
 }
 
 #[tokio::test]
+async fn wine_checks_windows_hash_and_never_uses_steam_save_or_runs_runner_during_preflight() {
+    let env = Env::new().await;
+    let root = &env.fx.root;
+    let runner = root.join("wine");
+    let prefix = root.join("custom prefix");
+    platform::write(&runner, "#!/bin/sh\ntouch \"$WINEPREFIX/started\"\n");
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
+    platform::write(prefix.join("system.reg"), "#arch=win64\n");
+    platform::write(prefix.join("user.reg"), "");
+    // Даже одноимённый пользователь с таким же аккаунтом не должен унаследовать выбор Steam.
+    platform::write(
+        prefix
+            .join("drive_c/users/steamuser/AppData/Roaming/EldenRing")
+            .join(STEAM_ID)
+            .join("ER0000.sl2"),
+        "OTHER",
+    );
+    fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+    symlink("../drive_c", prefix.join("dosdevices/c:")).unwrap();
+    symlink("/", prefix.join("dosdevices/z:")).unwrap();
+    let rt = er_platform::wine_runner(&runner)
+        .unwrap()
+        .runtime(Some(&er_platform::wine_prefix(&prefix).unwrap()))
+        .unwrap();
+    env.db.save_runtime(&rt).await.unwrap();
+    env.db
+        .edit_profile(env.profile.id, |p| {
+            p.runtime_id = rt.id;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let check = env.check(&env.profile).await;
+    let codes = check
+        .checks
+        .iter()
+        .map(|c| c.issue.error.code)
+        .collect::<Vec<_>>();
+    assert!(codes.contains(&"ENGINE_DAMAGED"), "{codes:?}");
+    assert!(codes.contains(&"ACCOUNT_NOT_FOUND"), "{codes:?}");
+    assert!(!codes.contains(&"STEAM_NOT_RUNNING"));
+    assert!(!codes.contains(&"LAUNCH_NOT_SUPPORTED"));
+    assert!(check.plan.is_none());
+    assert!(!prefix.join("started").exists());
+    assert!(!env.own_save().exists());
+}
+
+#[tokio::test]
 async fn start_failures_are_explained() {
     let env = Env::new().await;
     for (mode, code, exit) in [
@@ -957,6 +1005,24 @@ async fn preflight_reports_every_problem_with_actions() {
     assert_eq!(env.blockers(&ok).await, ["MOD_FILES_DAMAGED"]);
     platform::write(&on_disk, "full");
     env.plan(&env.profile).await;
+
+    let unknown = env.game.game_root.join("Unknown.Dll");
+    fs::write(&unknown, "foreign").unwrap();
+    let result = env.check(&env.profile).await;
+    assert!(result.plan.is_some());
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| c.issue.error.code == "GAME_UNKNOWN_DLL"
+                && c.issue.error.detail == "Unknown.Dll")
+    );
+    assert_eq!(
+        env.blockers(&env.request(&env.vanilla)).await,
+        ["GAME_UNKNOWN_DLL"]
+    );
+    assert_eq!(fs::read(&unknown).unwrap(), b"foreign");
+    fs::remove_file(unknown).unwrap();
 
     // Посторонняя DLL опасна и для Vanilla.
     let dll = env.game.game_root.join("DInput8.dll");

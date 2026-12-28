@@ -36,6 +36,10 @@ pub struct LaunchInput {
 struct Installation {
     runtime: RuntimeKind,
     steam_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
     exe: String,
 }
 
@@ -123,7 +127,7 @@ fn validate_path(path: &str, field: &'static str) -> Result<()> {
 }
 
 impl Profile {
-    fn render(&self, savefile: &str) -> Result<String> {
+    fn render(&mut self, savefile: &str, wine: bool) -> Result<String> {
         let mut ids = HashSet::new();
         for package in &self.packages {
             validate_path(&package.path, "packages.path")?;
@@ -150,6 +154,16 @@ impl Profile {
             }
         }
 
+        if wine {
+            for path in self
+                .packages
+                .iter_mut()
+                .map(|p| &mut p.path)
+                .chain(&mut self.natives)
+            {
+                *path = wine_path(path)?;
+            }
+        }
         toml::to_string(&Me3Profile {
             version: "v1",
             savefile,
@@ -199,6 +213,22 @@ fn ordered<'a>(sources: impl Iterator<Item = (Option<&'a str>, &'a str)>) -> Vec
         .collect()
 }
 
+/// Z: сверяется с корнем Linux при проверке префикса. В TOML допустимы прямые слеши.
+fn wine_path(path: &str) -> Result<String> {
+    validate_path(path, "wine")?;
+    if path.contains([':', '*', '?', '"', '<', '>', '|'])
+        || path.split('/').any(|p| p.ends_with([' ', '.']))
+    {
+        return Err(Error::new(
+            "INVALID_PATH",
+            "Путь несовместим с Windows",
+            path,
+            "Выберите путь без специальных знаков Windows",
+        ));
+    }
+    Ok(format!("Z:{path}"))
+}
+
 /// Только подготовка плана. Метод запуска намеренно отсутствует.
 pub struct TestBackend;
 
@@ -217,13 +247,13 @@ impl TestBackend {
 }
 
 impl LaunchInput {
-    /// План ME3 v0.14.0 для Linux Steam + Proton. Ничего не пишет и не запускает.
+    /// План ME3 v0.14.0 для Linux Steam + Proton или Wine. Ничего не пишет и не запускает.
     pub fn plan(self) -> Result<LaunchPlan> {
         let Self {
             data_dir,
             engine_dir,
             installation,
-            profile,
+            mut profile,
         } = self;
         if profile.me3_version != ME3_VERSION {
             return Err(Error::new(
@@ -244,17 +274,19 @@ impl LaunchInput {
         let Installation {
             runtime,
             steam_dir,
+            runner,
+            prefix,
             exe,
         } = installation;
-        let Some(steam_dir) = steam_dir.filter(|_| runtime == RuntimeKind::SteamProton) else {
-            return Err(Error::new(
+        let wine = runtime == RuntimeKind::WineCustom;
+        let unsupported = || {
+            Error::new(
                 "RUNTIME_UNSUPPORTED",
-                "Для Linux ME3 требуется Steam с Proton",
+                "Неполные параметры среды запуска",
                 runtime.as_str(),
-                "Выберите steam_proton и укажите steam_dir",
-            ));
+                "Укажите Steam с Proton или Wine с префиксом",
+            )
         };
-        validate_path(&steam_dir, "steam_dir")?;
         validate_path(&exe, "exe")?;
         validate_path(&data_dir, "data_dir")?;
         if basename(&exe) != "eldenring.exe" {
@@ -273,29 +305,60 @@ impl LaunchInput {
         let cwd = format!("{data_dir}/profiles/{}/generated", profile.id);
         let profile_path = format!("{cwd}/profile.me3");
         let savefile = format!("rk-{}.sl2", profile.id.simple());
-        let profile_toml = profile.render(&savefile)?;
+        let profile_toml = profile.render(&savefile, wine)?;
+        let mut env_overrides = BTreeMap::new();
+        let (program, mut argv) = match (runtime, steam_dir) {
+            (RuntimeKind::WineCustom, None) => {
+                let runner = runner.ok_or_else(unsupported)?;
+                let prefix = prefix.ok_or_else(unsupported)?;
+                validate_path(&runner, "runner")?;
+                validate_path(&prefix, "prefix")?;
+                env_overrides.insert("WINEPREFIX".into(), prefix);
+                (
+                    runner,
+                    vec![
+                        format!("{bin}/win64/me3.exe"),
+                        "--crash-reporting=false".into(),
+                    ],
+                )
+            }
+            (RuntimeKind::SteamProton, Some(dir)) => {
+                validate_path(&dir, "steam_dir")?;
+                (
+                    format!("{bin}/me3"),
+                    vec![
+                        "--crash-reporting=false".into(),
+                        "--steam-dir".into(),
+                        dir,
+                        "--windows-binaries-dir".into(),
+                        format!("{bin}/win64"),
+                    ],
+                )
+            }
+            _ => return Err(unsupported()),
+        };
+        let path = |p: &str| if wine { wine_path(p) } else { Ok(p.to_owned()) };
+        argv.extend([
+            "launch".into(),
+            "--game".into(),
+            "eldenring".into(),
+            "--exe".into(),
+            path(&exe)?,
+            "--profile".into(),
+            path(&profile_path)?,
+            "--online=false".into(),
+        ]);
+        if wine {
+            argv.push("--skip-steam-init=true".into());
+        }
         Ok(LaunchPlan {
             backend: "test-dry-run",
             runtime,
             me3_version: profile.me3_version,
-            program: format!("{bin}/me3"),
-            argv: vec![
-                "--crash-reporting=false".into(),
-                "--steam-dir".into(),
-                steam_dir,
-                "--windows-binaries-dir".into(),
-                format!("{bin}/win64"),
-                "launch".into(),
-                "--game".into(),
-                "eldenring".into(),
-                "--exe".into(),
-                exe,
-                "--profile".into(),
-                profile_path.clone(),
-                "--online=false".into(),
-            ],
+            program,
+            argv,
             cwd,
-            env_overrides: BTreeMap::new(),
+            env_overrides,
             profile_path,
             profile_toml,
             savefile,

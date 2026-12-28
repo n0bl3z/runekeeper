@@ -148,6 +148,8 @@ pub async fn prepare_launch(
                 runtime: runtime.kind,
                 steam_dir: runtime.steam_dir.as_deref().map(text).transpose()?,
                 exe: text(&game.exe_path)?,
+                runner: runtime.runner_path.as_deref().map(text).transpose()?,
+                prefix: runtime.prefix_path.as_deref().map(text).transpose()?,
             },
             profile: InputProfile {
                 id: profile.id,
@@ -301,12 +303,22 @@ fn check(
         ));
         return errors;
     }
-    if !runtime.is_some_and(|r| r.kind == RuntimeKind::SteamProton && r.steam_dir.is_some()) {
+    if runtime.is_some_and(|r| r.kind == RuntimeKind::WindowsNative) {
+        errors.push(Error::new("LAUNCH_NOT_SUPPORTED","Запуск на Windows пока недоступен",
+            "ME3 принимает явный путь, но наблюдение за процессом и резервирование сейва здесь не проверены",
+            "Можно проверить папку игры и собрать профиль"));
+    } else if !runtime.is_some_and(|r| {
+        (r.kind == RuntimeKind::SteamProton && r.steam_dir.is_some())
+            || (r.kind == RuntimeKind::WineCustom
+                && r.steam_dir.is_none()
+                && r.runner_path.is_some()
+                && r.prefix_path.is_some())
+    }) {
         errors.push(Error::new(
             "RUNTIME_UNSUPPORTED",
-            "План запуска готов только для Steam с Proton в Linux",
+            "Для запуска нужны Steam с Proton или настроенный Wine на Linux",
             runtime.map_or("среда не найдена", |r| r.kind.as_str()),
-            "Выберите в профиле среду Steam Proton",
+            "Проверьте среду запуска в профиле",
         ));
     }
     let engine_error = match engine {

@@ -231,9 +231,12 @@ mod imp {
         source: &dyn ProcessSource,
         profile_path: &Path,
     ) -> Option<ProcessStamp> {
+        let wine = format!("Z:{}", profile_path.display());
         processes(source).ok()?.into_iter().find_map(|(pid, args)| {
             let ours = args.iter().any(|a| a == "launch")
-                && args.iter().any(|a| Path::new(a) == profile_path);
+                && args
+                    .iter()
+                    .any(|a| Path::new(a) == profile_path || a.replace('\\', "/") == wine);
             ours.then(|| stamp(pid)).flatten()
         })
     }

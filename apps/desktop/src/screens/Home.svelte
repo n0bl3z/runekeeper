@@ -1,4 +1,5 @@
 <script lang="ts">
+  import WineSetup from '../components/WineSetup.svelte';
   import Badge from '../components/Badge.svelte';
   import Button from '../components/Button.svelte';
   import Cover from '../components/Cover.svelte';
@@ -50,7 +51,7 @@
   /** Установку уже занимает сессия, возможно, другого профиля. */
   const session = $derived(app.sessions.find((s) => s.installationId === profile?.installationId));
   const failure = $derived(app.failure?.profileId === profile?.id ? app.failure : null);
-  /** Причины, которые не исправить в приложении: установка не из обычного Steam. */
+  /** Для запуска нужна другая среда. */
   const unsupported = ['LAUNCH_NOT_SUPPORTED', 'STEAM_GAME_REQUIRED', 'RUNTIME_UNSUPPORTED'];
 
   const load = async (id: Id, onprogress: OnProgress) => {
@@ -93,7 +94,9 @@
               <h2 class="clamp" title={profile.name}>{profile.name}</h2>
               <p>
                 Elden Ring {installation?.gameVersion ?? ''} · ME3 {engine} · {runtime?.name ??
-                  t.common.unknown}
+                  t.common.unknown}{runtime?.kind === 'wine_custom'
+                  ? ' · ' + t.support[runtime.status]
+                  : ''}
               </p>
               <div class="row wrap">
                 {#if session}
@@ -121,6 +124,9 @@
             </div>
           </section>
 
+          {#if installation?.source === 'manual' && !session && (runtime?.kind !== 'wine_custom' || runtime.status !== 'experimental') && app.can('wine') && app.info?.platform === 'Linux'}
+            <div class="card wine"><WineSetup profileId={profile.id} /></div>
+          {/if}
           {#if failure}
             <Notice tone="blocker">
               <div class="row spread">
@@ -299,6 +305,10 @@
 {#if creating}<ProfileDialog onclose={() => (creating = false)} />{/if}
 
 <style>
+  .wine {
+    padding: 14px 20px;
+  }
+
   .hero {
     position: relative;
     display: flex;

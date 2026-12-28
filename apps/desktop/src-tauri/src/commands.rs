@@ -76,6 +76,7 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         discover_installations,
         add_manual_installation,
         list_runtimes,
+        configure_wine,
         validate_runtime,
         list_profiles,
         create_profile,
@@ -177,6 +178,7 @@ async fn get_app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo> {
         features: &[
             "install",
             "filePicker",
+            "wine",
             "launch",
             "saves",
             "engine",
@@ -229,6 +231,37 @@ async fn add_manual_installation<R: Runtime>(
         Some(path) => core.add_installation(path).await.map(Some),
         None => Ok(None),
     }
+}
+
+/// WebView не может прислать путь к произвольной программе.
+#[tauri::command]
+async fn configure_wine<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+) -> Result<Option<Uuid>> {
+    let Some(runner) = ask(&window, |dialog, done| {
+        dialog
+            .set_title("Выберите wine или wine64 из доверенной сборки")
+            .pick_file(done)
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
+    let Some(prefix) = ask(&window, |dialog, done| {
+        dialog
+            .set_title("Выберите префикс игры с папкой drive_c")
+            .pick_folder(done)
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
+    let core = app.core().await?;
+    let runtime =
+        er_platform::wine_runner(&runner)?.runtime(Some(&er_platform::wine_prefix(&prefix)?))?;
+    er_platform::check_wine(&runtime)?;
+    core.save_wine(runtime).await.map(Some)
 }
 
 #[tauri::command]

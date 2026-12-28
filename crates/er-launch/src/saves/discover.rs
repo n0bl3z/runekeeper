@@ -236,7 +236,7 @@ fn resolve_elden_ring_roots(
             };
             Ok(vec![("windows-appdata".to_owned(), er_dir)])
         }
-        SaveLocation::Prefix(prefix) => {
+        SaveLocation::Prefix(prefix) | SaveLocation::WinePrefix(prefix) => {
             validate_abs_path(prefix, "prefix_path")?;
             let Some(drive_c) = find_child_dir_ci(prefix, "drive_c", warnings) else {
                 return Err(Error::new(
@@ -292,7 +292,13 @@ fn resolve_elden_ring_roots(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                roots.push((format!("prefix-user:{user_name}"), er_dir));
+                let scope = if matches!(location, SaveLocation::WinePrefix(_)) {
+                    let id = er_core::Sha256::of(prefix.as_os_str().as_encoded_bytes());
+                    format!("wine:{id}:{user_name}")
+                } else {
+                    format!("prefix-user:{user_name}")
+                };
+                roots.push((scope, er_dir));
             }
             Ok(roots)
         }
