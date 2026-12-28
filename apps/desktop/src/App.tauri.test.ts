@@ -155,9 +155,11 @@ beforeEach(async () => {
     { shouldMockEvents: true },
   );
 });
-afterEach(() => {
+afterEach(async () => {
   if (app) void svelte.unmount(app);
   app = undefined;
+  // Начатые чтения отписываются от событий: IPC им ещё нужен.
+  await new Promise((done) => setTimeout(done, 20));
   clearMocks();
 });
 
@@ -1789,15 +1791,56 @@ test('игру закрывают с подтверждением, отсчёт 
   await show('hung', at + 600);
   await see(t.session.hung);
   expect(document.querySelector('[role="timer"]')!.textContent).toMatch(/через (600|599) с/);
+  // Кнопки ждут, пока не закончится прошлое действие.
+  await vi.waitFor(() => expect(button(t.session.keep).disabled).toBe(false));
   button(t.session.keep).click();
   await vi.waitFor(() => expect(sent('keep_session')).toEqual([['keep_session', { id: 's1' }]]));
 
   commands.list_sessions = () => [];
-  const checks = sent('analyze_profile').length;
   await emit('session/state', session('completed', { errorCode: 'CLOSED_BY_LAUNCHER' }));
   await see(t.session.codes.CLOSED_BY_LAUNCHER!);
-  // Главная перечитывает профиль. Иначе проверка дошла бы до конца уже без подменённого IPC.
-  await vi.waitFor(() => expect(sent('analyze_profile').length).toBeGreaterThan(checks));
-  await new Promise((done) => setTimeout(done));
   expect(text()).not.toContain(t.home.lastFailed);
+});
+
+test('диалог закрытия исчезает, когда игра уже закрывается сама', async () => {
+  commands.list_sessions = () => [session('running')];
+  open();
+  await see(t.session.live('Основной'));
+  button(t.session.close).click();
+  await see(t.session.closeBody);
+  commands.list_sessions = () => [session('cleaning')];
+  await emit('session/state', session('cleaning'));
+  await vi.waitFor(() => expect(text()).not.toContain(t.session.closeBody));
+});
+
+test('игру, которую запустил Steam, окно закрыть не предлагает и объясняет почему', async () => {
+  const list = commands.list_profiles!;
+  commands.list_profiles = (args) => {
+    const all = list(args) as { profiles: object[] };
+    return { ...all, profiles: all.profiles.map((p) => ({ ...p, separateSave: false })) };
+  };
+  commands.list_sessions = () => [session('running')];
+  open();
+  await see(t.session.bySteam);
+  expect(button(t.session.close)).toBeUndefined();
+});
+
+test('из восстановления можно закрыть ME3, который мешает завершить сессию', async () => {
+  const stuck = session('recovery_required', {
+    errorCode: 'LAUNCHER_STILL_RUNNING',
+    needsRecovery: true,
+  });
+  commands.list_sessions = () => [stuck];
+  commands.close_session = () => null;
+  commands.recover_session = () => ({ finished: [], issues: [] });
+  open();
+  await see(t.session.codes.LAUNCHER_STILL_RUNNING!);
+  button(t.recovery.closeMe3).click();
+  await see(t.recovery.closeMe3Body);
+  const names = () => calls.map(([cmd]) => cmd);
+  expect(names()).not.toContain('close_session');
+  const confirm = [...document.querySelectorAll<HTMLButtonElement>('dialog button')];
+  confirm.find((b) => b.textContent?.trim() === t.recovery.closeMe3)!.click();
+  await vi.waitFor(() => expect(names()).toContain('recover_session'));
+  expect(names().indexOf('close_session')).toBeLessThan(names().indexOf('recover_session'));
 });

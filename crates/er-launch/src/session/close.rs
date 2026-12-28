@@ -1,11 +1,11 @@
 //! Закрытие игры и признак зависания при выходе.
 use std::time::{Duration, Instant};
 
-use er_core::now;
+use er_core::{ProfileMode, now};
 use er_storage::{CloseState, Closing};
 
 use super::{
-    process::{find_launchers, in_prefix, signal},
+    process::{find_me3, signal},
     window::WindowWatch,
     *,
 };
@@ -71,12 +71,28 @@ impl Launcher {
         self.auto_close.store(true, Ordering::Relaxed);
     }
 
-    /// Просит закрыть игру этой сессии. Закрывает её тот процесс, который ведёт сессию.
+    /// Просит закрыть игру этой сессии. Закрывает её тот процесс, который ведёт сессию, а у
+    /// сессии, которой нужно восстановление, — следующий `recover`.
     pub async fn close_game(&self, id: Uuid) -> Result<()> {
         let record = self.db.session(id).await?;
+        if self.is_vanilla(&record).await? {
+            return Err(Error::new(
+                "CLOSE_UNPROVEN",
+                "Эту игру запускает Steam: доказать, что она относится к сессии, нельзя, поэтому Runekeeper её не закроет",
+                id,
+                "Закройте Elden Ring в самой игре или через Steam",
+            ));
+        }
+        let lost = record.status == Status::RecoveryRequired;
         // Без ведущего просьба пролежала бы до восстановления и сработала неожиданно.
-        if self.is_busy(record.installation_id)? && self.db.request_close(id).await? {
-            return Ok(());
+        if (lost || self.is_busy(record.installation_id)?) && self.db.request_close(id).await? {
+            if lost || self.is_busy(record.installation_id)? {
+                return Ok(());
+            }
+            // Ведущий пропал, пока писалась просьба.
+            self.db
+                .move_close(id, Some(CloseState::Requested), None)
+                .await?;
         }
         Err(Error::new(
             "SESSION_NOT_RUNNING",
@@ -92,10 +108,12 @@ impl Launcher {
             state: CloseState::Kept,
             at: now(),
         };
+        // Отсчёт мог только что сняться сам. Просьба человека остаётся в силе и тогда.
         let done = self
             .db
             .move_close(id, Some(CloseState::Hung), Some(kept))
-            .await?;
+            .await?
+            || self.db.move_close(id, None, Some(kept)).await?;
         if !done
             && let Some(Closing {
                 state: CloseState::Requested,
@@ -110,6 +128,29 @@ impl Launcher {
             ));
         }
         Ok(())
+    }
+}
+
+impl Launcher {
+    /// Обычную игру запускает Steam, метки сессии у неё нет.
+    pub(super) async fn is_vanilla(&self, record: &SessionRecord) -> Result<bool> {
+        Ok(self.db.profile(record.profile_id).await?.mode == ProfileMode::Vanilla)
+    }
+
+    /// Живые процессы ME3 этой сессии: наш дочерний процесс и всё с её меткой.
+    pub(super) async fn me3_left(&self, record: &SessionRecord) -> Result<Vec<ProcessStamp>> {
+        // Там дочерний процесс — сам Steam.
+        if self.is_vanilla(record).await? {
+            return Ok(Vec::new());
+        }
+        let (processes, id) = (self.processes.clone(), record.id);
+        let child = record.launcher.clone();
+        blocking(move || {
+            let mut found = find_me3(processes.as_ref(), id);
+            found.extend(child.filter(|c| is_alive(c) && !found.contains(c)));
+            Ok(found)
+        })
+        .await
     }
 }
 
@@ -129,47 +170,8 @@ impl Session {
         Ok(())
     }
 
-    /// Игра этой сессии: записанный процесс или его преемник в том же prefix. Остальные найденные
-    /// не трогаем, даже если они из той же папки.
-    pub(super) async fn own_games(&self, seen: &Scan) -> Result<Vec<ProcessStamp>> {
-        let profile = self.launcher.db.profile(self.record.profile_id).await?;
-        let prefix = self.runtime(&profile).await?.and_then(|r| r.prefix_path);
-        let recorded = self.record.game.as_ref();
-        let mut found = seen.owned.clone();
-        found.extend(
-            recorded
-                .filter(|g| is_alive(g) && !found.contains(g))
-                .cloned(),
-        );
-        found.retain(
-            |game| match prefix.as_deref().and_then(|p| in_prefix(game.pid, p)) {
-                Some(same) => same,
-                None => recorded == Some(game),
-            },
-        );
-        Ok(found)
-    }
-
-    /// Живые процессы ME3 этой сессии. Steam и wineserver сюда не попадают.
-    pub(super) async fn launchers(&self) -> Result<Vec<ProcessStamp>> {
-        let launcher = &self.launcher;
-        let profile = launcher.db.profile(self.record.profile_id).await?;
-        let engines = launcher.db.engine_versions().await?;
-        let engine = engines
-            .into_iter()
-            .find(|e| Some(e.id) == profile.engine_version_id)
-            .map(|e| e.path);
-        let prefix = self.runtime(&profile).await?.and_then(|r| r.prefix_path);
-        let path = launcher
-            .workspace
-            .profile_dir(profile.id)
-            .join("generated/profile.me3");
-        let processes = launcher.processes.clone();
-        blocking(move || {
-            let engine = engine.as_deref().zip(prefix.as_deref());
-            Ok(find_launchers(processes.as_ref(), &path, engine))
-        })
-        .await
+    pub(super) async fn me3_left(&self) -> Result<Vec<ProcessStamp>> {
+        self.launcher.me3_left(&self.record).await
     }
 
     /// Окно игры было и исчезло, а процесс жив: отсчёт, затем закрытие.
@@ -177,9 +179,10 @@ impl Session {
         let Some(game) = &self.record.game else {
             return Ok(());
         };
-        // Процессов несколько: окно может принадлежать другому. Мелькнувший не считается: копия игры
-        // между fork и exec недолго видна под её именем.
-        let crowded = if seen.uncertain || !seen.owned.iter().eq([game]) {
+        // Игра не доказанно наша, или процессов несколько и окно может принадлежать другому.
+        // Мелькнувший не считается: копия игры между fork и exec недолго видна под её именем.
+        let alone = seen.ours.iter().eq([game]) && seen.owned.len() == 1;
+        let crowded = if seen.uncertain || !alone {
             hang.crowded.get_or_insert_with(Instant::now).elapsed() >= self.launcher.timing.settle
         } else {
             hang.crowded = None;

@@ -19,10 +19,24 @@
       ? app.safeModes.filter((s) => !app.sessionOf(s.copyProfileId))
       : [],
   );
+  /** Обычную игру запускает Steam: доказать, что она наша, нельзя, поэтому закрывает её человек. */
+  const vanilla = (s: Session) =>
+    app.profiles.find((p) => p.id === s.profileId)?.separateSave === false;
+  const closable = (s: Session) =>
+    !s.needsRecovery &&
+    ['starting', 'running'].includes(s.status) &&
+    s.closing?.state !== 'requested' &&
+    !vanilla(s);
+  let working = $state(false);
+  async function act(change: () => Promise<void>) {
+    working = true;
+    await app.act(change);
+    working = false;
+  }
   let confirming = $state<Session | null>(null);
   /** Пока шло подтверждение, игра могла закрыться сама. */
-  const asked = $derived(shown.find((s) => s.id === confirming?.id && !s.needsRecovery));
-  const close = (session: Session) => void app.act(() => backend.closeSession(session.id));
+  const asked = $derived(shown.find((s) => s.id === confirming?.id && closable(s)));
+  const close = (session: Session) => void act(() => backend.closeSession(session.id));
 
   let now = $state(Date.now());
   const counting = $derived(shown.some((s) => s.closing?.state === 'hung'));
@@ -54,10 +68,14 @@
             <span role="timer">{t.session.hungIn(left(session.closing.at))}</span>
           </p>
           <div class="row actions">
-            <Button small onclick={() => void app.act(() => backend.keepSession(session.id))}>
+            <Button
+              small
+              disabled={working}
+              onclick={() => void act(() => backend.keepSession(session.id))}
+            >
               {t.session.keep}
             </Button>
-            <Button small variant="danger" onclick={() => close(session)}>
+            <Button small variant="danger" disabled={working} onclick={() => close(session)}>
               {t.session.closeNow}
             </Button>
           </div>
@@ -77,9 +95,15 @@
                 : t.session.status[session.status]}.
             </strong>
             {app.checkOf(session.profileId) ? t.safe.live(name) : t.session.live(name)}
+            {#if vanilla(session)}{t.session.bySteam}{/if}
           </p>
-          {#if ['starting', 'running'].includes(session.status) && !closing}
-            <Button small variant="danger" onclick={() => (confirming = session)}>
+          {#if closable(session)}
+            <Button
+              small
+              variant="danger"
+              disabled={working}
+              onclick={() => (confirming = session)}
+            >
               {t.session.close}
             </Button>
           {/if}

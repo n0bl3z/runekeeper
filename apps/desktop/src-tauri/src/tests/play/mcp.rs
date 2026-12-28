@@ -658,3 +658,47 @@ async fn window_closes_the_game_started_by_the_agent() {
     let end = window.db.session(id).await.unwrap();
     assert_eq!(end.error_code.as_deref(), Some(er_launch::CLOSED));
 }
+
+/// Обычную игру запускает Steam: чья она, не доказать, поэтому плана закрытия нет.
+#[tokio::test]
+async fn vanilla_game_is_not_offered_for_closing() {
+    let env = Env::new().await;
+    let agent = Agent::new(&env, level(AgentLevel::Launch)).await;
+    let mut request = env.request(env.vanilla);
+    request.confirm_first_copy = false;
+    let id = env
+        .core
+        .start_session(&request, env.emit())
+        .await
+        .unwrap()
+        .id;
+    let plan = agent
+        .plan(json!({ "kind": "close_game", "session_id": id }))
+        .await;
+    assert_eq!(
+        (&plan["blocked"], &plan["plan_id"]),
+        (&json!(true), &Value::Null)
+    );
+    assert!(
+        plan["consequences"][0].as_str().unwrap().contains("Steam"),
+        "{plan}"
+    );
+    assert_eq!(
+        agent.window.close_session(id).await.unwrap_err().code,
+        "CLOSE_UNPROVEN"
+    );
+    for _ in 0..500 {
+        if agent.window.sessions().await.unwrap()[0].status.as_str() == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    env.stop();
+    for _ in 0..500 {
+        if agent.window.sessions().await.unwrap().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("обычная сессия не завершилась");
+}

@@ -85,21 +85,23 @@ mod imp {
         // Контейнер Steam может дать игре свой номер дисплея, поэтому пробуем и наш.
         let mut displays: Vec<OsString> = env_of(game.pid, "DISPLAY").into_iter().collect();
         displays.extend(std::env::var_os("DISPLAY").filter(|own| !displays.contains(own)));
-        let mut screens: Vec<Screen> = Vec::new();
+        let mut screens: Vec<Option<Screen>> = displays.iter().map(|_| None).collect();
         let mut track = Track::Unknown;
         while let Some(shared) = shared.upgrade()
             && is_alive(game)
         {
-            if screens.is_empty() {
-                let names = displays.iter().filter_map(|name| name.to_str());
-                screens = names.filter_map(Screen::connect).collect();
+            // Дисплей игры (gamescope, контейнер) может подняться позже нашего.
+            for (screen, name) in screens.iter_mut().zip(&displays) {
+                if screen.is_none() {
+                    *screen = name.to_str().and_then(Screen::connect);
+                }
             }
-            let found: Option<Vec<Vec<bool>>> =
-                screens.iter().map(|s| s.windows(game.pid).ok()).collect();
-            let found = found.filter(|_| !screens.is_empty());
+            let live = screens.iter().flatten();
+            let found: Option<Vec<Vec<bool>>> = live.map(|s| s.windows(game.pid).ok()).collect();
             if found.is_none() {
-                screens.clear();
+                screens.fill_with(|| None);
             }
+            let found = found.filter(|_| screens.iter().any(Option::is_some));
             let now = Instant::now();
             track = track.next(found.map(|all| all.concat()).as_deref(), now);
             *shared.lock().unwrap_or_else(PoisonError::into_inner) = (track, now);

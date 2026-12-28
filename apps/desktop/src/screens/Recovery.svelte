@@ -33,9 +33,16 @@
       ? t.session.unwatched
       : (t.session.codes[errorCode] ?? t.session.otherCode(errorCode));
 
-  async function recover() {
+  /** ME3 этой сессии мешает её завершить. Просьбу выполняет восстановление. */
+  const stuck = ['LAUNCHER_STILL_RUNNING', 'GAME_START_TIMEOUT', 'GAME_CLOSE_FAILED'];
+  let closing = $state.raw<Session | null>(null);
+
+  async function recover(close?: Session) {
     working = true;
-    const result = await app.act(() => backend.recoverSession());
+    const result = await app.act(async () => {
+      if (close) await backend.closeSession(close.id);
+      return backend.recoverSession();
+    });
     working = false;
     if (!result) return;
     issues = result.value.issues;
@@ -79,12 +86,17 @@
         <p class="muted">{t.recovery.body}</p>
       {/if}
       <div class="row wrap">
-        <Button variant="primary" icon={RefreshCw} disabled={working} onclick={recover}>
+        <Button variant="primary" icon={RefreshCw} disabled={working} onclick={() => recover()}>
           {t.recovery.retry}
         </Button>
         <Button icon={FileText} feature="logs" onclick={() => (app.logOf = session.profileId)}>
           {t.doctor.log}
         </Button>
+        {#if stuck.includes(session.errorCode ?? '') && app.profiles.find((p) => p.id === session.profileId)?.separateSave !== false}
+          <Button variant="danger" disabled={working} onclick={() => (closing = session)}>
+            {t.recovery.closeMe3}
+          </Button>
+        {/if}
         {#if dismissable(session)}
           <Button variant="danger" disabled={working} onclick={() => (dismissing = session)}>
             {t.recovery.dismiss}
@@ -102,6 +114,17 @@
     <Notice tone="blocker">{issueText(issue).title(issue.subject)}. {issueText(issue).fix}</Notice>
   {/each}
 </div>
+
+{#if closing}
+  {const session = $derived(closing)}
+  <Confirm
+    title={`${t.recovery.closeMe3}?`}
+    body={t.recovery.closeMe3Body}
+    action={t.recovery.closeMe3}
+    onconfirm={() => void recover(session)}
+    onclose={() => (closing = null)}
+  />
+{/if}
 
 {#if dismissing}
   {const session = $derived(dismissing)}

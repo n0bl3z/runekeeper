@@ -5,8 +5,13 @@ use std::{io, path::Path, sync::Arc};
 
 use er_core::{GameInstallation, Result};
 use er_storage::{ProcessStamp, Workspace};
+use uuid::Uuid;
 
 use crate::saves::{GameProcessChecker, GameProcessState};
+
+/// Переменная с номером сессии у всего, что запустил лаунчер. По ней отличаем свою игру от той же
+/// игры, открытой из Steam: папка и prefix у них общие.
+pub(crate) const SESSION_ENV: &str = "RUNEKEEPER_SESSION";
 
 /// Источник списка PID, среди которых ищутся игра, ME3 и Steam.
 /// По умолчанию на Linux читает `/proc`; подмена нужна для изоляции тестов от чужих процессов.
@@ -42,6 +47,8 @@ impl ProcessSource for SystemProcesses {
 pub(crate) struct Scan {
     /// Точно эта установка.
     pub owned: Vec<ProcessStamp>,
+    /// Из них доказанно запущены этой сессией. Сигналы получают только они.
+    pub ours: Vec<ProcessStamp>,
     /// Игра запущена, но из другой папки.
     pub foreign: bool,
     /// Имя совпало, а принадлежность прочитать не удалось, или список процессов недоступен.
@@ -60,6 +67,7 @@ impl GameProcessChecker for ProcessChecker {
             self.processes.as_ref(),
             &installation.game_root,
             &installation.exe_path,
+            None,
         );
         Ok(if !scan.owned.is_empty() {
             GameProcessState::Running
@@ -103,7 +111,7 @@ fn is_game_name(argv0: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::{ffi::OsString, fs, io, os::unix::ffi::OsStringExt, path::PathBuf};
+    use std::{ffi::OsString, fs, io, os::unix::ffi::OsStringExt};
 
     use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
@@ -116,15 +124,25 @@ mod imp {
             .to_owned()
     }
 
-    /// Время старта в тактах. `None`, если процесса нет или он уже завершился (зомби).
-    fn start_of(pid: u32) -> Option<u64> {
+    /// Поле `/proc/PID/stat` после имени и состояния. `None`, если процесса нет или он уже
+    /// завершился (зомби).
+    fn stat_field(pid: u32, index: usize) -> Option<u64> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // Имя процесса в скобках само может содержать пробелы и скобки.
         let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
         if matches!(fields.next()?, "Z" | "X") {
             return None;
         }
-        fields.nth(18)?.parse().ok()
+        fields.nth(index)?.parse().ok()
+    }
+
+    /// Время старта в тактах.
+    fn start_of(pid: u32) -> Option<u64> {
+        stat_field(pid, 18)
+    }
+
+    fn parent_of(pid: u32) -> Option<u32> {
+        stat_field(pid, 0)?.try_into().ok()
     }
 
     pub(crate) fn stamp(pid: u32) -> Option<ProcessStamp> {
@@ -136,7 +154,10 @@ mod imp {
     }
 
     pub(crate) fn is_alive(stamp: &ProcessStamp) -> bool {
-        start_of(stamp.pid) == Some(stamp.start) && boot_id() == stamp.boot_id
+        // Пустой номер загрузки значит, что его не прочитали: совпадение ничего не доказывает.
+        start_of(stamp.pid) == Some(stamp.start)
+            && !stamp.boot_id.is_empty()
+            && boot_id() == stamp.boot_id
     }
 
     /// Сигнал только этому процессу. `false`, если его уже нет или послать не удалось.
@@ -157,13 +178,32 @@ mod imp {
             .map(|value| OsString::from_vec(value.to_vec()))
     }
 
-    /// Работает ли процесс в этом prefix. `None`, если по его среде не понять.
-    pub(crate) fn in_prefix(pid: u32, prefix: &Path) -> Option<bool> {
-        let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
-        let theirs = env_of(pid, "WINEPREFIX")
-            .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from(env_of(pid, "STEAM_COMPAT_DATA_PATH")?).join("pfx")))?;
-        Some(real(theirs) == real(prefix.to_path_buf()))
+    fn argv0(pid: u32) -> String {
+        let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let first = raw.split(|byte| *byte == 0).next().unwrap_or_default();
+        String::from_utf8_lossy(first).into_owned()
+    }
+
+    fn is_steam(argv0: &str) -> bool {
+        argv0.rsplit('/').next() == Some("steam")
+    }
+
+    /// Процесс доказанно запущен этой сессией. Метку наследуют все потомки, в том числе после
+    /// отрыва от родителя в Proton, Wine и контейнере Steam. Среда не прочиталась — не доказано.
+    fn in_session(pid: u32, session: Uuid) -> bool {
+        let marked = |pid| env_of(pid, SESSION_ENV).is_some_and(|v| *v == *session.to_string());
+        if !marked(pid) {
+            return false;
+        }
+        // ME3 мог сам запустить Steam. Игру, которую человек потом открыл из него, метка не касается.
+        let mut parent = parent_of(pid);
+        while let Some(pid) = parent.filter(|pid| *pid > 1) {
+            if is_steam(&argv0(pid)) && marked(pid) {
+                return false;
+            }
+            parent = parent_of(pid);
+        }
+        true
     }
 
     fn processes(source: &dyn ProcessSource) -> io::Result<Vec<(u32, Vec<String>)>> {
@@ -228,7 +268,12 @@ mod imp {
         }
     }
 
-    pub(crate) fn scan(source: &dyn ProcessSource, root: &Path, exe: &Path) -> Scan {
+    pub(crate) fn scan(
+        source: &dyn ProcessSource,
+        root: &Path,
+        exe: &Path,
+        session: Option<Uuid>,
+    ) -> Scan {
         let mut result = Scan::default();
         let Ok(processes) = processes(source) else {
             result.uncertain = true;
@@ -243,11 +288,21 @@ mod imp {
             if !named {
                 continue;
             }
-            let owner = owner(pid, argv0, &real, exe);
+            let ours = session.is_some_and(|id| in_session(pid, id));
+            let owner = if ours {
+                Owner::Ours
+            } else {
+                owner(pid, argv0, &real, exe)
+            };
             // Процесс мог завершиться, пока читались его файлы.
             let Some(stamp) = stamp(pid) else { continue };
             match owner {
-                Owner::Ours => result.owned.push(stamp),
+                Owner::Ours => {
+                    if ours {
+                        result.ours.push(stamp.clone());
+                    }
+                    result.owned.push(stamp);
+                }
                 Owner::Other => result.foreign = true,
                 Owner::Unknown => result.uncertain = true,
             }
@@ -255,46 +310,28 @@ mod imp {
         result
     }
 
-    /// Процессы ME3, запущенные с этим профилем. Нужны, если PID не успел попасть в журнал, и при
-    /// закрытии игры. С `engine` (папка ME3 и prefix) ищутся и его программы внутри Wine: профиля
-    /// в их аргументах нет, поэтому prefix должен совпасть точно.
-    pub(crate) fn find_launchers(
-        source: &dyn ProcessSource,
-        profile_path: &Path,
-        engine: Option<(&Path, &Path)>,
-    ) -> Vec<ProcessStamp> {
-        let linux = |arg: &str| PathBuf::from(arg.trim_start_matches("Z:").replace('\\', "/"));
-        let ours = |pid: u32, args: &[String]| {
-            let paths: Vec<PathBuf> = args.iter().map(|a| linux(a)).collect();
-            let with_profile = args.iter().any(|a| a == "launch")
-                && args
-                    .iter()
-                    .zip(&paths)
-                    .any(|(raw, path)| Path::new(raw) == profile_path || path == profile_path);
-            with_profile
-                || engine.is_some_and(|(dir, prefix)| {
-                    paths.iter().any(|path| {
-                        path.starts_with(dir)
-                            && path
-                                .file_name()
-                                .is_some_and(|name| name.to_string_lossy().starts_with("me3"))
-                    }) && in_prefix(pid, prefix) == Some(true)
-                })
+    /// Процессы ME3 этой сессии: сам лаунчер, Proton с ним в аргументах и его программы в Wine.
+    pub(crate) fn find_me3(source: &dyn ProcessSource, session: Uuid) -> Vec<ProcessStamp> {
+        let is_me3 = |arg: &String| {
+            let name = arg.rsplit(['/', '\\']).next().unwrap_or_default();
+            name.to_lowercase().starts_with("me3")
         };
         processes(source)
             .unwrap_or_default()
             .into_iter()
-            .filter(|(pid, args)| ours(*pid, args))
+            .filter(|(pid, args)| {
+                !args.first().is_some_and(|a| is_game_name(a))
+                    && args.iter().any(is_me3)
+                    && in_session(*pid, session)
+            })
             .filter_map(|(pid, _)| stamp(pid))
             .collect()
     }
 
     pub(crate) fn steam_is_running(source: &dyn ProcessSource) -> bool {
         processes(source).is_ok_and(|all| {
-            all.iter().any(|(_, args)| {
-                args.first()
-                    .is_some_and(|a| a.rsplit('/').next() == Some("steam"))
-            })
+            all.iter()
+                .any(|(_, args)| args.first().is_some_and(|a| is_steam(a)))
         })
     }
 }
@@ -315,11 +352,12 @@ mod imp {
         false
     }
 
-    pub(crate) fn in_prefix(_pid: u32, _prefix: &Path) -> Option<bool> {
-        None
-    }
-
-    pub(crate) fn scan(source: &dyn ProcessSource, _root: &Path, _exe: &Path) -> Scan {
+    pub(crate) fn scan(
+        source: &dyn ProcessSource,
+        _root: &Path,
+        _exe: &Path,
+        _session: Option<Uuid>,
+    ) -> Scan {
         // Опознать процесс здесь нечем: «игра закрыта» только при пустом списке из подменённого
         // источника. `SystemProcesses` вне Linux отдаёт ошибку, то есть «неизвестно».
         Scan {
@@ -328,11 +366,7 @@ mod imp {
         }
     }
 
-    pub(crate) fn find_launchers(
-        _source: &dyn ProcessSource,
-        _profile_path: &Path,
-        _engine: Option<(&Path, &Path)>,
-    ) -> Vec<ProcessStamp> {
+    pub(crate) fn find_me3(_source: &dyn ProcessSource, _session: Uuid) -> Vec<ProcessStamp> {
         Vec::new()
     }
 
@@ -343,7 +377,7 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 pub(crate) use imp::env_of;
-pub(crate) use imp::{find_launchers, in_prefix, is_alive, scan, signal, stamp, steam_is_running};
+pub(crate) use imp::{find_me3, is_alive, scan, signal, stamp, steam_is_running};
 
 #[cfg(test)]
 mod tests {
@@ -366,6 +400,40 @@ mod tests {
             "",
         ] {
             assert!(!is_game_name(name), "{name}");
+        }
+    }
+
+    /// ME3 сам запустил Steam, и тот унаследовал метку. Игра, открытая из такого Steam, не наша.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn game_under_a_marked_steam_is_not_ours() {
+        use super::*;
+        use std::{os::unix::process::CommandExt, process::Command};
+        let id = Uuid::new_v4();
+        for (parent, expected) in [("/opt/steam", false), ("/opt/me3", true)] {
+            let mut tree = Command::new("/bin/bash")
+                .arg0(parent)
+                .args(["-c", "(exec -a eldenring.exe sleep 30) & wait"])
+                .env(SESSION_ENV, id.to_string())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let children = format!("/proc/{0}/task/{0}/children", tree.id());
+            let children = std::fs::read_to_string(children).unwrap();
+            let child: u32 = children.trim().parse().unwrap();
+            #[derive(Debug)]
+            struct One(u32);
+            impl ProcessSource for One {
+                fn pids(&self) -> io::Result<Vec<u32>> {
+                    Ok(vec![self.0])
+                }
+            }
+            let root = Path::new("/нет");
+            let found = scan(&One(child), root, root, Some(id));
+            let ours = stamp(child).unwrap();
+            assert!(signal(&ours, true));
+            tree.wait().unwrap();
+            assert_eq!(!found.ours.is_empty(), expected, "{parent}");
         }
     }
 }

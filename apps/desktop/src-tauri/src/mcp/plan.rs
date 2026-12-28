@@ -2,7 +2,7 @@
 //! Перед выполнением всё собирается заново: другой отпечаток означает, что номер устарел.
 use std::sync::Arc;
 
-use er_core::{Error, Result, Sha256, now, search::Verdict};
+use er_core::{Error, ProfileMode, Result, Sha256, now, search::Verdict};
 use er_launch::LaunchRequest;
 use er_storage::{AGENT_PLAN_TTL, AgentRequest, SessionStatus};
 use schemars::JsonSchema;
@@ -330,14 +330,21 @@ async fn prepare(core: &Core, action: &Action) -> Result<Prepared> {
                 .into_iter()
                 .find(|s| s.id == *session_id)
                 .ok_or_else(|| not_found("Сессия не найдена", *session_id))?;
-            let name = core.db.profile(session.profile_id).await?.name;
+            let profile = core.db.profile(session.profile_id).await?;
+            let vanilla = profile.mode == ProfileMode::Vanilla;
+            let name = profile.name;
             let mut found = Prepared::new(
                 format!("Закрыть игру с профилем «{name}»"),
                 vec!["Затем будет сделана копия сохранения, а временные файлы убраны".into()],
             );
             found.consents = vec!["Игра закроется, несохранённый прогресс пропадёт".into()];
             found.human_only = true;
-            found.blocked = session.needs_recovery
+            if vanilla {
+                let text = "Игру запускает Steam: Runekeeper не может доказать, что она относится к этой сессии, и не закроет её";
+                found.consequences = vec![text.into()];
+            }
+            found.blocked = vanilla
+                || session.needs_recovery
                 || !matches!(
                     session.status,
                     SessionStatus::Starting | SessionStatus::Running

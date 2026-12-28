@@ -693,12 +693,16 @@ async fn failure_before_start_is_recovered_at_once() {
 /// Переменная человека доходит до ME3 вместе с правилом рецепта: проверка в отдельном процессе.
 #[test]
 fn user_environment_reaches_the_child() {
-    let status = Command::new(std::env::current_exe().unwrap())
+    let done = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "c04_review::ok_child_environment"])
         .env("WINEDLLOVERRIDES", "foo=b;bar=n")
-        .stdout(std::process::Stdio::null())
-        .status();
-    assert!(status.unwrap().success());
+        .output()
+        .unwrap();
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stdout)
+    );
 }
 
 /// ME3 завис после игры: файлы не убираются из-под него, причина названа верно.

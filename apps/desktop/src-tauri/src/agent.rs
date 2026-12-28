@@ -25,13 +25,8 @@ pub struct AgentState {
 
 /// Путь для терминала: внутри AppImage исполняемый файл лежит во временной папке.
 fn program() -> String {
-    let path = std::env::var_os("APPIMAGE")
-        .map(Into::into)
-        .or_else(|| std::env::current_exe().ok());
-    path.map_or_else(
-        || "runekeeper".into(),
-        |p: std::path::PathBuf| p.display().to_string(),
-    )
+    let path = er_platform::own_appimage().or_else(|| std::env::current_exe().ok());
+    path.map_or_else(|| "runekeeper".into(), |p| p.display().to_string())
 }
 
 fn quoted(path: &str) -> String {

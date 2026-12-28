@@ -168,7 +168,7 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 | `preflight(request)` | `launcher.preflight` | `Preflight { checks, plan }`; запуск возможен, только если `plan` не `null` |
 | `start_session(request)` | `launcher.start`, затем `wait` в фоне | `SessionRecord` из `session.record()`; ошибка — первая блокирующая причина |
 | `get_session(id)`, история профиля | `db.session(id)`, `db.sessions(profile_id)` | `SessionRecord` |
-| `close_session(id)`, `keep_session(id)` | `launcher.close_game`, `launcher.keep_game` | просит закрыть игру; останавливает отсчёт у зависшей. Отказы: `SESSION_NOT_RUNNING`, `CLOSE_STARTED` |
+| `close_session(id)`, `keep_session(id)` | `launcher.close_game`, `launcher.keep_game` | просит закрыть игру; останавливает отсчёт у зависшей. В `recovery_required` просьбу выполняет следующий `recover_session`. Отказы: `SESSION_NOT_RUNNING`, `CLOSE_UNPROVEN` (обычная игра через Steam), `CLOSE_STARTED` |
 | `dismiss_session(id)` | `launcher.dismiss` | закрывает сессию без копии сейва; только после явного подтверждения |
 | выбор аккаунта | `SaveManager::discover` | `account_ref` каждого кандидата |
 
@@ -341,7 +341,8 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 Правила и причины — в [DECISIONS](DECISIONS.md#закрытие-игры-2026-12-29).
 
 - **Данные.** `SessionRecord.closing: null | { state, at }`, `state` — `hung`, `kept`, `requested`. Меняют только `Storage::request_close` и `Storage::move_close`.
-- **Ход.** `Session::wait` каждый опрос читает просьбу (`read_closing`), `Closer::press` шлёт сигналы, `own_games` и `launchers` выбирают цели, `watch_hang` ведёт отсчёт. Сроки — в `Timing`.
+- **Ход.** `Session::wait` каждый опрос читает просьбу (`read_closing`), `Closer::press` шлёт сигналы, цели — `Scan::ours` и `me3_left`, `watch_hang` ведёт отсчёт. Сроки — в `Timing`.
+- **Принадлежность** — метка `SESSION_ENV`: ставит `spawn`, проверяет `process::in_session`. Без неё процесс только наблюдается. `Launcher::release` не даёт завершить сессию при живых процессах с меткой.
 - **Сигнал** — `process::signal`: pidfd, сверка `ProcessStamp`, отправка.
 - **Окно игры** — `window.rs`: отдельный поток, правило переходов в `Track::next`. Включает наблюдение `Launcher::allow_auto_close` из `get_app_info`; сервер MCP его не вызывает.
 - **Интерфейс** — `SessionNotice.svelte`, над любым экраном. Демо: `?demo=session`, `?demo=hung`.

@@ -189,7 +189,7 @@ impl Storage {
         let done = sqlx::query(
             "UPDATE launch_sessions SET close_state = 'requested',
                 close_at = CASE close_state WHEN 'requested' THEN close_at ELSE ? END
-             WHERE id = ? AND status IN ('starting', 'running')",
+             WHERE id = ? AND status IN ('starting', 'running', 'recovery_required')",
         )
         .bind(er_core::now())
         .bind(id)

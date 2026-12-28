@@ -32,7 +32,7 @@ use er_launch::{
 };
 use er_platform::{Discovery, refresh};
 use er_storage::{
-    Locations, ProcessStamp, SaveOrigin, SessionRecord, SessionStatus as Status, Storage, Workspace,
+    Locations, SaveOrigin, SessionRecord, SessionStatus as Status, Storage, Workspace,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -101,8 +101,11 @@ fn fake() -> &'static Path {
     static FILE: OnceLock<PathBuf> = OnceLock::new();
     FILE.get_or_init(|| {
         let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-me3");
-        fs::write(&path, FAKE).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        // Часть тестов запускает этот же файл ещё раз: готовый скрипт могут исполнять соседи.
+        if !fs::read(&path).is_ok_and(|old| old == FAKE.as_bytes()) {
+            fs::write(&path, FAKE).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         path
     })
 }
@@ -879,14 +882,11 @@ async fn hopeless_session_can_be_dismissed() {
 async fn another_game_after_a_crash_is_ambiguous() {
     let env = Env::new().await;
     crash(&env, "running", 1);
-    let mut left = env.db.unfinished_sessions().await.unwrap().remove(0);
-    left.game = Some(ProcessStamp {
-        start: 1,
-        ..left.game.unwrap()
-    });
-    env.db.update_session(&left).await.unwrap();
-    assert_eq!(unresolved(env.recover().await), "GAME_RUNNING_UNCONFIRMED");
     env.stop();
+    env.wait_for(GameProcessState::NotRunning);
+    let other = close::stranger(&env, env.runtime.prefix_path.clone());
+    assert_eq!(unresolved(env.recover().await), "GAME_RUNNING_UNCONFIRMED");
+    drop(other);
     env.wait_for(GameProcessState::NotRunning);
     assert_eq!(finished(env.recover().await).status, Status::Completed);
     env.assert_clean().await;

@@ -36,17 +36,43 @@ fn alive(pid: u32) -> bool {
         .is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X']))
 }
 
-/// Посторонний процесс, который выглядит как игра из той же папки, но работает в другом prefix.
-fn stranger(env: &Env) -> ChildGuard {
-    let child = Command::new("/bin/bash")
+/// Игра из той же папки, которую лаунчер не запускал.
+pub(super) fn stranger(env: &Env, prefix: Option<PathBuf>) -> ChildGuard {
+    let mut command = Command::new("/bin/bash");
+    command
         .arg0(format!("Z:{}", env.game.exe_path.display()))
         .args(["-c", "while :; do sleep 0.05; done"])
-        .current_dir(&env.game.game_root)
-        .env("WINEPREFIX", env.fx.root.join("other"))
-        .spawn()
-        .unwrap();
+        .current_dir(&env.game.game_root);
+    if let Some(prefix) = prefix {
+        command.env("WINEPREFIX", &prefix);
+        command.env("STEAM_COMPAT_DATA_PATH", prefix.parent().unwrap());
+    }
+    seen(env, command)
+}
+
+/// Запускает процесс и показывает его поддельному списку PID.
+fn seen(env: &Env, mut command: Command) -> ChildGuard {
+    let child = command.spawn().unwrap();
     env.set(&format!("pids/{}", child.id()), "");
     ChildGuard(child)
+}
+
+/// Внешний me3 выходит, а его программа в Wine остаётся и мягкого закрытия не слушается.
+fn with_wine_part(env: &Env) {
+    let part = r#"( exec -a 'Z:\x\me3-launcher.exe' /bin/bash -c "trap '' TERM; while [ -e '$ctl' ]; do sleep 0.05; done" ) &
+: > "$ctl/pids/$!"; echo $! > "$ctl/part-pid"
+wait "$game""#;
+    let text = FAKE.replace(
+        ": > \"$ctl/pids/$!\"\n[",
+        ": > \"$ctl/pids/$!\"; game=$!\n[",
+    );
+    assert!(text.contains("game=$!"));
+    replace_engine(env, &text.replace("wait $!", part));
+}
+
+fn part_pid(env: &Env) -> u32 {
+    let text = fs::read_to_string(env.ctl.join("part-pid")).unwrap();
+    text.trim().parse().unwrap()
 }
 
 #[tokio::test]
@@ -123,10 +149,17 @@ async fn close_works_after_the_launcher_restarts() {
 }
 
 #[tokio::test]
-async fn game_in_another_prefix_is_not_touched() {
+async fn same_game_opened_from_steam_is_not_touched() {
+    for same_prefix in [true, false] {
+        steam_copy_survives(same_prefix).await;
+    }
+}
+
+async fn steam_copy_survives(same_prefix: bool) {
     let env = Env::new().await;
     let (id, task) = running(&env, &env.request(&env.profile)).await;
-    let other = stranger(&env);
+    let own = env.runtime.prefix_path.clone().unwrap();
+    let other = stranger(&env, same_prefix.then_some(own));
     env.launcher.close_game(id).await.unwrap();
     let end = task.await.unwrap().unwrap();
     assert!(!alive(end.game.unwrap().pid) && alive(other.0.id()));
@@ -152,9 +185,14 @@ async fn reused_pid_from_the_journal_is_not_touched() {
     game.pid = other.0.id();
     env.db.update_session(&record).await.unwrap();
     assert!(env.db.request_close(id).await.unwrap());
-    assert_eq!(unresolved(env.recover().await), "GAME_RUNNING_UNCONFIRMED");
+    let Recovered::Active(session) = env.recover().await else {
+        panic!()
+    };
+    // Настоящая игра сессии нашлась по метке.
+    let end = session.wait(&mut |_| {}).await.unwrap();
+    assert_eq!(end.error_code.as_deref(), CLOSED);
     assert!(other.0.try_wait().unwrap().is_none());
-    assert_eq!(env.game_state(), GameProcessState::Running);
+    assert_eq!(env.game_state(), GameProcessState::NotRunning);
 }
 
 #[tokio::test]
@@ -175,12 +213,21 @@ async fn leftover_me3_is_closed_but_steam_is_not() {
     let steam = env.fx.steam().join("steam.sh");
     fs::remove_file(&steam).unwrap();
     symlink(env.fx.root.join("script"), &steam).unwrap();
+    env.set("mode", "normal");
     let (id, task) = running(&env, &env.request(&env.vanilla)).await;
-    let steam = env.db.session(id).await.unwrap().launcher.unwrap().pid;
-    env.launcher.close_game(id).await.unwrap();
+    let record = env.db.session(id).await.unwrap();
+    // Чья это игра, не доказать: Steam запускает её сам.
+    assert_eq!(
+        env.launcher.close_game(id).await.unwrap_err().code,
+        "CLOSE_UNPROVEN"
+    );
+    assert!(env.db.request_close(id).await.unwrap());
     let end = task.await.unwrap().unwrap();
-    assert_eq!(end.error_code.as_deref(), CLOSED);
-    assert!(alive(steam));
+    assert_eq!(
+        (end.status, end.error_code.as_deref()),
+        (Status::RecoveryRequired, Some("GAME_RUNNING_UNCONFIRMED"))
+    );
+    assert!(alive(record.launcher.unwrap().pid) && alive(record.game.unwrap().pid));
 }
 
 /// Игра ещё не появилась: останавливается ME3 этой сессии.
@@ -215,10 +262,154 @@ async fn old_countdown_does_not_close_the_game() {
         at: 1,
     };
     assert!(env.db.move_close(id, None, Some(old)).await.unwrap());
+    // Окно не показывает просроченный отсчёт даже на миг, а «Не закрывать» не теряется.
+    let mut shown = Vec::new();
+    let mut found = env
+        .launcher
+        .recover(&mut |r| shown.push(r.closing))
+        .await
+        .unwrap();
+    assert_eq!(shown, [None]);
+    let Recovered::Active(session) = found.remove(0) else {
+        panic!()
+    };
+    env.launcher.keep_game(id).await.unwrap();
+    let (end, _) = env.play(*session).await;
+    assert_eq!((end.status, end.error_code), (Status::Completed, None));
+    assert_eq!(end.closing.unwrap().state, CloseState::Kept);
+}
+
+/// Пока ME3 запускается, человек открыл ту же игру из Steam. Она не становится игрой сессии ни
+/// сразу, ни после перезапуска лаунчера.
+#[tokio::test]
+async fn steam_copy_is_not_adopted_while_starting() {
+    let env = Env::new().await;
+    env.set("mode", "hang");
+    let session = env.start(&env.profile).await.unwrap();
+    let id = session.record().id;
+    let task = tokio::spawn(async move { session.wait(&mut |_| {}).await });
+    until(&env, id, Status::Starting).await;
+    let other = stranger(&env, None);
+    tokio::time::sleep(TIMING.poll * 5).await;
+    let record = env.db.session(id).await.unwrap();
+    assert_eq!((record.status, record.game), (Status::Starting, None));
+    task.abort();
+    let _ = task.await;
+
+    // Восстановление видит только чужую игру.
+    assert_eq!(unresolved(env.recover().await), "GAME_RUNNING_UNCONFIRMED");
+    assert_eq!(env.db.session(id).await.unwrap().game, None);
+    // Просьба закрывает ME3 этой сессии, чужая игра остаётся.
+    env.launcher.close_game(id).await.unwrap();
+    let me3 = record.launcher.unwrap().pid;
     let Recovered::Active(session) = env.recover().await else {
         panic!()
     };
-    let (end, _) = env.play(*session).await;
-    assert_eq!((end.status, end.error_code), (Status::Completed, None));
-    assert_eq!(end.closing, None);
+    let end = session.wait(&mut |_| {}).await.unwrap();
+    assert_eq!(end.error_code.as_deref(), Some("GAME_RUNNING_UNCONFIRMED"));
+    assert!(!alive(me3) && alive(other.0.id()));
+}
+
+#[tokio::test]
+async fn me3_of_another_session_is_not_touched() {
+    let env = Env::new().await;
+    let (id, task) = running(&env, &env.request(&env.profile)).await;
+    let profile = env.workspace.profile_dir(env.profile.id);
+    let me3 = env.ctl.join("../bin/win64/me3-launcher.exe");
+    let same = |session: Option<Uuid>| {
+        let mut command = Command::new("/bin/bash");
+        command
+            .args(["-c", "while :; do sleep 0.05; done"])
+            .args([&me3, Path::new("launch")])
+            .arg(profile.join("generated/profile.me3"))
+            .env("WINEPREFIX", env.runtime.prefix_path.as_ref().unwrap());
+        if let Some(session) = session {
+            command.env("RUNEKEEPER_SESSION", session.to_string());
+        }
+        seen(&env, command)
+    };
+    let others = [same(None), same(Some(Uuid::new_v4()))];
+    env.launcher.close_game(id).await.unwrap();
+    let end = task.await.unwrap().unwrap();
+    assert_eq!(end.error_code.as_deref(), CLOSED);
+    assert!(others.iter().all(|other| alive(other.0.id())));
+}
+
+/// Proton и контейнер отрывают игру от запустившего её процесса, лаунчер тоже перезапустился.
+#[tokio::test]
+async fn detached_game_is_still_ours_after_a_restart() {
+    let env = Env::new().await;
+    replace_engine(
+        &env,
+        &FAKE.replace("&& exec -a", "&& exec setsid -f env -a"),
+    );
+    env.set("mode", "detach");
+    let (id, task) = running(&env, &env.request(&env.profile)).await;
+    task.abort();
+    let _ = task.await;
+    let Recovered::Active(session) = env.recover().await else {
+        panic!()
+    };
+    let task = tokio::spawn(async move { session.wait(&mut |_| {}).await });
+    env.launcher.close_game(id).await.unwrap();
+    let end = task.await.unwrap().unwrap();
+    assert_eq!(
+        (end.status, end.error_code.as_deref()),
+        (Status::Completed, CLOSED)
+    );
+    assert!(!alive(end.game.unwrap().pid));
+}
+
+/// Игра закрылась, внешний me3 вышел, но программа ME3 работает: итога, копии сейва и уборки нет,
+/// пока она не закроется. Выход для человека — кнопка в восстановлении.
+#[tokio::test]
+async fn session_does_not_finish_while_me3_is_alive() {
+    let (env, req) = pair().await;
+    with_wine_part(&env);
+    let (id, task) = running(&env, &req).await;
+    env.stop();
+    let end = task.await.unwrap().unwrap();
+    assert_eq!(
+        (end.status, end.error_code.as_deref(), end.backup_after),
+        (
+            Status::RecoveryRequired,
+            Some("LAUNCHER_STILL_RUNNING"),
+            None
+        )
+    );
+    assert!(env.game.game_root.join(DLL).exists() && alive(part_pid(&env)));
+    env.launcher.close_game(id).await.unwrap();
+    let Recovered::Active(session) = env.recover().await else {
+        panic!()
+    };
+    let end = session.wait(&mut |_| {}).await.unwrap();
+    assert_eq!(
+        (end.status, end.error_code.as_deref()),
+        (Status::Completed, CLOSED)
+    );
+    assert!(end.backup_after.is_some());
+    assert!(!env.game.game_root.join(DLL).exists() && !alive(part_pid(&env)));
+}
+
+/// Лаунчер перезапустился, когда игра уже закрылась по просьбе, а ME3 ещё нет.
+#[tokio::test]
+async fn restart_between_the_game_and_me3_keeps_closing() {
+    let env = Env::new().await;
+    with_wine_part(&env);
+    let (id, task) = running(&env, &env.request(&env.profile)).await;
+    let part = part_pid(&env);
+    task.abort();
+    let _ = task.await;
+    env.stop();
+    env.wait_for(GameProcessState::NotRunning);
+    assert!(env.db.request_close(id).await.unwrap() && alive(part));
+    let Recovered::Active(session) = env.recover().await else {
+        panic!()
+    };
+    let end = session.wait(&mut |_| {}).await.unwrap();
+    assert_eq!(
+        (end.status, end.error_code.as_deref()),
+        (Status::Completed, CLOSED)
+    );
+    assert!(!alive(part));
 }

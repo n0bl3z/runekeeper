@@ -83,6 +83,8 @@ class AppState {
   #listening = false;
   #stale = false;
   #sessionEvents = 0;
+  /** Прошлый опрос агента ещё не ответил. */
+  #asking = false;
   #agentToken: string | null = null;
 
   active = $derived(this.profiles.find((p) => p.id === this.activeId) ?? null);
@@ -258,8 +260,10 @@ class AppState {
 
   /** Агент работает в другом процессе, событий от него нет. Сбой опроса окну не мешает. */
   async watchAgent() {
-    if (this.status !== 'ready') return;
+    if (this.status !== 'ready' || this.#asking) return;
+    this.#asking = true;
     const state = await backend.agentState().catch(() => null);
+    this.#asking = false;
     if (!state) return;
     if (state.requests.map((r) => r.id).join() !== this.agentRequests.map((r) => r.id).join())
       this.agentRequests = state.requests;

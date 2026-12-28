@@ -11,7 +11,7 @@ mod vdf;
 pub use discovery::{
     Assessment, Discovery, SavedRuntime, add_manual, discover, refresh, save_runtime,
 };
-pub use env::host_command;
+pub use env::{host_command, own_appimage};
 pub use game::{Found, inspect};
 pub use runtime::{FLATPAK, Prefix, Runner, check_wine, proton_label, wine_prefix, wine_runner};
 pub use steam::{APP_ID, Sources, SteamClient};
