@@ -680,7 +680,7 @@ pub(crate) fn parse<T: FromStr<Err = Error>>(row: &SqliteRow, column: &str) -> R
         .map_err(|e: Error| bad_data(column, e.detail))
 }
 
-fn json<T: serde::de::DeserializeOwned>(row: &SqliteRow, column: &str) -> Result<T> {
+pub(crate) fn json<T: serde::de::DeserializeOwned>(row: &SqliteRow, column: &str) -> Result<T> {
     serde_json::from_str(get(row, column)?).map_err(|e| bad_data(column, e))
 }
 

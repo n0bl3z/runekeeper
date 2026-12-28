@@ -113,6 +113,9 @@ text_enum!(Relation {
     Required = "required",
     Optional = "optional",
     Incompatible = "incompatible",
+    // Указания о порядке. Действуют, только если второй мод включён.
+    LoadBefore = "load_before",
+    LoadAfter = "load_after",
 });
 text_enum!(
     /// Кто объявил зависимость. Эвристика — догадка, она не блокирует запуск.
@@ -342,6 +345,12 @@ pub struct Dependency {
     pub mod_id: Option<Uuid>,
     /// Точная метка версии. `None` — любая.
     pub version_label: Option<String>,
+    /// Диапазон вида `>=1.2, <2`. Действует вместе с `version_label`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_range: Option<String>,
+    /// Должны выполняться все. Пустой список — зависимость действует всегда.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<crate::Condition>,
     pub relation: Relation,
     pub evidence: Evidence,
 }

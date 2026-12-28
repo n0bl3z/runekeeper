@@ -4,6 +4,8 @@
 
 #[path = "../../er-platform/tests/common/mod.rs"]
 mod platform;
+#[path = "session/safe_mode.rs"]
+mod safe_mode;
 
 use std::{
     fs,
@@ -613,8 +615,12 @@ async fn crash_helper() {
 }
 
 fn crash(env: &Env, point: &str, count: u32) {
+    crash_with(env, env.profile.id, point, count);
+}
+
+fn crash_with(env: &Env, profile_id: Uuid, point: &str, count: u32) {
     let request = json!({
-        "profileId": env.profile.id, "accountRef": env.account, "confirmFirstCopy": true,
+        "profileId": profile_id, "accountRef": env.account, "confirmFirstCopy": true,
     });
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "crash_helper", "--ignored"])
@@ -1120,6 +1126,8 @@ async fn versions_preview_update_rollback_and_preflight() {
             name: "missing".into(),
             mod_id: None,
             version_label: None,
+            version_range: None,
+            conditions: vec![],
             relation: Relation::Required,
             evidence: Evidence::Author,
         }],
@@ -1430,6 +1438,8 @@ async fn diagnostic_service_covers_section_10_checks_and_external_change() {
             name: "Нужный мод".into(),
             mod_id: None,
             version_label: None,
+            version_range: None,
+            conditions: vec![],
             relation: Relation::Required,
             evidence: Evidence::Author,
         }],

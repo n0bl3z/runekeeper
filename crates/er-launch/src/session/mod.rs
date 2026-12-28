@@ -7,6 +7,7 @@ mod log;
 pub use diagnostics::{DiagnosticReport, DiagnosticService};
 mod preflight;
 mod process;
+mod safe_mode;
 mod versions;
 pub use versions::{AppliedChange, FileDiff, VersionChange, VersionEntry, VersionPlan};
 
@@ -229,16 +230,16 @@ impl Launcher {
                 .await?
                 .map(|b| b.id);
             self.save(record, observe).await?;
-            if plan.copies_vanilla_save {
+            let source = match &plan.copies_profile_save {
+                Some(name) => Some((SaveOrigin::Modded, name.as_str())),
+                None => plan
+                    .copies_vanilla_save
+                    .then_some((SaveOrigin::Vanilla, VANILLA_SAVE_NAME)),
+            };
+            if let Some((origin, name)) = source {
                 // Копируем сами, с проверкой: ME3 нашёл бы готовый файл и исходник не тронул.
                 saves
-                    .copy_save_to_profile(
-                        &game,
-                        &profile,
-                        account,
-                        SaveOrigin::Vanilla,
-                        VANILLA_SAVE_NAME,
-                    )
+                    .copy_save_to_profile(&game, &profile, account, origin, name)
                     .await?;
             }
         }
@@ -291,7 +292,7 @@ impl Launcher {
         if record.status.is_finished() {
             return Ok(record);
         }
-        let game = self.installation(&record).await?;
+        let game = self.installation(record.installation_id).await?;
         let seen = scan_game(&self.processes, &game).await?;
         let known = [&record.game, &record.launcher];
         if !seen.owned.is_empty() || seen.uncertain || known.into_iter().flatten().any(is_alive) {
@@ -315,17 +316,17 @@ impl Launcher {
         Ok(session.record)
     }
 
-    async fn installation(&self, record: &SessionRecord) -> Result<GameInstallation> {
+    async fn installation(&self, id: Uuid) -> Result<GameInstallation> {
         self.db
             .installations()
             .await?
             .into_iter()
-            .find(|g| g.id == record.installation_id)
+            .find(|g| g.id == id)
             .ok_or_else(|| {
                 Error::new(
                     "GAME_NOT_FOUND",
                     "Установка незавершённой сессии не найдена",
-                    record.installation_id,
+                    id,
                     "Обновите список установок",
                 )
             })
@@ -345,7 +346,7 @@ impl Launcher {
                 .await?;
             return Ok(Recovered::Finished(record));
         }
-        let game = self.installation(&record).await?;
+        let game = self.installation(record.installation_id).await?;
         let seen = scan_game(&self.processes, &game).await?;
         let same_game = record.game.as_ref().is_some_and(is_alive);
         let mut session = Session {

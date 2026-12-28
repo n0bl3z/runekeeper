@@ -619,6 +619,37 @@ where
         })
     }
 
+    /// Удаляет сейв диагностической копии safe mode. Другие файлы аккаунта не трогает.
+    pub(crate) fn remove_test_save(
+        &self,
+        installation: &GameInstallation,
+        copy: &Profile,
+        account: &SaveAccountCandidate,
+    ) -> Result<()> {
+        let name = profile_save_name(copy)?;
+        if copy.mode == ProfileMode::Vanilla {
+            return Err(Error::new(
+                "SAFE_MODE_UNAVAILABLE",
+                "Обычное сохранение удалять нельзя",
+                copy.id,
+                "Завершите проверку профиля с модами",
+            ));
+        }
+        ensure_own_installation(installation, copy)?;
+        ensure_game_not_running(&self.game_checker, installation)?;
+        ensure_account_dir(account)?;
+        let _lock = lock_profile_saves(self.workspace, copy.id)?;
+        let _account_lock = lock_account(self.workspace, account)?;
+        for file in [companion_bak_name(&name), name] {
+            remove_if_exists(&account.save_dir().join(file), account).map_err(|e| Error {
+                code: "SAFE_MODE_SAVE_NOT_REMOVED",
+                message: "Не удалось удалить тестовый сейв",
+                ..e
+            })?;
+        }
+        sync_dir(account.save_dir(), &account.account_ref)
+    }
+
     pub(crate) async fn restore_to_profile_with_hook<F>(
         &self,
         installation: &GameInstallation,

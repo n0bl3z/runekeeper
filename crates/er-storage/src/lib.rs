@@ -11,12 +11,14 @@ pub use versions::{GameRevision, RemovalPlan};
 mod overhaul;
 mod path_blob;
 mod profiles;
+mod safe_mode;
 mod save_backups;
 mod sessions;
 mod workspace;
 
 pub use db::Storage;
 pub use profiles::{LoadPoints, ProfileModView, ProfileView, SnapshotView};
+pub use safe_mode::{SafeModeRun, closing_error};
 pub use save_backups::{SaveBackupRecord, SaveOrigin};
 pub use sessions::{ProcessStamp, SessionRecord, SessionStatus};
 pub use workspace::{Locations, Workspace, ensure_space};

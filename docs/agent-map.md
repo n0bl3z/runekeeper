@@ -8,6 +8,10 @@
 | `crates/er-core/src/` | модели и правила (`model.rs`), правки профиля (`profile.rs`), правила конфликтов (`conflict.rs`), ключи путей мода (`mod_path.rs`), ошибка с кодом (`error.rs`) |
 | `crates/er-storage/src/` | папки приложения (`workspace.rs`), SQLite (`db.rs`), профили, зависимости и данные для UI (`profiles.rs`), копия перед миграцией (`backup.rs`), пути без потерь (`path_blob.rs`) |
 | `crates/er-storage/migrations/`, `crates/er-storage/tests/` | схема; тесты открытия (`open.rs`), записей (`records.rs`), профилей и замер (`profiles.rs`), миграции (`migration.rs`) |
+| `crates/er-core/src/dependency.rs` | DependencyResolver: диапазоны версий, условия, план, циклы, кого затронет выключение |
+| `crates/er-core/src/search.rs` | поиск причины в safe mode: следующий шаг вычисляется из ответов |
+| `crates/er-storage/src/safe_mode.rs`, `migrations/0007_safe_mode.sql` | копия профиля, ход поиска и ответы |
+| `crates/er-launch/src/session/safe_mode.rs`, `tests/session/safe_mode.rs` | создание и уборка копии; полный цикл и сбои |
 | `crates/er-storage/src/save_backups.rs`, `migrations/0003_save_backups.sql` | записи о резервных копиях сохранений |
 | `crates/er-providers/src/` | общий слой архивов ZIP/7z и отказ RAR (`archive/{mod,zip_fmt,sevenz_fmt}.rs`), раскладка (`layout.rs`), предпросмотр, импорт и уборка (`import.rs`), мастер O02 (`managed/`) |
 | `crates/er-providers/tests/` | угрозы, сбои, повтор и версии ZIP (`import.rs`), 7z/RAR/многотомные/словари (`archives.rs`), мастер O02 (`managed.rs`) |
@@ -251,3 +255,38 @@ tokio::spawn(async move { session.wait(&mut |s| emit(s)).await });
 - **`apps/desktop/src/lib/i18n/ru.ts:326` (и `errors.known` с `:91`)**: обновить текст «Подходит ZIP» на «Подходят ZIP и 7z»; при необходимости добавить в `errors.known` локализованные записи для новых кодов `RAR_UNSUPPORTED` и `ARCHIVE_MULTIVOLUME` (а также `ARCHIVE_ENCRYPTED`, `ARCHIVE_TOO_LARGE`, `ARCHIVE_DAMAGED`, `ARCHIVE_LINK`). `errorText()` в `apps/desktop/src/lib/text.ts:16` уже умеет показывать `title` и `fix` из ядра для кодов, которых нет в `errors.known`, поэтому ядро уже отдаёт понятный русский текст и совет.
 - **`apps/desktop/src-tauri/src/views.rs` / `core.rs`**: при желании пробросить `ImportPreview.format` (`ArchiveFormat::Zip` / `ArchiveFormat::SevenZ`) в `ArchiveView` для отображения бейджа формата.
 - **Тесты `apps/desktop/src-tauri/src/tests/play.rs`**: при необходимости их тоже можно перевести на `Launcher::with_process_source` (как в `crates/er-launch/tests/session.rs`), чтобы они не падали с `GAME_STATE_UNKNOWN` при параллельно запущенной игре.
+
+## C03 — зависимости и safe mode
+
+Готово ядро, без команд Tauri и UI. Код — в `er-core`, `er-storage`, `er-launch`.
+
+### Зависимости
+
+| Предлагаемая команда | Ядро и данные для UI |
+|---|---|
+| `resolve_dependencies(profileId)` | `db.resolve_dependencies(&profile)` → `DependencyPlan`: `steps`, `missing`, `conflicts`, `cycles`, `unknown`. Профиль можно передать ещё не сохранённый. Ничего не меняет. |
+| `disable_impact(profileId, modId)` | `db.disable_impact(..)` → список `Issue`. Вызвать до `set_mod_enabled(false)` и до удаления мода из профиля, показать `modIds`. |
+| `removal_impact(versionId)` | `db.removal_impact(..)` → то же до `remove_version`: кто в библиотеке останется без подходящей версии. |
+
+- **Шаги** (`kind`): `enable {modId}`, `add {modId, versionId}`, `switch_version {modId, from, to}`, `install {name, modId, versionLabel, versionRange}`, `reorder {modIds}`. Каждый выполняется обычной командой по отдельному решению пользователя. `modIds` в `reorder` — полный порядок после остальных шагов, для `set_load_order`.
+- **Списки замечаний** описывают то, что останется после шагов. Пустые списки не означают совместимость.
+- **Новые коды**, все предупреждения: `DEPENDENCY_UNKNOWN`, `DEPENDENCY_CYCLE`, `LOAD_ORDER_VIOLATION`, `LOAD_ORDER_CYCLE`. Они приходят и в `preflight`, `analyze_profile`. Их нужно добавить в `section()` (`apps/desktop/src-tauri/src/core.rs:188`): сейчас они попадут в раздел «Среда». `DEPENDENTS_AFFECTED` и `DEPENDENTS_UNKNOWN` приходят только из двух команд выше.
+- **`Dependency`** получил `version_range` (`>=1.2, <2`) и `conditions`: `mod_active {mod_id}`, `game_version {range}` (FILEVERSION игры), `unverified {text}`. Отношения `load_before` и `load_after`. В JSON пустые поля не выводятся.
+
+### Safe mode
+
+| Предлагаемая команда | Ядро и данные для UI |
+|---|---|
+| `start_safe_mode(profileId)` | `launcher.start_safe_mode(..)` → `SafeModeRun`: `id`, `sourceProfileId`, `copyProfileId`, `closing`, `step`, `outcome`, `trials`. Игру не запускает. |
+| `list_safe_modes()` | `db.safe_mode_runs()`. После перезапуска поиск продолжается отсюда. |
+| проверка и запуск шага | Обычные `preflight` и `start_session` с `profileId = copyProfileId`. Состав копии уже соответствует `step`. |
+| `rate_safe_mode(id, verdict)` | `db.rate_safe_mode(..)`, `works` / `broken` / `unclear`. Только после завершённой сессии этого шага, иначе `SAFE_MODE_NOT_LAUNCHED`. |
+| `set_safe_mode_group(id, modIds)` | `db.set_safe_mode_group(..)`: следующим шагом отключить группу. Зависящие от неё моды отключатся тоже, см. `step.disabled`. Пустой список возвращает обычный порядок. |
+| `finish_safe_mode(id, leaveSave)` | `launcher.finish_safe_mode(..)`: и завершение, и отмена. `leaveSave: true` — только по явному решению после `SAFE_MODE_SAVE_UNAVAILABLE`. |
+
+- **При старте приложения** после `launcher.recover` вызвать `launcher.recover_safe_mode()`: он заканчивает прерванную уборку и возвращает причины, если не смог.
+- **`step.stage`:** `all_mods`, `no_mods`, `narrow`, `suspects_only`, `without_suspect`, `custom`. `step` равен `null`, когда поиск закончен.
+- **`outcome.kind`:** `not_reproduced`, `not_in_mods`, `suspect {modId, dependencies}`, `undetermined {reason, suspects}`. `reason`: `combination`, `several_causes`, `unclear_answers`. `suspect` называть вероятной причиной, а `undetermined` — неопределённым результатом, а не списком виновников.
+- **Тестовый сейв** начинается с копии сейва основного профиля, если он есть, иначе с `ER0000.sl2`. В плане появилось поле `copiesProfileSave` с именем файла. Согласие прежнее: `FIRST_COPY_CONFIRMATION` и `confirmFirstCopy`. Текст в словаре по этому коду говорит об обычном сейве: для копии показывать `message` из ядра.
+- **`profile_views()` копию не показывает,** `profiles()` и `plan_version_removal` — показывают. Пока проверка открыта, она удерживает версии модов, установку и среду от удаления.
+- Проверка: `cargo test -p er-core` и `cargo test -p er-launch --test session safe_mode`.

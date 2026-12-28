@@ -597,7 +597,12 @@ fn config_hashes(p: &Profile) -> Result<BTreeMap<String, Sha256>> {
 /// Новый каталог публикуется до транзакции. После сбоя прежний профиль по-прежнему
 /// указывает на прежние файлы. Повторно используем только проверенную готовую копию.
 /// Изменённую копию, если она не `in_use`, сохраняем рядом: в ней могут быть правки пользователя.
-fn copy_configs(ws: &Workspace, donor: &Profile, target: &Profile, in_use: bool) -> Result<()> {
+pub(super) fn copy_configs(
+    ws: &Workspace,
+    donor: &Profile,
+    target: &Profile,
+    in_use: bool,
+) -> Result<()> {
     let from = config_dir(ws, donor)?;
     let to = config_dir(ws, target)?;
     let hashes = config_hashes(target)?;

@@ -38,6 +38,8 @@ fn depends(on: Option<&ModVersion>, relation: Relation) -> Dependency {
         name: "Основа".into(),
         mod_id: on.map(|v| v.mod_id),
         version_label: None,
+        version_range: None,
+        conditions: vec![],
         relation,
         evidence: Evidence::Author,
     }
@@ -466,4 +468,63 @@ async fn measure_conflicts_on_100k_files() {
             times[10], times[20]
         );
     }
+}
+
+#[tokio::test]
+async fn dependency_plan_and_impact_use_the_library() {
+    let (dir, db) = storage().await;
+    let (a, b, c) = (
+        add(&db, "А", &[]).await,
+        add(&db, "Б", &[]).await,
+        add(&db, "В", &[]).await,
+    );
+    let newer = version(b.mod_id, "2.1");
+    db.add_mod_version(None, &newer, &[]).await.unwrap();
+    let p = profile(&db, dir.path(), vec![enabled(&a), enabled(&c)]).await;
+    let needs_new = Dependency {
+        version_range: Some(">=2, <3".into()),
+        ..depends(Some(&b), Relation::Required)
+    };
+    let game = |range: &str| Dependency {
+        conditions: vec![Condition::GameVersion {
+            range: range.into(),
+        }],
+        ..depends(Some(&a), Relation::Required)
+    };
+    db.set_dependencies(a.id, std::slice::from_ref(&needs_new))
+        .await
+        .unwrap();
+    let rule = game(">=1");
+    db.set_dependencies(c.id, std::slice::from_ref(&rule))
+        .await
+        .unwrap();
+    assert_eq!(db.dependencies(a.id).await.unwrap(), [needs_new]);
+    assert_eq!(db.dependencies(c.id).await.unwrap(), [rule]);
+    let error = db.set_dependencies(c.id, &[game("новее")]).await;
+    assert_eq!(error.unwrap_err().code, "INVALID_VALUE");
+
+    let plan = db.resolve_dependencies(&p).await.unwrap();
+    assert_eq!(
+        plan.steps,
+        [DependencyStep::Add {
+            mod_id: b.mod_id,
+            version_id: newer.id
+        }]
+    );
+    assert!(plan.missing.is_empty());
+    // План ничего не применил.
+    assert_eq!(db.profile(p.id).await.unwrap(), p);
+    let json = serde_json::to_value(&plan.steps).unwrap();
+    assert_eq!(
+        json,
+        json!([{ "kind": "add", "modId": b.mod_id, "versionId": newer.id }])
+    );
+
+    let hit = db.disable_impact(p.id, a.mod_id).await.unwrap();
+    assert_eq!(hit[0].mod_ids, [c.mod_id]);
+    assert!(db.disable_impact(p.id, b.mod_id).await.unwrap().is_empty());
+    let hit = db.removal_impact(newer.id).await.unwrap();
+    assert_eq!(codes(&hit), [("DEPENDENTS_AFFECTED", Severity::Warning)]);
+    assert_eq!(hit[0].mod_ids, [a.mod_id]);
+    assert!(db.removal_impact(b.id).await.unwrap().is_empty());
 }

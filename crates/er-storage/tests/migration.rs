@@ -450,11 +450,11 @@ async fn upgrade_from_0005_preserves_data_and_pins_overhaul_base() {
     assert!(versions(&path).await.contains(&6));
 }
 
-/// Данные записаны на каждой прежней схеме, а не только на последней перед 0006.
+/// Данные записаны на каждой прежней схеме, а не только на последней.
 #[tokio::test]
 async fn every_older_schema_upgrades_with_its_data() {
     use er_core::Sha256;
-    for from in 1..=5 {
+    for from in 1..=6 {
         let dir = tempfile::tempdir().unwrap();
         let (path, id) = old_database(dir.path()).await;
         let mut conn = raw(&path, false).await;
@@ -475,7 +475,9 @@ async fn every_older_schema_upgrades_with_its_data() {
         ] {
             sqlx::query(sql).bind(id).execute(&mut conn).await.unwrap();
         }
-        sqlx::query("INSERT INTO profile_snapshots VALUES (?1, ?1, NULL, ?2, ?3, 50)")
+        let insert = "INSERT INTO profile_snapshots
+            (id, profile_id, manifest_hash, manifest_json, created_at) VALUES (?1, ?1, ?2, ?3, 50)";
+        sqlx::query(insert)
             .bind(id)
             .bind(Sha256::of(old.as_bytes()).0.to_vec())
             .bind(&old)
@@ -518,6 +520,10 @@ async fn every_older_schema_upgrades_with_its_data() {
             (from >= 2) as usize
         );
         assert_eq!(db.sessions(id).await.unwrap().len(), (from >= 4) as usize);
+        assert!(db.safe_mode_runs().await.unwrap().is_empty());
+        let before = format!("launcher.sqlite.before-{:04}.bak", from + 1);
+        let expected: Vec<_> = (1..=from).collect();
+        assert_eq!(versions(&dir.path().join(before)).await, expected);
         let plan = db.plan_removal(id).await.unwrap();
         assert_eq!((plan.profiles, plan.snapshots), (vec![id], vec![id]));
         db.create_snapshot(id).await.unwrap();
