@@ -260,9 +260,11 @@ mod imp {
         false
     }
 
-    pub(crate) fn scan(_source: &dyn ProcessSource, _root: &Path, _exe: &Path) -> Scan {
+    pub(crate) fn scan(source: &dyn ProcessSource, _root: &Path, _exe: &Path) -> Scan {
+        // Опознать процесс здесь нечем: «игра закрыта» только при пустом списке из подменённого
+        // источника. `SystemProcesses` вне Linux отдаёт ошибку, то есть «неизвестно».
         Scan {
-            uncertain: true,
+            uncertain: !source.pids().is_ok_and(|pids| pids.is_empty()),
             ..Scan::default()
         }
     }
