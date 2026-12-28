@@ -308,7 +308,14 @@ class Window:
             time.sleep(0.12)
 
     def type(self, text):
-        subprocess.run(["xdotool", "type", "--delay", "15", text], check=True)
+        # Для кириллицы xdotool переназначает клавишу на каждую букву и под нагрузкой их теряет.
+        for _ in range(5):
+            subprocess.run(["xdotool", "type", "--delay", "15", text], check=True)
+            time.sleep(0.3)
+            if any((role, value) == ("entry", text) for role, _, value in map(self.describe, self.nodes())):
+                return
+            self.keys("ctrl+a")
+        raise AssertionError(f"не набран текст «{text}»")
 
     def save_as(self, path):
         """Системный диалог сохранения: папка и имя вставляются одним путём."""

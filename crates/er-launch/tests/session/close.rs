@@ -339,10 +339,8 @@ async fn me3_of_another_session_is_not_touched() {
 #[tokio::test]
 async fn detached_game_is_still_ours_after_a_restart() {
     let env = Env::new().await;
-    replace_engine(
-        &env,
-        &FAKE.replace("&& exec -a", "&& exec setsid -f env -a"),
-    );
+    let detach = r#"&& exec setsid -f /bin/bash -c 'exec -a "$0" "$@"'"#;
+    replace_engine(&env, &FAKE.replace("&& exec -a", detach));
     env.set("mode", "detach");
     let (id, task) = running(&env, &env.request(&env.profile)).await;
     task.abort();
