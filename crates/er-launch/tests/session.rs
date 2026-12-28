@@ -1641,3 +1641,304 @@ async fn isolated_session_ignores_unrelated_game_while_default_detects_it() {
     );
     drop(foreign);
 }
+
+// ---- Независимая проверка перед A03: воспроизведение найденных ошибок и крайних сценариев ----
+
+/// Симлинк на папку аккаунта или EldenRing, а также недоступная на чтение папка сохранений
+/// не должны приниматься за «сохранений ещё нет» и разрешать запуск без копии и согласия.
+#[tokio::test]
+async fn symlinked_or_unreadable_save_dir_blocks_launch_without_account() {
+    // 1. Симлинк вместо папки аккаунта.
+    let env = Env::new().await;
+    let moved = env.fx.root.join("real-account");
+    fs::rename(&env.saves, &moved).unwrap();
+    symlink(&moved, &env.saves).unwrap();
+    let req = LaunchRequest {
+        profile_id: env.profile.id,
+        account_ref: None,
+        confirm_first_copy: false,
+    };
+    assert_eq!(env.blockers(&req).await, ["SAVE_SYMLINK_UNSUPPORTED"]);
+    assert_eq!(
+        env.launcher
+            .start(&env.found, &req, &mut |_| {})
+            .await
+            .unwrap_err()
+            .code,
+        "SAVE_SYMLINK_UNSUPPORTED"
+    );
+    assert!(!env.ctl.join("argv").exists());
+
+    // 2. Симлинк вместо всей папки EldenRing/.
+    let env = Env::new().await;
+    let er_dir = env.saves.parent().unwrap().to_path_buf();
+    let moved_er = env.fx.root.join("real-eldenring");
+    fs::rename(&er_dir, &moved_er).unwrap();
+    symlink(&moved_er, &er_dir).unwrap();
+    let req = LaunchRequest {
+        profile_id: env.profile.id,
+        account_ref: None,
+        confirm_first_copy: false,
+    };
+    assert_eq!(env.blockers(&req).await, ["SAVE_SYMLINK_UNSUPPORTED"]);
+
+    // 3. Папка EldenRing/ без прав на чтение (chmod 000).
+    let env = Env::new().await;
+    let er_dir = env.saves.parent().unwrap().to_path_buf();
+    fs::set_permissions(&er_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let req = LaunchRequest {
+        profile_id: env.profile.id,
+        account_ref: None,
+        confirm_first_copy: false,
+    };
+    let blockers = env.blockers(&req).await;
+    fs::set_permissions(&er_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(blockers, ["SAVE_DIR_UNREADABLE"]);
+}
+
+/// После падения лаунчера на этапе Starting или таймаута ME3 (замок сессии снят, а
+/// eldenring.exe ещё не появилась в /proc) SaveManager не должен подменять сохранения.
+#[tokio::test]
+async fn unfinished_session_after_timeout_or_crash_blocks_save_restore() {
+    let env = Env::new().await;
+    let saves = SaveManager::new(&env.workspace, &env.db, env.launcher.game_guard());
+    let account = saves
+        .discover(&SaveLocation::from_runtime(&env.runtime, None).unwrap())
+        .unwrap()
+        .candidates
+        .remove(0);
+    let backup = saves
+        .backup(&env.game, &env.vanilla, &account, false, Some("Чистый"))
+        .await
+        .unwrap();
+
+    // Сценарий 1: ME3 завис (GAME_START_TIMEOUT), Session::wait завершился и снял flock,
+    // но сессия осталась в RecoveryRequired и ME3 всё ещё жив.
+    env.set("mode", "hang");
+    let session = env.start(&env.vanilla).await.unwrap();
+    let end = session.wait(&mut |_| {}).await.unwrap();
+    assert_eq!(end.status, Status::RecoveryRequired);
+    assert_eq!(end.error_code.as_deref(), Some("GAME_START_TIMEOUT"));
+
+    fs::write(env.saves.join("ER0000.sl2"), b"CURRENT").unwrap();
+    let restore = saves
+        .restore_to_profile(&env.game, &env.vanilla, &account, backup.id)
+        .await;
+    assert_eq!(restore.unwrap_err().code, "SESSION_UNFINISHED");
+    assert_eq!(fs::read(env.saves.join("ER0000.sl2")).unwrap(), b"CURRENT");
+    let manual_backup = saves
+        .backup(&env.game, &env.vanilla, &account, false, None)
+        .await;
+    assert_eq!(manual_backup.unwrap_err().code, "SESSION_UNFINISHED");
+
+    env.stop();
+    // Возраст запуска хранится в целых секундах (как в start_failures_are_explained).
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let _ = finished(env.recover().await);
+    // После восстановления операции с сейвами снова работают.
+    saves
+        .restore_to_profile(&env.game, &env.vanilla, &account, backup.id)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(env.saves.join("ER0000.sl2")).unwrap(), b"VANILLA");
+
+    // Сценарий 2: реальное падение лаунчера (abort) в состоянии Starting — замок снят,
+    // но незавершённая сессия в БД всё равно блокирует подмену и копирование сейва.
+    let env2 = Env::new().await;
+    let saves2 = SaveManager::new(&env2.workspace, &env2.db, env2.launcher.game_guard());
+    let acc2 = saves2
+        .discover(&SaveLocation::from_runtime(&env2.runtime, None).unwrap())
+        .unwrap()
+        .candidates
+        .remove(0);
+    let bak2 = saves2
+        .backup(&env2.game, &env2.vanilla, &acc2, false, None)
+        .await
+        .unwrap();
+    crash(&env2, "starting", 1);
+    assert_eq!(
+        saves2
+            .restore_to_profile(&env2.game, &env2.vanilla, &acc2, bak2.id)
+            .await
+            .unwrap_err()
+            .code,
+        "SESSION_UNFINISHED"
+    );
+    assert_eq!(
+        saves2
+            .copy_save_to_profile(
+                &env2.game,
+                &env2.profile,
+                &acc2,
+                SaveOrigin::Vanilla,
+                "ER0000.sl2",
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "SESSION_UNFINISHED"
+    );
+}
+
+/// Конфликт или незавершённая синхронизация Steam Cloud в
+/// `<steam_dir>/userdata/<steam3>/1245620/remotecache.vdf` должны блокировать запуск,
+/// восстановление копии и завершение сессии даже при неизменившемся локальном файле.
+#[tokio::test]
+async fn steam_userdata_remotecache_blocks_launch_restore_and_clean() {
+    let env = Env::new().await;
+    // STEAM_ID = 76561198000012345 -> Steam3 AccountID = 76561198000012345 - 76561197960265728 = 39746617.
+    let vdf = env
+        .fx
+        .steam()
+        .join("userdata/39746617/1245620/remotecache.vdf");
+    platform::write(
+        &vdf,
+        "\"1245620\"\n{\n\t\"ER0000.sl2\"\n\t{\n\t\t\"syncstate\"\t\t\"4\"\n\t}\n}\n",
+    );
+
+    // 1. Preflight и start блокируются при конфликте Steam Cloud.
+    assert_eq!(
+        env.blockers(&env.request(&env.profile)).await,
+        ["EXTERNAL_SYNC_CONFLICT"]
+    );
+    assert_eq!(
+        env.start(&env.profile).await.unwrap_err().code,
+        "EXTERNAL_SYNC_CONFLICT"
+    );
+
+    // 2. SaveManager::new (как в play.rs) тоже видит remotecache.vdf этого аккаунта.
+    let saves = SaveManager::new(&env.workspace, &env.db, env.launcher.game_guard());
+    let account = saves
+        .discover(&SaveLocation::from_runtime(&env.runtime, None).unwrap())
+        .unwrap()
+        .candidates
+        .remove(0);
+    assert_eq!(
+        saves
+            .backup(&env.game, &env.vanilla, &account, false, None)
+            .await
+            .unwrap_err()
+            .code,
+        "EXTERNAL_SYNC_CONFLICT"
+    );
+
+    // 3. При syncstate=1 запуск и бэкап проходят.
+    platform::write(
+        &vdf,
+        "\"1245620\"\n{\n\t\"ER0000.sl2\"\n\t{\n\t\t\"syncstate\"\t\t\"1\"\n\t}\n}\n",
+    );
+    let session = env.start(&env.vanilla).await.unwrap();
+    let wait_task = tokio::spawn(async move { session.wait(&mut |_| {}).await.unwrap() });
+    // Пока игра работает, Steam Cloud переходит в syncstate=3 (ожидает скачивание),
+    // при этом сам ER0000.sl2 локально не изменился: backup_after всё равно должен поймать конфликт.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while env.db.unfinished_sessions().await.unwrap()[0].status != Status::Running {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    platform::write(
+        &vdf,
+        "\"1245620\"\n{\n\t\"ER0000.sl2\"\n\t{\n\t\t\"syncstate\"\t\t\"3\"\n\t}\n}\n",
+    );
+    env.stop();
+    let end = wait_task.await.unwrap();
+    assert_eq!(end.status, Status::RecoveryRequired);
+    assert_eq!(end.error_code.as_deref(), Some("EXTERNAL_SYNC_CONFLICT"));
+
+    // После синхронизации (syncstate=1) восстановление завершается чисто.
+    platform::write(
+        &vdf,
+        "\"1245620\"\n{\n\t\"ER0000.sl2\"\n\t{\n\t\t\"syncstate\"\t\t\"1\"\n\t}\n}\n",
+    );
+    let done = finished(env.recover().await);
+    assert_eq!(done.status, Status::Completed);
+    env.assert_clean().await;
+}
+
+/// Два разных prefix 1245620 в одном Steam блокируют запуск (MULTIPLE_PREFIXES),
+/// а два аккаунта в одном prefix полностью изолированы друг от друга.
+#[tokio::test]
+async fn multiple_prefixes_block_launch_and_multiple_accounts_stay_isolated() {
+    let env = Env::new().await;
+
+    // Второй аккаунт в том же prefix не мешает и не затрагивается при запуске первого.
+    let second_dir = env.saves.with_file_name("76561198000099999");
+    platform::write(second_dir.join("ER0000.sl2"), "OTHER-ACCOUNT");
+    let session = env.start(&env.profile).await.unwrap();
+    let (end, _) = env.play(session).await;
+    assert_eq!(end.status, Status::Completed);
+    assert_eq!(
+        fs::read(second_dir.join("ER0000.sl2")).unwrap(),
+        b"OTHER-ACCOUNT"
+    );
+    assert_eq!(fs::read_dir(&second_dir).unwrap().count(), 1);
+
+    // Добавляем вторую библиотеку Steam с ещё одним compatdata/1245620/pfx.
+    let lib2 = env.fx.root.join("lib2");
+    platform::steam(&env.fx.steam(), &[&env.fx.steam(), &lib2]);
+    platform::prefix(&lib2, "1245620", true);
+    let found = refresh(&env.db, env.fx.sources()).await.unwrap();
+    let preflight = env
+        .launcher
+        .preflight(&found, &env.request(&env.profile))
+        .await
+        .unwrap();
+    assert!(preflight.plan.is_none());
+    assert!(
+        preflight
+            .checks
+            .iter()
+            .any(|c| c.issue.error.code == "MULTIPLE_PREFIXES"
+                && c.issue.error.severity == Severity::Blocker)
+    );
+}
+
+/// Два независимых экземпляра приложения (два Launcher + два Storage на одной базе и папке):
+/// второе окно не может запустить сессию, вмешаться в восстановление или подменить сейв.
+#[tokio::test]
+async fn two_app_instances_are_serialized_on_launch_and_saves() {
+    let env = Env::new().await;
+    let db2 = Storage::open(&env.workspace.db_path()).await.unwrap();
+    let launcher2 = Launcher::with_timing(env.workspace.clone(), db2.clone(), TIMING)
+        .with_process_source(Arc::new(PidDir(env.ctl.join("pids"))));
+
+    // Создаём копию до запуска, чтобы второе окно могло попытаться её восстановить.
+    let saves2 = SaveManager::new(&env.workspace, &db2, launcher2.game_guard());
+    let account = saves2
+        .discover(&SaveLocation::from_runtime(&env.runtime, None).unwrap())
+        .unwrap()
+        .candidates
+        .remove(0);
+    let backup = saves2
+        .backup(&env.game, &env.vanilla, &account, false, None)
+        .await
+        .unwrap();
+
+    // Первое окно запускает игру.
+    let session = env.start(&env.profile).await.unwrap();
+    // Второе окно получает SESSION_ACTIVE на старте, Busy при recover и GAME_RUNNING на сейвах.
+    assert_eq!(
+        launcher2
+            .start(&env.found, &env.request(&env.vanilla), &mut |_| {})
+            .await
+            .unwrap_err()
+            .code,
+        "SESSION_ACTIVE"
+    );
+    let rec = launcher2.recover(&mut |_| {}).await.unwrap();
+    assert_eq!(rec.len(), 1);
+    assert!(matches!(rec[0], Recovered::Busy(_)));
+    assert_eq!(
+        saves2
+            .restore_to_profile(&env.game, &env.vanilla, &account, backup.id)
+            .await
+            .unwrap_err()
+            .code,
+        "GAME_RUNNING"
+    );
+
+    let (end, _) = env.play(session).await;
+    assert_eq!(end.status, Status::Completed);
+    db2.close().await;
+    env.assert_clean().await;
+}

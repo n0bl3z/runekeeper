@@ -181,6 +181,7 @@ where
         }
         ensure_own_installation(installation, profile)?;
         ensure_game_not_running(&self.game_checker, installation)?;
+        ensure_no_unfinished_session(self.db, installation.id).await?;
         ensure_account_dir(account)?;
 
         let _lock = lock_profile_saves(self.workspace, profile.id)?;
@@ -221,17 +222,23 @@ where
         let _account_lock = lock_account(self.workspace, account)?;
 
         let dir = account.save_dir();
-        let now = snapshot_target(
-            &dir.join(&save_name),
-            &dir.join(companion_bak_name(&save_name)),
-            account,
-        )?;
+        let primary_path = dir.join(&save_name);
+        let bak_path = dir.join(companion_bak_name(&save_name));
+        let now = snapshot_target(&primary_path, &bak_path, account)?;
         // Одинокий `.bak` копируется как основной файл.
         let (save, bak) = match (now.primary, now.bak) {
             (Some(save), bak) => (save.hash, bak.map(|b| b.hash)),
             (None, Some(bak)) => (bak.hash, None),
             (None, None) => return Ok(None),
         };
+        let target_for_sync = if now.primary.is_some() {
+            Some(primary_path.as_path())
+        } else {
+            Some(bak_path.as_path())
+        };
+        self.sync_checker
+            .check_sync(dir, target_for_sync, &account.account_ref)?;
+        check_profile_steam_cloud(self.db, profile, account).await?;
         let last = self
             .db
             .save_backups(profile.id)
@@ -442,6 +449,46 @@ where
         source_origin: SaveOrigin,
         source_save_name: &str,
     ) -> Result<CopyToProfileReport> {
+        self.copy_save_to_profile_inner(
+            installation,
+            target_profile,
+            account,
+            source_origin,
+            source_save_name,
+            true,
+        )
+        .await
+    }
+
+    /// Вызывается из `Launcher::prepare`, который сам держит текущую сессию `Preparing`.
+    pub(crate) async fn copy_save_to_profile_for_session(
+        &self,
+        installation: &GameInstallation,
+        target_profile: &Profile,
+        account: &SaveAccountCandidate,
+        source_origin: SaveOrigin,
+        source_save_name: &str,
+    ) -> Result<CopyToProfileReport> {
+        self.copy_save_to_profile_inner(
+            installation,
+            target_profile,
+            account,
+            source_origin,
+            source_save_name,
+            false,
+        )
+        .await
+    }
+
+    async fn copy_save_to_profile_inner(
+        &self,
+        installation: &GameInstallation,
+        target_profile: &Profile,
+        account: &SaveAccountCandidate,
+        source_origin: SaveOrigin,
+        source_save_name: &str,
+        require_no_session: bool,
+    ) -> Result<CopyToProfileReport> {
         installation.validate()?;
         let target_save_name = profile_save_name(target_profile)?;
         let warnings =
@@ -473,6 +520,9 @@ where
         ensure_own_installation(installation, target_profile)?;
 
         ensure_game_not_running(&self.game_checker, installation)?;
+        if require_no_session {
+            ensure_no_unfinished_session(self.db, installation.id).await?;
+        }
         ensure_account_dir(account)?;
         let _lock = lock_profile_saves(self.workspace, target_profile.id)?;
         let _account_lock = lock_account(self.workspace, account)?;
@@ -498,6 +548,7 @@ where
 
         self.sync_checker
             .check_sync(account.save_dir(), Some(&src_path), &account.account_ref)?;
+        check_profile_steam_cloud(self.db, target_profile, account).await?;
 
         let src_bak = account
             .save_dir()
@@ -574,24 +625,46 @@ where
         let installed = (|| {
             ensure_game_not_running(&self.game_checker, installation)?;
             install_new(&staged_primary, &target_path, account)?;
-            let rest = if bak_hash.is_some() {
-                install_new(&staged_bak, &target_bak, account)
-            } else {
+            let mut bak_installed = false;
+            let finish = (|| -> Result<()> {
+                if bak_hash.is_some() {
+                    install_new(&staged_bak, &target_bak, account)?;
+                    bak_installed = true;
+                }
+                sync_dir(account.save_dir(), &account.account_ref)?;
+                let (written_size, written_hash) = hash_file(&target_path, account)?;
+                if written_size != size || written_hash != save_hash {
+                    return Err(Error::new(
+                        "SAVE_VERIFY_FAILED",
+                        "Проверка скопированного сохранения после записи не пройдена",
+                        format!("{}: {target_save_name}", account.account_ref),
+                        "Проверьте диск и повторите операцию",
+                    ));
+                }
+                if let Some(expected_bak) = bak_hash {
+                    let (_, written_bak_hash) = hash_file(&target_bak, account)?;
+                    if written_bak_hash != expected_bak {
+                        return Err(Error::new(
+                            "SAVE_VERIFY_FAILED",
+                            "Проверка скопированного .bak после записи не пройдена",
+                            format!(
+                                "{}: {}",
+                                account.account_ref,
+                                companion_bak_name(&target_save_name)
+                            ),
+                            "Проверьте диск и повторите операцию",
+                        ));
+                    }
+                }
                 Ok(())
-            };
-            if let Err(e) = rest.and_then(|()| sync_dir(account.save_dir(), &account.account_ref)) {
+            })();
+            if let Err(e) = finish {
                 // Иначе половина копии навсегда заняла бы имя сейва профиля. Исходник цел.
                 let _ = fs::remove_file(&target_path);
+                if bak_installed {
+                    let _ = fs::remove_file(&target_bak);
+                }
                 return Err(e);
-            }
-            let (written_size, written_hash) = hash_file(&target_path, account)?;
-            if written_size != size || written_hash != save_hash {
-                return Err(Error::new(
-                    "SAVE_VERIFY_FAILED",
-                    "Проверка скопированного сохранения после записи не пройдена",
-                    format!("{}: {target_save_name}", account.account_ref),
-                    "Проверьте диск и повторите операцию",
-                ));
             }
             Ok(())
         })();
@@ -665,6 +738,7 @@ where
         let target_save_name = profile_save_name(target_profile)?;
         ensure_own_installation(installation, target_profile)?;
         ensure_game_not_running(&self.game_checker, installation)?;
+        ensure_no_unfinished_session(self.db, installation.id).await?;
         ensure_account_dir(account)?;
 
         let _lock = lock_profile_saves(self.workspace, target_profile.id)?;
@@ -712,6 +786,7 @@ where
                 &account.account_ref,
             )?;
         }
+        check_profile_steam_cloud(self.db, target_profile, account).await?;
 
         // 4. Снимаем снимок текущего состояния цели до бэкапа и замены.
         let target_snap = snapshot_target(&target_primary, &target_bak, account)?;
@@ -803,6 +878,14 @@ where
             return Err(err);
         }
 
+        let steam_dir = self
+            .db
+            .runtimes()
+            .await?
+            .into_iter()
+            .find(|r| r.id == target_profile.runtime_id)
+            .and_then(|r| r.steam_dir);
+
         // 7. Шаг 3: повторная проверка игры, внешней синхронизации и неизменности цели прямо перед подменой.
         let pre_replace_result = (|| -> Result<()> {
             hook(RestoreStep::PreReplaceCheck)?;
@@ -812,6 +895,13 @@ where
                 target_exists.then_some(target_primary.as_path()),
                 &account.account_ref,
             )?;
+            if let Some(steam_dir) = &steam_dir {
+                crate::saves::discover::check_steam_remotecache(
+                    steam_dir,
+                    account.save_dir(),
+                    &account.account_ref,
+                )?;
+            }
             let current_snap = snapshot_target(&target_primary, &target_bak, account)?;
             if current_snap.primary != target_snap.primary || current_snap.bak != target_snap.bak {
                 return Err(Error::new(
@@ -1014,6 +1104,7 @@ where
                 &account.account_ref,
             )?;
         }
+        check_profile_steam_cloud(self.db, profile, account).await?;
 
         let backup_id = Uuid::new_v4();
         let backups_dir = profile_backups_dir(self.workspace, profile.id);
@@ -1237,6 +1328,44 @@ fn ensure_own_installation(installation: &GameInstallation, profile: &Profile) -
         format!("{} != {}", installation.id, profile.installation_id),
         "Используйте установку, выбранную в профиле",
     ))
+}
+
+async fn ensure_no_unfinished_session(db: &Storage, installation_id: Uuid) -> Result<()> {
+    if let Some(old) = db
+        .unfinished_sessions()
+        .await?
+        .into_iter()
+        .find(|s| s.installation_id == installation_id)
+    {
+        return Err(Error::new(
+            "SESSION_UNFINISHED",
+            "Операция с сохранениями невозможна, пока не завершена сессия игры",
+            format!("{}: {}", old.id, old.status.as_str()),
+            "Дождитесь завершения игры и выполните восстановление сессии",
+        ));
+    }
+    Ok(())
+}
+
+async fn check_profile_steam_cloud(
+    db: &Storage,
+    profile: &Profile,
+    account: &SaveAccountCandidate,
+) -> Result<()> {
+    if let Some(steam_dir) = db
+        .runtimes()
+        .await?
+        .into_iter()
+        .find(|r| r.id == profile.runtime_id)
+        .and_then(|r| r.steam_dir)
+    {
+        crate::saves::discover::check_steam_remotecache(
+            &steam_dir,
+            account.save_dir(),
+            &account.account_ref,
+        )?;
+    }
+    Ok(())
 }
 
 fn ensure_account_dir(account: &SaveAccountCandidate) -> Result<()> {

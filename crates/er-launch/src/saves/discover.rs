@@ -15,12 +15,17 @@ use crate::saves::types::{
 
 /// Префикс собственных временных файлов подготовки замены (не считается внешней синхронизацией).
 pub(crate) const STAGE_PREFIX: &str = ".rk-stage-";
+/// Верхние 32 бита индивидуального SteamID64 (Universe=1, Type=1, Instance=1).
+const STEAM_ID64_PREFIX: u64 = 0x0110_0001;
+const ELDEN_RING_APP_ID: &str = "1245620";
 
 /// Файловая проверка признаков внешней синхронизации (Steam Cloud, Syncthing, OneDrive и др.).
 #[derive(Clone, Debug, Default)]
 pub struct FsSyncChecker {
     /// Необязательные явные пути к файлам `remotecache.vdf` для проверки `syncstate`.
     remotecache_files: Vec<PathBuf>,
+    /// Корень клиента Steam для поиска `userdata/<steam3>/1245620/remotecache.vdf`.
+    steam_dir: Option<PathBuf>,
 }
 
 impl FsSyncChecker {
@@ -30,8 +35,50 @@ impl FsSyncChecker {
 
     /// Добавляет явные файлы `remotecache.vdf` (например, из фикстуры или userdata Steam).
     pub fn with_remotecache_files(remotecache_files: Vec<PathBuf>) -> Self {
-        Self { remotecache_files }
+        Self {
+            remotecache_files,
+            steam_dir: None,
+        }
     }
+
+    /// Проверяет `userdata/<steam3>/1245620/remotecache.vdf` в указанном клиенте Steam.
+    pub fn with_steam_dir(steam_dir: Option<PathBuf>) -> Self {
+        Self {
+            remotecache_files: Vec::new(),
+            steam_dir,
+        }
+    }
+}
+
+/// Путь к `remotecache.vdf` конкретного аккаунта Steam в `<steam_dir>/userdata/<steam3>/1245620/`.
+pub(crate) fn steam_remotecache_path(steam_dir: &Path, save_dir: &Path) -> Option<PathBuf> {
+    let raw = save_dir.file_name()?.to_str()?;
+    let id64: u64 = raw.parse().ok()?;
+    if (id64 >> 32) != STEAM_ID64_PREFIX {
+        return None;
+    }
+    let steam3 = (id64 & 0xffff_ffff) as u32;
+    Some(
+        steam_dir
+            .join("userdata")
+            .join(steam3.to_string())
+            .join(ELDEN_RING_APP_ID)
+            .join("remotecache.vdf"),
+    )
+}
+
+/// Проверяет `remotecache.vdf` аккаунта в папке Steam, если такой файл существует.
+pub(crate) fn check_steam_remotecache(
+    steam_dir: &Path,
+    save_dir: &Path,
+    account_ref: &AccountRef,
+) -> Result<()> {
+    if let Some(path) = steam_remotecache_path(steam_dir, save_dir)
+        && path.is_file()
+    {
+        check_remotecache_vdf(&path, account_ref)?;
+    }
+    Ok(())
 }
 
 impl ExternalSyncChecker for FsSyncChecker {
@@ -61,6 +108,9 @@ impl ExternalSyncChecker for FsSyncChecker {
             if path.is_file() {
                 check_remotecache_vdf(path, account_ref)?;
             }
+        }
+        if let Some(steam_dir) = &self.steam_dir {
+            check_steam_remotecache(steam_dir, save_dir, account_ref)?;
         }
         if let Some(file) = target_file
             && file.is_file()
@@ -170,20 +220,25 @@ fn resolve_elden_ring_roots(
                     "Проверьте путь к профилю пользователя Windows",
                 ));
             }
-            let Some(er_dir) = find_child_dir_ci(appdata, "EldenRing") else {
-                warnings.push(warning(
-                    "SAVE_ROOT_NOT_FOUND",
-                    "Папка EldenRing в APPDATA ещё не создана",
-                    "EldenRing",
-                    "Запустите игру хотя бы один раз или выберите другую папку",
-                ));
+            let Some(er_dir) = find_child_dir_ci(appdata, "EldenRing", warnings) else {
+                if !warnings
+                    .iter()
+                    .any(|w| matches!(w.code, "SAVE_SYMLINK_SKIPPED" | "SAVE_DIR_UNREADABLE"))
+                {
+                    warnings.push(warning(
+                        "SAVE_ROOT_NOT_FOUND",
+                        "Папка EldenRing в APPDATA ещё не создана",
+                        "EldenRing",
+                        "Запустите игру хотя бы один раз или выберите другую папку",
+                    ));
+                }
                 return Ok(Vec::new());
             };
             Ok(vec![("windows-appdata".to_owned(), er_dir)])
         }
         SaveLocation::Prefix(prefix) => {
             validate_abs_path(prefix, "prefix_path")?;
-            let Some(drive_c) = find_child_dir_ci(prefix, "drive_c") else {
+            let Some(drive_c) = find_child_dir_ci(prefix, "drive_c", warnings) else {
                 return Err(Error::new(
                     "PREFIX_NOT_FOUND",
                     "Выбранная папка не является корректным prefix (нет drive_c)",
@@ -191,13 +246,18 @@ fn resolve_elden_ring_roots(
                     "Выберите существующий prefix Proton или Wine с папкой drive_c",
                 ));
             };
-            let Some(users_dir) = find_child_dir_ci(&drive_c, "users") else {
-                warnings.push(warning(
-                    "SAVE_ROOT_NOT_FOUND",
-                    "В выбранном prefix нет папки users",
-                    "drive_c/users",
-                    "Проверьте, что prefix инициализирован",
-                ));
+            let Some(users_dir) = find_child_dir_ci(&drive_c, "users", warnings) else {
+                if !warnings
+                    .iter()
+                    .any(|w| matches!(w.code, "SAVE_SYMLINK_SKIPPED" | "SAVE_DIR_UNREADABLE"))
+                {
+                    warnings.push(warning(
+                        "SAVE_ROOT_NOT_FOUND",
+                        "В выбранном prefix нет папки users",
+                        "drive_c/users",
+                        "Проверьте, что prefix инициализирован",
+                    ));
+                }
                 return Ok(Vec::new());
             };
             let mut roots = Vec::new();
@@ -205,16 +265,27 @@ fn resolve_elden_ring_roots(
                 let Ok(meta) = fs::symlink_metadata(&user_dir) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if meta.file_type().is_symlink() {
+                    if user_dir.is_dir() {
+                        warnings.push(warning(
+                            "SAVE_SYMLINK_SKIPPED",
+                            "Символическая ссылка в папке сохранений пропущена",
+                            "drive_c/users",
+                            "Используйте обычную папку сохранений без символических ссылок",
+                        ));
+                    }
                     continue;
                 }
-                let Some(appdata) = find_child_dir_ci(&user_dir, "AppData") else {
+                if !meta.is_dir() {
+                    continue;
+                }
+                let Some(appdata) = find_child_dir_ci(&user_dir, "AppData", warnings) else {
                     continue;
                 };
-                let Some(roaming) = find_child_dir_ci(&appdata, "Roaming") else {
+                let Some(roaming) = find_child_dir_ci(&appdata, "Roaming", warnings) else {
                     continue;
                 };
-                let Some(er_dir) = find_child_dir_ci(&roaming, "EldenRing") else {
+                let Some(er_dir) = find_child_dir_ci(&roaming, "EldenRing", warnings) else {
                     continue;
                 };
                 let user_name = user_dir
@@ -228,24 +299,70 @@ fn resolve_elden_ring_roots(
     }
 }
 
-fn find_child_dir_ci(parent: &Path, expected: &str) -> Option<PathBuf> {
+fn find_child_dir_ci(parent: &Path, expected: &str, warnings: &mut Vec<Error>) -> Option<PathBuf> {
     let direct = parent.join(expected);
-    if let Ok(meta) = fs::symlink_metadata(&direct)
-        && !meta.file_type().is_symlink()
-        && meta.is_dir()
-    {
-        return Some(direct);
+    match fs::symlink_metadata(&direct) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            warnings.push(warning(
+                "SAVE_SYMLINK_SKIPPED",
+                "Символическая ссылка на папку сохранений пропущена",
+                expected,
+                "Используйте обычную папку сохранений без символических ссылок",
+            ));
+            return None;
+        }
+        Ok(meta) if meta.is_dir() => return Some(direct),
+        Ok(_) => {}
+        Err(e)
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            warnings.push(warning(
+                "SAVE_DIR_UNREADABLE",
+                "Не удалось прочитать каталог при поиске сохранений",
+                format!("{expected}: {}", e.kind()),
+                "Проверьте права доступа к папке сохранений",
+            ));
+            return None;
+        }
+        Err(_) => {}
     }
-    let entries = fs::read_dir(parent).ok()?;
+    let entries = match fs::read_dir(parent) {
+        Ok(it) => it,
+        Err(e) => {
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) {
+                warnings.push(warning(
+                    "SAVE_DIR_UNREADABLE",
+                    "Не удалось прочитать каталог при поиске сохранений",
+                    format!("{expected}: {}", e.kind()),
+                    "Проверьте права доступа к папке сохранений",
+                ));
+            }
+            return None;
+        }
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name.to_string_lossy().eq_ignore_ascii_case(expected) {
             let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && !meta.file_type().is_symlink()
-                && meta.is_dir()
-            {
-                return Some(path);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    warnings.push(warning(
+                        "SAVE_SYMLINK_SKIPPED",
+                        "Символическая ссылка на папку сохранений пропущена",
+                        expected,
+                        "Используйте обычную папку сохранений без символических ссылок",
+                    ));
+                    return None;
+                }
+                if meta.is_dir() {
+                    return Some(path);
+                }
             }
         }
     }

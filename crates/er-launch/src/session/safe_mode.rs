@@ -91,7 +91,15 @@ impl Launcher {
             .ok_or_else(|| save_unavailable(copy.id))?;
         let saves = SaveManager::new(&self.workspace, &self.db, self.process_checker());
         let place = SaveLocation::from_runtime(runtime, None)?;
-        let accounts = saves.discover(&place)?.candidates;
+        let report = saves.discover(&place)?;
+        if report
+            .warnings
+            .iter()
+            .any(|w| matches!(w.code, "SAVE_DIR_UNREADABLE" | "SAVE_SYMLINK_SKIPPED"))
+        {
+            return Err(save_unavailable(copy.id));
+        }
+        let accounts = report.candidates;
         let used = sessions.iter().filter_map(|s| s.account_ref.as_deref());
         for wanted in used {
             if !accounts.iter().any(|a| a.account_ref.as_str() == wanted) {

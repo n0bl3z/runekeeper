@@ -22,8 +22,8 @@ use super::{
 use crate::{
     ME3_VERSION, prepare_launch,
     saves::{
-        GameProcessChecker, GameProcessState, IsolationReport, SaveAccountCandidate, SaveLocation,
-        SaveManager, profile_save_name,
+        FsSyncChecker, GameProcessChecker, GameProcessState, IsolationReport, SaveAccountCandidate,
+        SaveLocation, SaveManager, profile_save_name,
     },
 };
 
@@ -318,34 +318,73 @@ impl Launcher {
     ) -> Result<Option<(SaveAccountCandidate, IsolationReport, Option<String>)>> {
         let checker = self.process_checker();
         check_process(&checker, game, issues)?;
-        let manager = SaveManager::new(&self.workspace, &self.db, checker);
+        let manager = SaveManager::with_sync_checker(
+            &self.workspace,
+            &self.db,
+            checker,
+            FsSyncChecker::with_steam_dir(runtime.steam_dir.clone()),
+        );
         let found =
             SaveLocation::from_runtime(runtime, None).and_then(|place| manager.discover(&place));
-        let accounts = match found {
-            Ok(report) => report.candidates,
+        let discovery = match found {
+            Ok(report) => report,
             Err(e) => {
                 issues.push(e);
                 return Ok(None);
             }
         };
+        let accounts = discovery.candidates;
+        let discover_warnings = discovery.warnings;
         let Some(wanted) = &request.account_ref else {
-            issues.push(if accounts.is_empty() {
-                warning(
-                    "SAVE_NOT_CREATED",
-                    "Сохранений ещё нет, копия перед запуском не нужна",
-                    "",
-                    "Игра создаст новое сохранение",
-                )
+            if accounts.is_empty() {
+                let mut blocked_discover = false;
+                for mut warn in discover_warnings {
+                    match warn.code {
+                        "SAVE_DIR_UNREADABLE" => {
+                            warn.severity = Severity::Blocker;
+                            issues.push(warn);
+                            blocked_discover = true;
+                        }
+                        "SAVE_SYMLINK_SKIPPED" => {
+                            issues.push(Error::new(
+                                "SAVE_SYMLINK_UNSUPPORTED",
+                                "Папка сохранений является символической ссылкой",
+                                warn.detail,
+                                "Используйте обычную папку сохранений без символических ссылок",
+                            ));
+                            blocked_discover = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !blocked_discover {
+                    issues.push(warning(
+                        "SAVE_NOT_CREATED",
+                        "Сохранений ещё нет, копия перед запуском не нужна",
+                        "",
+                        "Игра создаст новое сохранение",
+                    ));
+                }
             } else {
-                Error::new(
+                for warn in discover_warnings {
+                    if warn.code != "SAVE_ROOT_NOT_FOUND" {
+                        issues.push(warn);
+                    }
+                }
+                issues.push(Error::new(
                     "ACCOUNT_NOT_SELECTED",
                     "Не выбран аккаунт с сохранениями",
                     format!("найдено: {}", accounts.len()),
                     "Выберите аккаунт, которым вы играете",
-                )
-            });
+                ));
+            }
             return Ok(None);
         };
+        for warn in discover_warnings {
+            if warn.code != "SAVE_ROOT_NOT_FOUND" {
+                issues.push(warn);
+            }
+        }
         let Some(account) = accounts
             .into_iter()
             .find(|a| a.account_ref.as_str() == wanted)
@@ -365,10 +404,25 @@ impl Launcher {
                 return Ok(None);
             }
         };
-        let main_save = main
+        let mut main_save = None;
+        if let Some(name) = main
             .filter(|main| !report.target_exists && main.mode == profile.mode)
             .and_then(|main| profile_save_name(main).ok())
-            .filter(|name| account.save_dir().join(name).is_file());
+        {
+            let main_path = account.save_dir().join(&name);
+            if let Ok(meta) = fs::symlink_metadata(&main_path) {
+                if meta.file_type().is_symlink() {
+                    issues.push(Error::new(
+                        "SAVE_SYMLINK_UNSUPPORTED",
+                        "Файл сохранения является символической ссылкой",
+                        account.redact_path(&main_path),
+                        "Удалите символическую ссылку и используйте обычный файл сохранения",
+                    ));
+                } else if meta.is_file() {
+                    main_save = Some(name);
+                }
+            }
+        }
         for mut warning in report.warnings.iter().cloned() {
             if warning.code == "FIRST_COPY_FROM_VANILLA" && main_save.is_some() {
                 continue;

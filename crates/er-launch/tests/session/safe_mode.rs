@@ -453,6 +453,44 @@ async fn lost_prefix_needs_an_explicit_decision() {
     // Остался только файл копии, о котором предупредили.
     assert!(lab.save_of(&run).exists());
     assert!(env.db.safe_mode_runs().await.unwrap().is_empty());
+
+    // Если папка EldenRing/ недоступна на чтение даже без account_ref, уборка не должна
+    // молча удалить запись проверки, оставив возможный тестовый сейв на диске.
+    let lab2 = Lab::new(1, &[]).await;
+    let env2 = &lab2.env;
+    let er_dir = env2.saves.parent().unwrap().to_path_buf();
+    fs::remove_dir_all(&env2.saves).unwrap();
+    let run2 = env2
+        .launcher
+        .start_safe_mode(env2.profile.id)
+        .await
+        .unwrap();
+    let copy2 = lab2.copy(&run2).await;
+    let req_no_acc = LaunchRequest {
+        profile_id: copy2.id,
+        account_ref: None,
+        confirm_first_copy: false,
+    };
+    let session = env2
+        .launcher
+        .start(&env2.found, &req_no_acc, &mut |_| {})
+        .await
+        .unwrap();
+    let (end, _) = env2.play(session).await;
+    assert_eq!(end.status, Status::Completed);
+    chmod(&er_dir, 0o000);
+    let err = env2
+        .launcher
+        .finish_safe_mode(run2.id, false)
+        .await
+        .unwrap_err();
+    chmod(&er_dir, 0o700);
+    assert_eq!(err.code, "SAFE_MODE_SAVE_UNAVAILABLE");
+    env2.launcher
+        .finish_safe_mode(run2.id, false)
+        .await
+        .unwrap();
+    assert!(env2.db.safe_mode_runs().await.unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -29,8 +29,8 @@ pub use preflight::{Action, Check, LaunchRequest, Preflight, SessionPlan};
 pub use process::{GameGuard, ProcessSource, SystemProcesses};
 
 use crate::saves::{
-    GameProcessChecker, GameProcessState, SaveAccountCandidate, SaveLocation, SaveManager,
-    VANILLA_SAVE_NAME,
+    FsSyncChecker, GameProcessChecker, GameProcessState, SaveAccountCandidate, SaveLocation,
+    SaveManager, VANILLA_SAVE_NAME,
 };
 use preflight::Target;
 use process::{ProcessChecker, Scan, find_launcher, is_alive, scan, stamp};
@@ -89,7 +89,18 @@ pub struct Session {
     record: SessionRecord,
     game: GameInstallation,
     child: Option<Child>,
-    _lock: File,
+    _lock: SessionLock,
+}
+
+/// Явно снимает блокировку при освобождении: дочерний процесс до `exec` может унаследовать
+/// дескриптор, и одного закрытия `File` недостаточно.
+#[derive(Debug)]
+pub(super) struct SessionLock(File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl Launcher {
@@ -224,7 +235,19 @@ impl Launcher {
         record.status = Status::Preparing;
         self.save(record, observe).await?;
         if let Some(account) = &account {
-            let saves = SaveManager::new(&self.workspace, &self.db, self.process_checker());
+            let steam_dir = self
+                .db
+                .runtimes()
+                .await?
+                .into_iter()
+                .find(|r| r.id == profile.runtime_id)
+                .and_then(|r| r.steam_dir);
+            let saves = SaveManager::with_sync_checker(
+                &self.workspace,
+                &self.db,
+                self.process_checker(),
+                FsSyncChecker::with_steam_dir(steam_dir),
+            );
             record.backup_before = saves
                 .backup_if_changed(&game, &profile, account, plan.copies_vanilla_save)
                 .await?
@@ -239,7 +262,7 @@ impl Launcher {
             if let Some((origin, name)) = source {
                 // Копируем сами, с проверкой: ME3 нашёл бы готовый файл и исходник не тронул.
                 saves
-                    .copy_save_to_profile(&game, &profile, account, origin, name)
+                    .copy_save_to_profile_for_session(&game, &profile, account, origin, name)
                     .await?;
             }
         }
@@ -335,7 +358,7 @@ impl Launcher {
     async fn recover_one(
         &self,
         mut record: SessionRecord,
-        lock: File,
+        lock: SessionLock,
         observe: Observer<'_>,
     ) -> Result<Recovered> {
         if matches!(
@@ -627,10 +650,15 @@ impl Session {
                     "Подключите диск с prefix игры и повторите восстановление",
                 )
             })?;
-        let saves = SaveManager::new(
+        let steam_dir = self
+            .runtime(&profile)
+            .await?
+            .and_then(|runtime| runtime.steam_dir);
+        let saves = SaveManager::with_sync_checker(
             &launcher.workspace,
             &launcher.db,
             launcher.process_checker(),
+            FsSyncChecker::with_steam_dir(steam_dir),
         );
         Ok(saves
             .backup_if_changed(&self.game, &profile, &account, false)
@@ -649,10 +677,11 @@ impl Session {
         };
         let launcher = &self.launcher;
         let place = SaveLocation::from_runtime(&runtime, None)?;
-        Ok(SaveManager::new(
+        Ok(SaveManager::with_sync_checker(
             &launcher.workspace,
             &launcher.db,
             launcher.process_checker(),
+            FsSyncChecker::with_steam_dir(runtime.steam_dir.clone()),
         )
         .discover(&place)?
         .candidates)
@@ -714,12 +743,12 @@ fn session_lock_file(workspace: &Workspace, installation_id: Uuid) -> Result<Fil
 }
 
 /// `None`, если сессию этой установки ведёт другой процесс или другое значение `Session`.
-fn lock_session(workspace: &Workspace, installation_id: Uuid) -> Result<Option<File>> {
+fn lock_session(workspace: &Workspace, installation_id: Uuid) -> Result<Option<SessionLock>> {
     let file = session_lock_file(workspace, installation_id)?;
     // `session_is_locked` берёт общую блокировку на мгновение, поэтому одна неудача ничего не значит.
     for _ in 0..10 {
         match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
+            Ok(()) => return Ok(Some(SessionLock(file))),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
             Err(TryLockError::Error(e)) => {
                 return Err(session_io("Ошибка блокировки сессии", &e));
@@ -844,4 +873,28 @@ async fn blocking<T: Send + 'static>(
             "Повторите действие",
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use er_storage::Locations;
+
+    #[test]
+    fn inherited_session_lock_descriptor_does_not_block_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws = Workspace::open(Locations {
+            data: root.join("data"),
+            config: root.join("config"),
+            cache: root.join("cache"),
+            library: root.join("data"),
+        })
+        .unwrap();
+        let id = Uuid::new_v4();
+        let lock = lock_session(&ws, id).unwrap().unwrap();
+        let _inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(lock_session(&ws, id).unwrap().is_some());
+    }
 }
